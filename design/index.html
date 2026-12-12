@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="tr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Masaüstü tarayıcı · Beş ekran taslağı</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1260px;padding:var(--s6);background:var(--base);color:var(--ink);font:15px/1.5 var(--ui)}
+nav,header,footer,.row{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap}
+a,b{color:var(--accent)}a{padding:6px}a:hover,.sel{background:var(--hover)}
+a:focus-visible{outline:var(--focus) solid var(--accent);outline-offset:3px}
+h1{font-size:26px}h2{font-size:16px;margin:48px 0 12px}h3{font-size:26px;line-height:1.18;letter-spacing:-.02em;margin:12px 0 20px}
+section{background:var(--base);color:var(--ink);border:1px solid var(--edge);border-radius:12px;overflow:hidden;overflow-wrap:anywhere}
+header,footer,aside,article{background:var(--panel);padding:var(--s4)}
+header,li,td,th{border-bottom:1px solid var(--line)}
+footer{border-top:1px solid var(--line);justify-content:space-between}
+small,th,footer,nav{color:var(--muted);font-size:13px}
+code,header,.num{font:14px/1.6 var(--code)}
+.url,.sel,span{padding:6px 10px;border-radius:var(--round)}
+.url{flex:1 1 220px;background:var(--base)}
+span,article{border:1px solid var(--edge);min-height:var(--hit);border-radius:var(--round)}
+.sel{border-inline-start:4px solid var(--accent);font-weight:600}
+strong{color:var(--ok)}em{color:var(--error);font-style:normal}
+.grid{display:grid;grid-template-columns:220px minmax(0,1fr);gap:1px}
+.agent{grid-template-columns:180px minmax(0,1fr) 300px}
+.content{padding:clamp(16px,4vw,56px);min-width:0}
+ul{list-style:none;margin:8px 0 24px;padding:0}li{padding:12px 0}
+article{max-width:540px;margin:auto;padding:var(--s6)}
+table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+td,th{padding:12px 6px}
+.scroll{overflow:auto} .scroll table{min-width:640px}
+.row{justify-content:space-between}
+@media(max-width:920px){.grid{grid-template-columns:1fr}body{padding:12px}aside ul{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:0}}
+@media(forced-colors:active){.sel{outline:2px solid Highlight}}
+@media print{h2{break-before:page}section{break-inside:avoid}}
+</style>
+<body>
+<h1>Masaüstü tarayıcı <small> / Faz 0</small></h1>
+<p>Statik taslak · Tüm içerik ve ölçümler kurgusal. Yalnızca ekran bağlantıları çalışır.</p>
+<nav aria-label="Ekranlar"><a href="#web">01 Gezinme</a><a href="#agent">02 Ajan</a><a href="#consent">03 Onay</a><a href="#monitor">04 Kaynaklar</a><a href="#prefs">05 Ayarlar</a></nav>
+<h2 id="web">01 / Kişisel gezinme</h2>
+<section class="light">
+<header>☰　←　→　↻ <div class="url">https://<b>atlas.example</b>/rota</div> Site izinleri · 0　<span>Kişisel</span></header>
+<div class="grid">
+<aside><small>ÇALIŞMA ALANI</small><p><b>Hafta sonu　⌄</b></p>
+<ul><li class="sel">Kıyı rotaları</li><li>Vapur saatleri</li><li>Hava durumu</li><li>＋ Yeni sekme</li></ul>
+<small>KİTAPLIK</small><ul><li>Favoriler</li><li>Geçmiş</li><li>İndirilenler</li></ul></aside>
+<div class="content"><small>SAHA DEFTERİ　 /　 12 ARALIK</small><h3>Kıyı rotaları</h3>
+<p>İskeleden başlayıp gün batımına kadar yürünebilecek üç parkur.</p>
+<table><tr><th>Parkur</th><th>Mesafe</th><th>Süre</th></tr>
+<tr><td>Fener yolu</td><td>3 km</td><td>45 dk</td></tr>
+<tr><td>Kuzey koyu</td><td>5 km</td><td>75 dk</td></tr>
+<tr><td>Tuzla</td><td>8 km</td><td>120 dk</td></tr></table></div></div>
+<footer>Ayarlar <div>Ajan yok　 ·　 Kaynaklar　 428 MiB</div></footer>
+</section>
+<h2 id="agent">02 / Ajan çalışma alanı</h2>
+<section>
+<header>☰　←　→ <div class="url">https://<b>atlas.example</b>/rota</div><strong>Ajan A7 · Geçici</strong><span>Durdur</span></header>
+<div class="grid agent">
+<aside><small>OTURUM 42</small><ul><li class="sel">A7 · Rotalar</li><li>A7 · Harita</li></ul>İzinler · 1</aside>
+<div class="content"><small>WEB İÇERİĞİ</small><h3>Kıyı rotaları</h3>
+<ul><li>Fener yolu　 45 dk</li><li>Kuzey koyu　 75 dk</li><li>Tuzla　120 dk</li></ul>
+<strong>3 satır seçildi</strong></div>
+<aside><small>AJAN　 /　 A7</small><h3>Rota özeti</h3><strong>Çalışıyor · Adım 2/3</strong>
+<p>Yalnızca yüklü tabloyu oku<br><code>atlas.example</code> · 2 dk kaldı</p>
+<div class="row"><span>Devral</span><span><em>İptal et</em></span></div>
+<ul><li>Denetim kaydı</li><li><code>14:02:01</code>　Okuma izni</li><li><code>14:02:03</code>　3 satır alındı</li></ul>
+<small>Ağ inceleyici　 /　 0 yeni istek</small></aside></div>
+<footer>Geçici profil · 42 <div>284 MiB　 ·　 Kuyruk 1</div></footer>
+</section>
+<h2 id="consent">03 / Tek işlem için onay</h2>
+<section><header>Tarayıcı izni　 /　 Geçici profil · 42　 /　 A7 bekliyor</header>
+<div class="content"><article><small>YENİ YETKİ　 /　 30 SN KALDI</small><h3>Rota özeti gönderilsin mi?</h3>
+<p>A7, yerel istemci üzerinden aşağıdaki üç parkuru paylaşmak istiyor. Alıcı bu veriyi saklayabilir.</p>
+<code>POST https://plan.example/rotalar</code>
+<ul><li>Fener yolu, Kuzey koyu, Tuzla</li><li>Çerez ve dosya eklenmeyecek.</li><li>Tek istek · Yönlendirme yasak</li></ul>
+<div class="row"><span class="sel">Reddet　Esc</span><span>Bir kez gönder</span></div></article></div></section>
+<h2 id="monitor">04 / Kaynaklar ve ağ</h2>
+<section><header>Geçici profil　 /　 42　 /　 <strong>A7 çalışıyor</strong> <span>Durdur</span></header>
+<div class="content"><small>14:02:05　 /　 SON 5 SANİYE　 /　 ÖRNEK VERİ</small><h3>284 MiB kullanılıyor</h3>
+<p>Oturum bütçesi 512 MiB · Uyarı eşiği　 /　 Genel bütçe 2 GiB　 /　 1 görev sırada</p>
+<div class="scroll"><table><tr><th>Kapsam</th><th>RAM</th><th>CPU</th><th>Ağ ↓ / ↑</th><th>Kaynak</th></tr>
+<tr><td>Süreç 821</td><td>196 MiB</td><td>4%</td><td>—</td><td>Ölçüm</td></tr>
+<tr><td>Sekme · Rotalar</td><td>148 MiB</td><td>3%</td><td>32 / 2 KiB/s</td><td>Tahmin</td></tr>
+<tr><td>Motor · Chromium</td><td>284 MiB</td><td>6%</td><td>40 / 3 KiB/s</td><td>Ölçüm</td></tr>
+<tr><td>Ajan · A7</td><td>284 MiB</td><td>6%</td><td>40 / 3 KiB/s</td><td>Tahmin</td></tr></table></div>
+<p><small>Satırlar örtüşür. CPU tek çekirdeğe göre. — Veri yok.</small></p>
+<h3>Ağ inceleyici</h3><div class="row"><span>Alan adı　 atlas.example</span><span>Durum　 Tümü</span> Gövdeler gizli</div>
+<p><code>14:01:54　GET　/rota　200　142 ms　160 KiB</code></p></div></section>
+<h2 id="prefs">05 / Profil ayarları</h2>
+<section class="light"><header>☰　Ayarlar　 /　 Kişisel</header><div class="grid">
+<aside><ul><li class="sel">Görünüm</li><li>Profiller</li><li>Site izinleri</li><li>Ajan erişimi</li><li>Veri ve gizlilik</li><li>Kaynak bütçesi</li></ul></aside>
+<div class="content"><h3>Görünüm</h3><ul><li class="row">Tema <span>Sistem　⌄</span></li><li class="row">Sekmeler <span>Solda　⌄</span></li><li class="row">Dil <span>Türkçe　⌄</span></li><li class="row">Hareketi azalt <strong>Açık</strong></li><li class="row">Yüksek kontrast <span>Sistem　⌄</span></li></ul>
+<small>Bu ayarlar yalnızca Kişisel profiline uygulanır.</small></div></div></section>
+</body></html>

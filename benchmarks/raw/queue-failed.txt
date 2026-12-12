@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "/Users/frudotz/.t3/projects/rust-browser/poc/resource/queue.py", line 37, in <module>
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/concurrent/futures/__init__.py", line 49, in __getattr__
+    from .thread import ThreadPoolExecutor as te
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/concurrent/futures/thread.py", line 10, in <module>
+    import queue
+  File "/Users/frudotz/.t3/projects/rust-browser/poc/resource/queue.py", line 37, in <module>
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/concurrent/futures/__init__.py", line 49, in __getattr__
+    from .thread import ThreadPoolExecutor as te
+ImportError: cannot import name 'ThreadPoolExecutor' from partially initialized module 'concurrent.futures.thread' (most likely due to a circular import) (/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/concurrent/futures/thread.py)
+        0.03 real         0.02 user         0.00 sys
+time: sysctl kern.clockrate: Operation not permitted

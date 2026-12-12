@@ -1,0 +1,15 @@
+:root {
+ --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s6:24px; --s8:32px;
+ --round:8px; --focus:2px; --hit:32px;
+ --ui:system-ui,sans-serif; --code:ui-monospace,monospace;
+}
+:root,.dark {
+ --base:#111317; --panel:#1D2027; --line:#343A45; --ink:#EEF1F7;
+ --muted:#BAC2D1; --accent:#91ADD7; --ok:#83B8A3; --error:#FFA598;
+ --edge:#838FA4; --hover:#252D39;
+}
+.light {
+ --base:#F1F4F9; --panel:#FFFFFF; --line:#D4DAE4; --ink:#171D27;
+ --muted:#485468; --accent:#254E84; --ok:#17634C; --error:#982F28;
+ --edge:#65738A; --hover:#E3EAF4;
+}

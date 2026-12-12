@@ -1,0 +1,362 @@
+{
+  "zed-industries/gpui": {
+    "sha": "5a8fc7705245321f2b099136710c4085c74b39ba",
+    "files": {
+      "Cargo.toml": {
+        "url": "https://github.com/zed-industries/gpui/blob/5a8fc7705245321f2b099136710c4085c74b39ba/Cargo.toml",
+        "hits": [
+          [
+            26,
+            "version = \"0.3.0\""
+          ],
+          [
+            55,
+            "accesskit = { version = \"0.25.2\", features = [\"enumn\"] }"
+          ],
+          [
+            56,
+            "accesskit_macos = \"0.27.3\""
+          ],
+          [
+            57,
+            "accesskit_unix = \"0.24\""
+          ],
+          [
+            58,
+            "accesskit_windows = \"0.35\""
+          ]
+        ]
+      },
+      "crates/gpui/Cargo.toml": {
+        "url": "https://github.com/zed-industries/gpui/blob/5a8fc7705245321f2b099136710c4085c74b39ba/crates/gpui/Cargo.toml",
+        "hits": [
+          [
+            8,
+            "license = \"Apache-2.0\""
+          ],
+          [
+            64,
+            "accesskit.workspace = true"
+          ]
+        ]
+      },
+      "crates/gpui/src/input.rs": {
+        "url": "https://github.com/zed-industries/gpui/blob/5a8fc7705245321f2b099136710c4085c74b39ba/crates/gpui/src/input.rs",
+        "hits": [
+          [
+            44,
+            "/// See [`InputHandler::marked_text_range`] for details"
+          ],
+          [
+            45,
+            "fn marked_text_range("
+          ],
+          [
+            181,
+            "fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {"
+          ],
+          [
+            183,
+            ".update(cx, |view, cx| view.marked_text_range(window, cx))"
+          ],
+          [
+            555,
+            "fn marked_text_range("
+          ]
+        ]
+      },
+      "crates/gpui/src/window.rs": {
+        "url": "https://github.com/zed-industries/gpui/blob/5a8fc7705245321f2b099136710c4085c74b39ba/crates/gpui/src/window.rs",
+        "hits": [
+          [
+            1575,
+            "/// input session can restart the IME connection)."
+          ],
+          [
+            2076,
+            "let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);"
+          ],
+          [
+            2080,
+            "let initial_tree = accesskit::TreeUpdate {"
+          ],
+          [
+            2082,
+            "tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),"
+          ],
+          [
+            2083,
+            "tree_id: accesskit::TreeId::ROOT,"
+          ],
+          [
+            2089,
+            "async_channel::unbounded::<accesskit::ActionRequest>();"
+          ]
+        ]
+      }
+    }
+  },
+  "longbridge/gpui-kit": {
+    "sha": "c21e755cb4af6e97a74315eea2a9c40884eb2abc",
+    "files": {
+      "Cargo.toml": {
+        "url": "https://github.com/longbridge/gpui-kit/blob/c21e755cb4af6e97a74315eea2a9c40884eb2abc/Cargo.toml",
+        "hits": [
+          [
+            125,
+            "version = \"0.62\""
+          ]
+        ]
+      },
+      "crates/component/Cargo.toml": {
+        "url": "https://github.com/longbridge/gpui-kit/blob/c21e755cb4af6e97a74315eea2a9c40884eb2abc/crates/component/Cargo.toml",
+        "hits": [
+          [
+            4,
+            "license = \"Apache-2.0\""
+          ],
+          [
+            10,
+            "version = \"0.13.0\""
+          ]
+        ]
+      },
+      "crates/component/src/input/state.rs": {
+        "url": "https://github.com/longbridge/gpui-kit/blob/c21e755cb4af6e97a74315eea2a9c40884eb2abc/crates/component/src/input/state.rs",
+        "hits": []
+      }
+    }
+  },
+  "iced-rs/iced": {
+    "sha": "1778a675d3183f40c2e7cc2ab3234fe03cdba734",
+    "files": {
+      "Cargo.toml": {
+        "url": "https://github.com/iced-rs/iced/blob/1778a675d3183f40c2e7cc2ab3234fe03cdba734/Cargo.toml",
+        "hits": [
+          [
+            7,
+            "license.workspace = true"
+          ],
+          [
+            170,
+            "version = \"0.15.0-dev\""
+          ],
+          [
+            173,
+            "license = \"MIT\""
+          ]
+        ]
+      },
+      "widget/src/text_input.rs": {
+        "url": "https://github.com/iced-rs/iced/blob/1778a675d3183f40c2e7cc2ab3234fe03cdba734/widget/src/text_input.rs",
+        "hits": [
+          [
+            80,
+            "pub struct TextInput<'a, Message, Theme = crate::Theme>"
+          ]
+        ]
+      }
+    }
+  },
+  "slint-ui/slint": {
+    "sha": "608f0cca0ced5fae640d339b3c0999ff3f066510",
+    "files": {
+      "Cargo.toml": {
+        "url": "https://github.com/slint-ui/slint/blob/608f0cca0ced5fae640d339b3c0999ff3f066510/Cargo.toml",
+        "hits": [
+          [
+            2,
+            "# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-4.0"
+          ],
+          [
+            82,
+            "license = \"GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-4.0\""
+          ],
+          [
+            85,
+            "version = \"1.20.0\""
+          ]
+        ]
+      },
+      "internal/core/items/text.rs": {
+        "url": "https://github.com/slint-ui/slint/blob/608f0cca0ced5fae640d339b3c0999ff3f066510/internal/core/items/text.rs",
+        "hits": [
+          [
+            2,
+            "// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-4.0"
+          ],
+          [
+            12,
+            "EventResult, FontMetrics, InputMethodHints, InputType, Item, ItemConsts, ItemRc, ItemRef,"
+          ],
+          [
+            31,
+            "use crate::window::{InputMethodProperties, InputMethodRequest, WindowAdapter, WindowInner};"
+          ],
+          [
+            1065,
+            "/// This is the selection within a preedit"
+          ],
+          [
+            1066,
+            "struct PreEditSelection {"
+          ],
+          [
+            1072,
+            "impl From<Option<core::ops::Range<i32>>> for PreEditSelection {"
+          ]
+        ]
+      },
+      "LICENSE.md": {
+        "url": "https://github.com/slint-ui/slint/blob/608f0cca0ced5fae640d339b3c0999ff3f066510/LICENSE.md",
+        "hits": [
+          [
+            8,
+            "- The **documentation and examples** are under the [MIT License](LICENSES/MIT.txt),"
+          ],
+          [
+            19,
+            "1. [Royalty-free License](LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) - Permits use in **proprietary** desk"
+          ],
+          [
+            28,
+            "You're not tied to the GPL, though \u2014 the Royalty-free or Commercial license works too."
+          ],
+          [
+            30,
+            "Both the Royalty-free and Commercial licenses cover proprietary desktop, mobile, and web applications."
+          ],
+          [
+            31,
+            "The Royalty-free License is free, as long as you disclose that you use Slint (for example with the `AboutSlint"
+          ],
+          [
+            34,
+            "The Royalty-free License is meant for applications that run on a user's own general-purpose computer or phone,"
+          ]
+        ]
+      }
+    }
+  },
+  "emilk/egui": {
+    "sha": "8eb1d277db1811d96594f6dad394df57683c1e04",
+    "files": {
+      "Cargo.toml": {
+        "url": "https://github.com/emilk/egui/blob/8eb1d277db1811d96594f6dad394df57683c1e04/Cargo.toml",
+        "hits": [
+          [
+            27,
+            "license = \"MIT OR Apache-2.0\""
+          ],
+          [
+            29,
+            "version = \"0.38.0\""
+          ],
+          [
+            75,
+            "accesskit = \"0.25.2\""
+          ],
+          [
+            76,
+            "accesskit_consumer = \"0.39.2\""
+          ],
+          [
+            77,
+            "accesskit_winit = \"0.34.2\""
+          ]
+        ]
+      },
+      "crates/egui/src/widgets/text_edit/builder.rs": {
+        "url": "https://github.com/emilk/egui/blob/8eb1d277db1811d96594f6dad394df57683c1e04/crates/egui/src/widgets/text_edit/builder.rs",
+        "hits": [
+          [
+            654,
+            "&& let Some(value) = accesskit_set_text_request(ui, id)"
+          ],
+          [
+            892,
+            "// A new press moves the caret, so it ends any composition even when this"
+          ],
+          [
+            1003,
+            "let should_paint_ime_visuals_the_legacy_way = ui.visuals().ime_composition.legacy_visuals;"
+          ],
+          [
+            1058,
+            "TextEditCursorPurpose::ImeComposition { active_range } => {"
+          ],
+          [
+            1059,
+            "text_selection::visuals::paint_ime_preedit_text_visuals("
+          ],
+          [
+            1076,
+            "// Set IME output (in screen coords) when text is editable and visible"
+          ]
+        ]
+      }
+    }
+  },
+  "rsms/inter": {
+    "sha": "353b61b9f4430d5f420d56605a6e7993e0941470",
+    "files": {
+      "LICENSE.txt": {
+        "url": "https://github.com/rsms/inter/blob/353b61b9f4430d5f420d56605a6e7993e0941470/LICENSE.txt",
+        "hits": [
+          [
+            3,
+            "This Font Software is licensed under the SIL Open Font License, Version 1.1."
+          ],
+          [
+            8,
+            "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007"
+          ],
+          [
+            12,
+            "The goals of the Open Font License (OFL) are to stimulate worldwide"
+          ]
+        ]
+      }
+    }
+  },
+  "JetBrains/JetBrainsMono": {
+    "sha": "19371302b95d218af43299bce79ddbddd0bc364d",
+    "files": {
+      "OFL.txt": {
+        "url": "https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/OFL.txt",
+        "hits": [
+          [
+            3,
+            "This Font Software is licensed under the SIL Open Font License, Version 1.1."
+          ],
+          [
+            9,
+            "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007"
+          ],
+          [
+            13,
+            "The goals of the Open Font License (OFL) are to stimulate worldwide"
+          ]
+        ]
+      }
+    }
+  },
+  "lucide-icons/lucide": {
+    "sha": "bc3f40176b3c9a1a1a926652a1c4de414d8d6356",
+    "files": {
+      "LICENSE": {
+        "url": "https://github.com/lucide-icons/lucide/blob/bc3f40176b3c9a1a1a926652a1c4de414d8d6356/LICENSE",
+        "hits": [
+          [
+            1,
+            "ISC License"
+          ],
+          [
+            23,
+            "The MIT License (MIT) (for the icons listed above)"
+          ]
+        ]
+      }
+    }
+  }
+}

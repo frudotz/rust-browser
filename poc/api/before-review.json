@@ -1,0 +1,960 @@
+{
+  "timestamp": "2026-12-13T01:56:20.712209+03:00",
+  "python": "3.9.6",
+  "os": [
+    "Darwin",
+    "27.2.0",
+    "arm64"
+  ],
+  "codex": "codex-cli 0.177.3",
+  "cases": {
+    "p0": {
+      "samples": [
+        {
+          "ms": 23.04325,
+          "ok": true,
+          "result": {
+            "rows": {
+              "title": "Örnek",
+              "link": "[Detay](https://example.invalid/kaynak)",
+              "a": "Ücret",
+              "b": "Tarih",
+              "price": "42 ₺",
+              "date": "2030-01-01",
+              "code": "x < 2",
+              "warning": "Uyarı",
+              "note": "Dipnot"
+            },
+            "markdown": "# Örnek\n[Detay](https://example.invalid/kaynak)\n\n| Ücret | Tarih |\n|---|---|\n| 42 ₺ | 2030-01-01 |\n\n```\nx < 2\n```\n**Uyarı**\nDipnot",
+            "blocked": [
+              "size",
+              "timed out"
+            ],
+            "body_bytes": 412
+          }
+        },
+        {
+          "ms": 22.699959,
+          "ok": true,
+          "result": {
+            "rows": {
+              "title": "Örnek",
+              "link": "[Detay](https://example.invalid/kaynak)",
+              "a": "Ücret",
+              "b": "Tarih",
+              "price": "42 ₺",
+              "date": "2030-01-01",
+              "code": "x < 2",
+              "warning": "Uyarı",
+              "note": "Dipnot"
+            },
+            "markdown": "# Örnek\n[Detay](https://example.invalid/kaynak)\n\n| Ücret | Tarih |\n|---|---|\n| 42 ₺ | 2030-01-01 |\n\n```\nx < 2\n```\n**Uyarı**\nDipnot",
+            "blocked": [
+              "size",
+              "timed out"
+            ],
+            "body_bytes": 412
+          }
+        },
+        {
+          "ms": 22.381875,
+          "ok": true,
+          "result": {
+            "rows": {
+              "title": "Örnek",
+              "link": "[Detay](https://example.invalid/kaynak)",
+              "a": "Ücret",
+              "b": "Tarih",
+              "price": "42 ₺",
+              "date": "2030-01-01",
+              "code": "x < 2",
+              "warning": "Uyarı",
+              "note": "Dipnot"
+            },
+            "markdown": "# Örnek\n[Detay](https://example.invalid/kaynak)\n\n| Ücret | Tarih |\n|---|---|\n| 42 ₺ | 2030-01-01 |\n\n```\nx < 2\n```\n**Uyarı**\nDipnot",
+            "blocked": [
+              "size",
+              "timed out"
+            ],
+            "body_bytes": 412
+          }
+        },
+        {
+          "ms": 21.093,
+          "ok": true,
+          "result": {
+            "rows": {
+              "title": "Örnek",
+              "link": "[Detay](https://example.invalid/kaynak)",
+              "a": "Ücret",
+              "b": "Tarih",
+              "price": "42 ₺",
+              "date": "2030-01-01",
+              "code": "x < 2",
+              "warning": "Uyarı",
+              "note": "Dipnot"
+            },
+            "markdown": "# Örnek\n[Detay](https://example.invalid/kaynak)\n\n| Ücret | Tarih |\n|---|---|\n| 42 ₺ | 2030-01-01 |\n\n```\nx < 2\n```\n**Uyarı**\nDipnot",
+            "blocked": [
+              "size",
+              "timed out"
+            ],
+            "body_bytes": 412
+          }
+        },
+        {
+          "ms": 22.519959,
+          "ok": true,
+          "result": {
+            "rows": {
+              "title": "Örnek",
+              "link": "[Detay](https://example.invalid/kaynak)",
+              "a": "Ücret",
+              "b": "Tarih",
+              "price": "42 ₺",
+              "date": "2030-01-01",
+              "code": "x < 2",
+              "warning": "Uyarı",
+              "note": "Dipnot"
+            },
+            "markdown": "# Örnek\n[Detay](https://example.invalid/kaynak)\n\n| Ücret | Tarih |\n|---|---|\n| 42 ₺ | 2030-01-01 |\n\n```\nx < 2\n```\n**Uyarı**\nDipnot",
+            "blocked": [
+              "size",
+              "timed out"
+            ],
+            "body_bytes": 412
+          }
+        }
+      ],
+      "p50": 22.519959,
+      "p95": 23.04325,
+      "variance_ms2": 0.5532473368793002
+    },
+    "p4": {
+      "samples": [
+        {
+          "ms": 153.137291,
+          "ok": true,
+          "result": {
+            "a": {
+              "page": "doc",
+              "clicks": 1
+            },
+            "b": {
+              "page": "",
+              "clicks": 0
+            },
+            "audit": [
+              {
+                "id": 2,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 3,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 4,
+                "action": "navigate",
+                "status": "ok"
+              },
+              {
+                "id": 5,
+                "action": "click",
+                "status": "ok"
+              },
+              {
+                "id": 6,
+                "action": "read",
+                "status": "ok"
+              },
+              {
+                "id": 7,
+                "action": "click",
+                "status": "denied"
+              },
+              {
+                "id": 8,
+                "action": "navigate",
+                "status": "denied"
+              },
+              {
+                "id": 9,
+                "action": "navigate",
+                "status": "cancelled"
+              },
+              {
+                "id": 10,
+                "action": "read",
+                "status": "ok"
+              }
+            ],
+            "codex_tools": [
+              [
+                "click",
+                "navigate",
+                "read",
+                "session_create"
+              ]
+            ]
+          }
+        },
+        {
+          "ms": 151.9625,
+          "ok": true,
+          "result": {
+            "a": {
+              "page": "doc",
+              "clicks": 1
+            },
+            "b": {
+              "page": "",
+              "clicks": 0
+            },
+            "audit": [
+              {
+                "id": 2,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 3,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 4,
+                "action": "navigate",
+                "status": "ok"
+              },
+              {
+                "id": 5,
+                "action": "click",
+                "status": "ok"
+              },
+              {
+                "id": 6,
+                "action": "read",
+                "status": "ok"
+              },
+              {
+                "id": 7,
+                "action": "click",
+                "status": "denied"
+              },
+              {
+                "id": 8,
+                "action": "navigate",
+                "status": "denied"
+              },
+              {
+                "id": 9,
+                "action": "navigate",
+                "status": "cancelled"
+              },
+              {
+                "id": 10,
+                "action": "read",
+                "status": "ok"
+              }
+            ],
+            "codex_tools": [
+              [
+                "click",
+                "navigate",
+                "read",
+                "session_create"
+              ]
+            ]
+          }
+        },
+        {
+          "ms": 144.718208,
+          "ok": true,
+          "result": {
+            "a": {
+              "page": "doc",
+              "clicks": 1
+            },
+            "b": {
+              "page": "",
+              "clicks": 0
+            },
+            "audit": [
+              {
+                "id": 2,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 3,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 4,
+                "action": "navigate",
+                "status": "ok"
+              },
+              {
+                "id": 5,
+                "action": "click",
+                "status": "ok"
+              },
+              {
+                "id": 6,
+                "action": "read",
+                "status": "ok"
+              },
+              {
+                "id": 7,
+                "action": "click",
+                "status": "denied"
+              },
+              {
+                "id": 8,
+                "action": "navigate",
+                "status": "denied"
+              },
+              {
+                "id": 9,
+                "action": "navigate",
+                "status": "cancelled"
+              },
+              {
+                "id": 10,
+                "action": "read",
+                "status": "ok"
+              }
+            ],
+            "codex_tools": [
+              [
+                "click",
+                "navigate",
+                "read",
+                "session_create"
+              ]
+            ]
+          }
+        },
+        {
+          "ms": 149.092416,
+          "ok": true,
+          "result": {
+            "a": {
+              "page": "doc",
+              "clicks": 1
+            },
+            "b": {
+              "page": "",
+              "clicks": 0
+            },
+            "audit": [
+              {
+                "id": 2,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 3,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 4,
+                "action": "navigate",
+                "status": "ok"
+              },
+              {
+                "id": 5,
+                "action": "click",
+                "status": "ok"
+              },
+              {
+                "id": 6,
+                "action": "read",
+                "status": "ok"
+              },
+              {
+                "id": 7,
+                "action": "click",
+                "status": "denied"
+              },
+              {
+                "id": 8,
+                "action": "navigate",
+                "status": "denied"
+              },
+              {
+                "id": 9,
+                "action": "navigate",
+                "status": "cancelled"
+              },
+              {
+                "id": 10,
+                "action": "read",
+                "status": "ok"
+              }
+            ],
+            "codex_tools": [
+              [
+                "click",
+                "navigate",
+                "read",
+                "session_create"
+              ]
+            ]
+          }
+        },
+        {
+          "ms": 149.2985,
+          "ok": true,
+          "result": {
+            "a": {
+              "page": "doc",
+              "clicks": 1
+            },
+            "b": {
+              "page": "",
+              "clicks": 0
+            },
+            "audit": [
+              {
+                "id": 2,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 3,
+                "action": "session_create",
+                "status": "ok"
+              },
+              {
+                "id": 4,
+                "action": "navigate",
+                "status": "ok"
+              },
+              {
+                "id": 5,
+                "action": "click",
+                "status": "ok"
+              },
+              {
+                "id": 6,
+                "action": "read",
+                "status": "ok"
+              },
+              {
+                "id": 7,
+                "action": "click",
+                "status": "denied"
+              },
+              {
+                "id": 8,
+                "action": "navigate",
+                "status": "denied"
+              },
+              {
+                "id": 9,
+                "action": "navigate",
+                "status": "cancelled"
+              },
+              {
+                "id": 10,
+                "action": "read",
+                "status": "ok"
+              }
+            ],
+            "codex_tools": [
+              [
+                "click",
+                "navigate",
+                "read",
+                "session_create"
+              ]
+            ]
+          }
+        }
+      ],
+      "p50": 149.2985,
+      "p95": 153.137291,
+      "variance_ms2": 10.56638541788901
+    },
+    "p5": {
+      "samples": [
+        {
+          "ms": 0.886625,
+          "ok": true,
+          "result": [
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": true,
+              "engines": [
+                "fetch",
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "operation": "js",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "click",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "unknown_effect"
+            }
+          ]
+        },
+        {
+          "ms": 0.654542,
+          "ok": true,
+          "result": [
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": true,
+              "engines": [
+                "fetch",
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "operation": "js",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "click",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "unknown_effect"
+            }
+          ]
+        },
+        {
+          "ms": 0.469834,
+          "ok": true,
+          "result": [
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": true,
+              "engines": [
+                "fetch",
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "operation": "js",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "click",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "unknown_effect"
+            }
+          ]
+        },
+        {
+          "ms": 0.462958,
+          "ok": true,
+          "result": [
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": true,
+              "engines": [
+                "fetch",
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "operation": "js",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "click",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "unknown_effect"
+            }
+          ]
+        },
+        {
+          "ms": 0.6845,
+          "ok": true,
+          "result": [
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": true,
+              "engines": [
+                "fetch",
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "static",
+              "allow_retry": false,
+              "engines": [
+                "fetch"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "operation": "js",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "ok"
+            },
+            {
+              "operation": "click",
+              "allow_retry": true,
+              "engines": [
+                "mock_browser"
+              ],
+              "status": "unknown_effect"
+            }
+          ]
+        }
+      ],
+      "p50": 0.654542,
+      "p95": 0.886625,
+      "variance_ms2": 0.030742704193200004
+    },
+    "p6": {
+      "samples": [
+        {
+          "ms": 0.348958,
+          "ok": true,
+          "result": {
+            "delta": {
+              "price": "43 ₺"
+            },
+            "pages": [
+              {
+                "rows": {
+                  "title": "Örnek",
+                  "link": "[Detay](https://example.invalid/kaynak)",
+                  "a": "Ücret"
+                },
+                "truncated": true,
+                "next": 3
+              },
+              {
+                "rows": {
+                  "b": "Tarih",
+                  "price": "43 ₺",
+                  "date": "2030-01-01"
+                },
+                "truncated": true,
+                "next": 6
+              },
+              {
+                "rows": {
+                  "code": "x < 2",
+                  "warning": "Uyarı",
+                  "note": "Dipnot"
+                },
+                "truncated": false,
+                "next": null
+              }
+            ],
+            "json_bytes": [
+              179,
+              179,
+              18,
+              294
+            ],
+            "tokens": null
+          }
+        },
+        {
+          "ms": 0.403292,
+          "ok": true,
+          "result": {
+            "delta": {
+              "price": "43 ₺"
+            },
+            "pages": [
+              {
+                "rows": {
+                  "title": "Örnek",
+                  "link": "[Detay](https://example.invalid/kaynak)",
+                  "a": "Ücret"
+                },
+                "truncated": true,
+                "next": 3
+              },
+              {
+                "rows": {
+                  "b": "Tarih",
+                  "price": "43 ₺",
+                  "date": "2030-01-01"
+                },
+                "truncated": true,
+                "next": 6
+              },
+              {
+                "rows": {
+                  "code": "x < 2",
+                  "warning": "Uyarı",
+                  "note": "Dipnot"
+                },
+                "truncated": false,
+                "next": null
+              }
+            ],
+            "json_bytes": [
+              179,
+              179,
+              18,
+              294
+            ],
+            "tokens": null
+          }
+        },
+        {
+          "ms": 0.258,
+          "ok": true,
+          "result": {
+            "delta": {
+              "price": "43 ₺"
+            },
+            "pages": [
+              {
+                "rows": {
+                  "title": "Örnek",
+                  "link": "[Detay](https://example.invalid/kaynak)",
+                  "a": "Ücret"
+                },
+                "truncated": true,
+                "next": 3
+              },
+              {
+                "rows": {
+                  "b": "Tarih",
+                  "price": "43 ₺",
+                  "date": "2030-01-01"
+                },
+                "truncated": true,
+                "next": 6
+              },
+              {
+                "rows": {
+                  "code": "x < 2",
+                  "warning": "Uyarı",
+                  "note": "Dipnot"
+                },
+                "truncated": false,
+                "next": null
+              }
+            ],
+            "json_bytes": [
+              179,
+              179,
+              18,
+              294
+            ],
+            "tokens": null
+          }
+        },
+        {
+          "ms": 0.242,
+          "ok": true,
+          "result": {
+            "delta": {
+              "price": "43 ₺"
+            },
+            "pages": [
+              {
+                "rows": {
+                  "title": "Örnek",
+                  "link": "[Detay](https://example.invalid/kaynak)",
+                  "a": "Ücret"
+                },
+                "truncated": true,
+                "next": 3
+              },
+              {
+                "rows": {
+                  "b": "Tarih",
+                  "price": "43 ₺",
+                  "date": "2030-01-01"
+                },
+                "truncated": true,
+                "next": 6
+              },
+              {
+                "rows": {
+                  "code": "x < 2",
+                  "warning": "Uyarı",
+                  "note": "Dipnot"
+                },
+                "truncated": false,
+                "next": null
+              }
+            ],
+            "json_bytes": [
+              179,
+              179,
+              18,
+              294
+            ],
+            "tokens": null
+          }
+        },
+        {
+          "ms": 0.235083,
+          "ok": true,
+          "result": {
+            "delta": {
+              "price": "43 ₺"
+            },
+            "pages": [
+              {
+                "rows": {
+                  "title": "Örnek",
+                  "link": "[Detay](https://example.invalid/kaynak)",
+                  "a": "Ücret"
+                },
+                "truncated": true,
+                "next": 3
+              },
+              {
+                "rows": {
+                  "b": "Tarih",
+                  "price": "43 ₺",
+                  "date": "2030-01-01"
+                },
+                "truncated": true,
+                "next": 6
+              },
+              {
+                "rows": {
+                  "code": "x < 2",
+                  "warning": "Uyarı",
+                  "note": "Dipnot"
+                },
+                "truncated": false,
+                "next": null
+              }
+            ],
+            "json_bytes": [
+              179,
+              179,
+              18,
+              294
+            ],
+            "tokens": null
+          }
+        }
+      ],
+      "p50": 0.258,
+      "p95": 0.403292,
+      "variance_ms2": 0.0055940623348
+    }
+  }
+}

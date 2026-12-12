@@ -1,0 +1,6 @@
+knowledge/.obsidian/workspace*
+knowledge/.obsidian/cache/
+knowledge/.trash/
+.DS_Store
+__pycache__/
+*.pyc

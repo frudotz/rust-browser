@@ -1,0 +1,5 @@
+2026-12-13 Europe/Istanbul · baseline 61f891b
+macOS 27.2.1 arm64 Darwin 27.2.0 · Node os 34359738368 bytes 12 logical CPUs
+df 744 GiB available · uptime load 1.72 1.58 1.51 · memory_pressure -Q 33% · pmset therm inaccessible
+Chrome 158.0.8127.108 Safari 27.2 (Info.plist) · Python 3.9.6 Node v24.24.0
+rustc cargo chromium gemini antigravity not on PATH. No Playwright cache in default locations.

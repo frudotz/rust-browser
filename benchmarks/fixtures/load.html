@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Fixture</title><ul></ul><canvas></canvas><script>
+const mode=location.hash.slice(1)
+for(let i=0;i<200;i++){const li=document.createElement('li');li.textContent='Kayıt '+i;document.querySelector('ul').append(li)}
+window.ready=true
+if(mode==='js')setInterval(()=>{let v=1;for(let i=1;i<50000;i++)v+=Math.sin(i);window.v=v},50)
+if(mode==='webgl'||mode==='game'){
+ const gl=document.querySelector('canvas').getContext('webgl2');window.ready=!!gl
+ function draw(){gl.clearColor(.2,.4,.5,1);gl.clear(gl.COLOR_BUFFER_BIT);requestAnimationFrame(draw)}draw()
+}
+if(mode==='media'){
+ window.ready=false
+ const v=document.createElement('video'),canvas=document.querySelector('canvas')
+ v.muted=true;v.srcObject=canvas.captureStream(24);document.body.append(v)
+ setInterval(()=>canvas.getContext('2d').fillRect(0,0,10,10),42)
+ v.play().then(()=>window.ready=true)
+}
+</script>

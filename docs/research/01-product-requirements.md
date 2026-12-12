@@ -10,5 +10,5 @@
 |Sistem uzmanı|Ağ ve süreç yükünü teşhis eder|Başlıklar ve parametreler maskeli. Tahmin, paylaşılan ve ölçülen ayrı. Aktif çağrı ve form uyutulmaz|
 
 Sonraki adaylar çalışma alanı, dikey/sabit sekme, bölünmüş görünüm, reader, filtre, oyun modu ve DevTools. Parola, profil içe aktarma ve sync ayrı güvenlik kapısı gerektirir. [Uyumluluk](06-engine-capability-matrix.md) kanıtı olmadan özellik ilan edilmez.
- 
+
 Başarı birimi doğru ve izinli tamamlanmış görevdir. Uzun dönem hedefi fallback dahil ≥%99. Bir yetki ihlali ya da sessiz kritik kayıp sürümü durdurur. Günlük bellek ana hedefi ek talimatla %50, ileri hedef %70. İlk %25 yalnız ara deney eşiği. Ajan hedefleri [şartnamede](resource-efficiency.md). İşlev eşitliği için aynı başarılı girdi, aynı oturum sınıfı, aynı kalıcılık, erişilebilirlik, arka plan ve medya davranışı gerekir.

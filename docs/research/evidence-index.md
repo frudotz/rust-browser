@@ -1,0 +1,13 @@
+# Kanıt dizini
+13 Aralık 2026 TSİ. VERIFIED kod, sürüm veya ortam gözlemi. MEASURED sınırlı deney. INFERRED mühendislik çıkarımı. HYPOTHESIS deney hedefi. NOT RUN çalıştırılmamış iş. Kapsam, bağlantı verilen kaynaklardaki sürümle sınırlı. Hareketli URL için tarih sürüm sabitlemesi yerine geçmez.
+
+|Sorun|Birincil kayıt|Yorum ve kapı|
+|---|---|---|
+|Görev kapsamı|[Ana sözleşme](../../MASTER_BRIEF.md), [ürün ve ek hedefler](01-product-requirements.md)|[Kararlar](15-decision-and-open-questions.md)|
+|Motor ve paket|[03 SHA ve crates](03-upstream-inventory.md), [06 sabit kaynaklar](06-engine-capability-matrix.md)|[04 dağıtım](04-license-and-supply-chain.md), [12 platform](12-platform-and-distribution.md)|
+|Rakip ve istemci|[02 sürümler](02-landscape-and-competitors.md), [PoC](../../poc/api/README.md)|[07 API](07-agent-api-and-parsing.md), [08 STRIDE](08-threat-model.md)|
+|Karar hesabı|[score.py](../../benchmarks/score.py)|[05 seçenekler](05-architecture-options.md), [bağımsız itiraz](independent-review.md)|
+|Ölçüm|[Ortam](../../benchmarks/environment.txt), [ham veri](../../benchmarks/raw/), [özet](../../benchmarks/summary.csv)|[09 yöntem](09-benchmark-methodology.md), [10 sonuç](10-benchmark-results.md), [şartname](resource-efficiency.md)|
+|Tasarım|[Kaynaklar](../../design/evidence.json), [kontrast](../../design/contrast.csv), [taslaklar](../../design/index.html)|[11 UX](11-ui-ux-and-design-system.md)|
+|Sıralama|[13 plan](13-roadmap-and-costs.md), [14 riskler](14-risk-register.md)|[Backlog](backlog.md), [17 deney](performance-backlog.md)|
+|Yürütme|[Dashboard](../../knowledge/00%20-%20Home/Home.md)|[Görevler](../../knowledge/08%20-%20Task%20Management/Tasks.md)|

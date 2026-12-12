@@ -36,3 +36,6 @@
 [P7 kodu](../../poc/resource/admission.py) · [ham sonuç](../../benchmarks/raw/queue.jsonl). 1/5/10/20 işte p50 sırasıyla 80,656 / 141,032 / 259,312 / 451,436 ms ve p95 85,294 / 148,250 / 274,048 / 465,365 ms. Varyans 30,791 / 91,928 / 196,030 / 579,621 ms². Her grupta bir iptal ve bir kontrollü çökmeden sonra yeni işlem. İlk başarısız [modül adı çakışması](../../benchmarks/raw/queue-failed.txt) korundu.
 
 **NOT RUN** Chromium ayrı binary, Brave, Edge ve Firefox yerel kurulumları bulunmadı. Safari 27.2 için [WebDriver](https://developer.apple.com/documentation/webkit/about-webdriver-for-safari) otomasyon izni ve ayrı laboratuvar doğrulanmadı. Kalıcı ayar değişmedi. Headed, uzun süre, gerçek oyun, eşzamanlı model, WPT, kamu siteleri, harici havuzlar, Windows/Linux, enerji, GPU belleği, gerçek ağ baytı, gerçek tepe, sürekli RAM, tokenizer ve ürüne karşı tasarruf ölçülmedi. Geniş matris açık.
+
+### P6b · İnceleme sonrasında tamamlanan yerel sayım
+İlk P6 sırasında tokenizer bulunmuyordu. [o200k_base deneyi](../../poc/api/README.md) sonradan yapıldı. [Beş deterministik kayıt](../../poc/api/tokens.json) için şema ve istekler dahil iki tam çıktı 429, tam + fark 375, tam + sayfalı güncelleme 575 token. Fark %12,59 azalma, sayfalama %34,03 artış. Bu sonuç model faturası veya gerçek oturum maliyetini göstermez. %60 hedefi doğrulanmadı.

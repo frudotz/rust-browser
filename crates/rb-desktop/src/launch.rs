@@ -13,6 +13,7 @@ use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_net_proxy::LocalEnforcementProxy;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 use url::Url;
 
@@ -38,23 +39,33 @@ pub enum DesktopLaunchError {
     Io(#[from] std::io::Error),
 }
 
-/// Opaque handle proving a real, live `rb_net_proxy::EnforcementProxy` is bound on loopback (M5).
-/// Cannot be fabricated from an arbitrary user-supplied port number.
-#[derive(Debug, Clone, Copy)]
+/// Opaque handle holding a strong reference to a live `rb_net_proxy::LocalEnforcementProxy` (M5).
+/// Cannot be fabricated from a port integer and keeps the proxy alive through launch & execution.
+#[derive(Clone)]
 pub struct BoundEnforcementProxy {
-    port: u16,
+    proxy: Arc<LocalEnforcementProxy>,
+}
+
+impl std::fmt::Debug for BoundEnforcementProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundEnforcementProxy")
+            .field("port", &self.proxy.addr().port())
+            .finish()
+    }
 }
 
 impl BoundEnforcementProxy {
-    /// Construct a verified proxy binding directly from a live `LocalEnforcementProxy` instance.
-    pub fn from_live_proxy(proxy: &LocalEnforcementProxy) -> Self {
-        Self {
-            port: proxy.addr().port(),
-        }
+    /// Construct a verified proxy binding retaining ownership of a live `LocalEnforcementProxy`.
+    pub fn from_live_proxy(proxy: Arc<LocalEnforcementProxy>) -> Self {
+        Self { proxy }
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.proxy.addr().port()
+    }
+
+    pub fn proxy(&self) -> &LocalEnforcementProxy {
+        &self.proxy
     }
 }
 
@@ -87,16 +98,23 @@ pub struct CefLaunchPlan {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PreparedCefLaunch {
     pub plan: CefLaunchPlan,
     /// Per-session materialized runtime extensions directory (`0700` dirs / `0400` immutable files)
     /// isolating Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden
     /// store. Note: writable by the same OS UID for Chromium `_metadata` creation.
     pub runtime_session_dir: Option<PathBuf>,
+    /// Retained strong reference to the live enforcement proxy so it stays bound throughout
+    /// browser execution until `PreparedCefLaunch` is dropped (M5).
+    #[serde(skip)]
+    _bound_proxy: Option<BoundEnforcementProxy>,
 }
 
 impl PreparedCefLaunch {
+    pub fn bound_proxy(&self) -> Option<&LocalEnforcementProxy> {
+        self._bound_proxy.as_ref().map(BoundEnforcementProxy::proxy)
+    }
     /// Explicitly remove the per-session materialized runtime extensions directory after CEF exits.
     pub fn cleanup(&self) -> std::io::Result<()> {
         let Some(dir) = &self.runtime_session_dir else {
@@ -222,14 +240,17 @@ fn build_plan_from_validated(
             let Some(port) = proxy_port.filter(|&p| p != 0) else {
                 return Err(DesktopLaunchError::MissingProxyForNonHumanProfile(kind));
             };
+            // Exact rb-cdp B1 #2 proxy + DNS + QUIC + WebRTC + DoH escape lockdown parity (M5):
             args.push("--disable-extensions".to_string());
             args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
             args.push("--proxy-bypass-list=<-loopback>".to_string());
-            args.push("--disable-background-networking".to_string());
-            args.push("--disable-sync".to_string());
-            args.push("--disable-features=AsyncDns".to_string());
+            args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string());
             args.push("--disable-quic".to_string());
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+            args.push("--disable-features=AsyncDns,DnsOverHttps".to_string());
+            args.push("--disable-background-networking".to_string());
             args.push("--disable-component-update".to_string());
+            args.push("--disable-sync".to_string());
             args.push("--disable-domain-reliability".to_string());
             ExtensionRuntimeMode::Disabled
         }
@@ -360,6 +381,7 @@ pub fn prepare_verified_cef_launch(
         Ok(plan) => Ok(PreparedCefLaunch {
             plan,
             runtime_session_dir: session_dir,
+            _bound_proxy: bound_proxy.cloned(),
         }),
         Err(e) => {
             if let Some(dir) = session_dir {
@@ -373,6 +395,7 @@ pub fn prepare_verified_cef_launch(
                         args: Vec::new(),
                     },
                     runtime_session_dir: Some(dir),
+                    _bound_proxy: None,
                 };
                 let _ = dummy.cleanup();
             }
@@ -463,19 +486,24 @@ mod tests {
             ))
         ));
 
-        // 5. Agent live launch with REAL BoundEnforcementProxy gets Disabled mode + full lockdown (M5, MINOR #6)
-        let live_proxy = LocalEnforcementProxy::start(
-            ProxyConfig {
-                net_policy: NetworkPolicy::default(),
-                ..Default::default()
-            },
-            ContentFilter::empty(),
-        )
-        .unwrap();
-        let bound = BoundEnforcementProxy::from_live_proxy(&live_proxy);
+        // 5. Agent live launch with REAL BoundEnforcementProxy retains live Arc + full rb-cdp parity (M5, MINOR #6)
+        let live_proxy = Arc::new(
+            LocalEnforcementProxy::start(
+                ProxyConfig {
+                    net_policy: NetworkPolicy::default(),
+                    ..Default::default()
+                },
+                ContentFilter::empty(),
+            )
+            .unwrap(),
+        );
+        let bound = BoundEnforcementProxy::from_live_proxy(Arc::clone(&live_proxy));
         let agent_prepared =
             prepare_verified_cef_launch(&agent, None, "https://example.com", None, Some(&bound))
                 .unwrap();
+        drop(bound);
+        drop(live_proxy);
+        assert!(agent_prepared.bound_proxy().is_some());
         assert_eq!(
             agent_prepared.plan.runtime_mode,
             ExtensionRuntimeMode::Disabled
@@ -493,14 +521,29 @@ mod tests {
                 .plan
                 .args
                 .iter()
-                .any(|a| a == "--disable-features=AsyncDns")
+                .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
         );
         assert!(
             agent_prepared
                 .plan
                 .args
                 .iter()
-                .any(|a| a == &format!("--proxy-server=http://127.0.0.1:{}", bound.port()))
+                .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        );
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--disable-features=AsyncDns,DnsOverHttps")
+        );
+        let expected_port = agent_prepared.bound_proxy().unwrap().addr().port();
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == &format!("--proxy-server=http://127.0.0.1:{expected_port}"))
         );
 
         // 6. Invalid start URL rejected BEFORE materialization (zero leaked session dirs — MINOR #4)!

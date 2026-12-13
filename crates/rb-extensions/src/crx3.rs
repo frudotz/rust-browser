@@ -641,10 +641,22 @@ fn validate_zip_relative_path(raw: &str) -> Result<(Vec<String>, bool), Crx3Erro
     Ok((components, is_dir))
 }
 
-/// Raw ZIP End-of-Central-Directory & Central Directory preflight (M7):
-/// Runs BEFORE `zip::ZipArchive::new` so `zip`'s internal filename map cannot silently deduplicate
-/// duplicate entries or allocate metadata for archives exceeding `MAX_EXTENSION_FILES`.
-fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Error> {
+/// Verified raw Central Directory entry metadata used to enforce 1:1 parser agreement with `zip` (M7).
+#[derive(Debug, Clone)]
+struct PreflightZipEntry {
+    raw_name: String,
+    local_header_offset: u64,
+}
+
+/// Unambiguous Raw ZIP End-of-Central-Directory & Central Directory preflight (M7):
+/// - Runs BEFORE `zip::ZipArchive::new` so `zip`'s internal filename map cannot silently deduplicate
+///   entries or allocate metadata for archives exceeding `MAX_EXTENSION_FILES`.
+/// - Requires ZERO trailing ZIP comment, canonical EOCD at archive tail, contiguous Central
+///   Directory (`cd_end == eocd`), unique local header offsets `< cd_start`, unique raw &
+///   case-folded filenames, and bounds total entries INCLUDING implicit parent directories!
+fn preflight_raw_zip_central_directory(
+    zip_bytes: &[u8],
+) -> Result<Vec<PreflightZipEntry>, Crx3Error> {
     const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
     const EOCD_MIN_LEN: usize = 22;
@@ -652,19 +664,18 @@ fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Er
     if zip_bytes.len() < EOCD_MIN_LEN {
         return Err(Crx3Error::Zip("ZIP archive too small for EOCD".into()));
     }
-    let search_start = zip_bytes.len().saturating_sub(EOCD_MIN_LEN + 65535);
-    let mut eocd_pos: Option<usize> = None;
-    for pos in (search_start..=zip_bytes.len() - EOCD_MIN_LEN).rev() {
-        if zip_bytes[pos..pos + 4] == EOCD_SIG {
-            let comment_len =
-                u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
-            if pos + EOCD_MIN_LEN + comment_len == zip_bytes.len() {
-                eocd_pos = Some(pos);
-                break;
-            }
-        }
+    let eocd = zip_bytes.len() - EOCD_MIN_LEN;
+    if zip_bytes[eocd..eocd + 4] != EOCD_SIG {
+        return Err(Crx3Error::Zip(
+            "canonical zero-comment ZIP EOCD not found at archive tail".into(),
+        ));
     }
-    let eocd = eocd_pos.ok_or_else(|| Crx3Error::Zip("valid ZIP EOCD not found".into()))?;
+    let comment_len = u16::from_le_bytes([zip_bytes[eocd + 20], zip_bytes[eocd + 21]]) as usize;
+    if comment_len != 0 {
+        return Err(Crx3Error::UnsafeZipEntry(
+            "non-empty ZIP archive comment is not permitted".into(),
+        ));
+    }
 
     let disk_num = u16::from_le_bytes([zip_bytes[eocd + 4], zip_bytes[eocd + 5]]);
     let cd_disk = u16::from_le_bytes([zip_bytes[eocd + 6], zip_bytes[eocd + 7]]);
@@ -683,7 +694,6 @@ fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Er
         zip_bytes[eocd + 19],
     ]);
 
-    // Reject multi-disk archives and ZIP64 sentinel values (extensions are <= 64 MiB / 4096 files).
     if disk_num != 0
         || cd_disk != 0
         || entries_on_disk != total_entries
@@ -705,23 +715,25 @@ fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Er
     let cd_end = cd_start
         .checked_add(cd_size as usize)
         .ok_or_else(|| Crx3Error::Zip("ZIP central directory range overflow".into()))?;
-    if cd_end > eocd {
-        return Err(Crx3Error::Zip(
-            "ZIP central directory extends past EOCD".into(),
+    if cd_end != eocd {
+        return Err(Crx3Error::UnsafeZipEntry(
+            "ZIP central directory is not contiguous with EOCD (ambiguous archive rejected)".into(),
         ));
     }
 
     let mut pos = cd_start;
-    let mut raw_count = 0usize;
+    let mut entries = Vec::with_capacity(total_entries);
     let mut seen_folded = BTreeSet::new();
+    let mut seen_offsets = BTreeSet::new();
+    let mut total_tree_nodes = BTreeSet::new();
+
     while pos < cd_end {
         if pos + 46 > cd_end || zip_bytes[pos..pos + 4] != CD_SIG {
             return Err(Crx3Error::Zip(
                 "malformed ZIP central directory header".into(),
             ));
         }
-        raw_count += 1;
-        if raw_count > MAX_EXTENSION_FILES {
+        if entries.len() >= MAX_EXTENSION_FILES {
             return Err(Crx3Error::UnsafeZipEntry(format!(
                 "raw ZIP central directory exceeds {MAX_EXTENSION_FILES} entries"
             )));
@@ -729,6 +741,18 @@ fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Er
         let name_len = u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([zip_bytes[pos + 30], zip_bytes[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([zip_bytes[pos + 32], zip_bytes[pos + 33]]) as usize;
+        let local_offset = u32::from_le_bytes([
+            zip_bytes[pos + 42],
+            zip_bytes[pos + 43],
+            zip_bytes[pos + 44],
+            zip_bytes[pos + 45],
+        ]) as u64;
+        if (local_offset as usize) >= cd_start || !seen_offsets.insert(local_offset) {
+            return Err(Crx3Error::UnsafeZipEntry(
+                "invalid or duplicate ZIP local header offset".into(),
+            ));
+        }
+
         let name_start = pos + 46;
         let name_end = name_start
             .checked_add(name_len)
@@ -751,15 +775,34 @@ fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Er
                 "duplicate or case-colliding raw ZIP entry `{raw_name}`"
             )));
         }
+        // Count every implicit parent directory + entry toward `MAX_EXTENSION_FILES`.
+        let mut cur = String::new();
+        for comp in &components {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(&comp.to_ascii_lowercase());
+            total_tree_nodes.insert(cur.clone());
+            if total_tree_nodes.len() > MAX_EXTENSION_FILES {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "ZIP archive total files + implicit directories exceeds {MAX_EXTENSION_FILES}"
+                )));
+            }
+        }
+        entries.push(PreflightZipEntry {
+            raw_name: raw_name.to_string(),
+            local_header_offset: local_offset,
+        });
         pos = next_pos;
     }
 
-    if raw_count != total_entries {
+    if entries.len() != total_entries {
         return Err(Crx3Error::Zip(format!(
-            "ZIP EOCD entry count ({total_entries}) mismatches central directory ({raw_count})"
+            "ZIP EOCD entry count ({total_entries}) mismatches central directory ({})",
+            entries.len()
         )));
     }
-    Ok(raw_count)
+    Ok(entries)
 }
 
 /// Bind `manifest.json` `"key"` to the verified CRX3 developer SPKI DER (PR #4 C1):
@@ -838,13 +881,14 @@ pub(crate) fn extract_verified_crx3_zip_into_fd(
         }
         Err(e) => return Err(Crx3Error::Manifest(e)),
     }
-    let expected_raw_entries = preflight_raw_zip_central_directory(zip_bytes)?;
+    let preflight_entries = preflight_raw_zip_central_directory(zip_bytes)?;
     let mut archive =
         zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| Crx3Error::Zip(e.to_string()))?;
-    if archive.len() != expected_raw_entries || archive.len() > MAX_EXTENSION_FILES {
+    if archive.len() != preflight_entries.len() || archive.len() > MAX_EXTENSION_FILES {
         return Err(Crx3Error::UnsafeZipEntry(format!(
-            "archive entry count {} mismatches preflight ({expected_raw_entries})",
-            archive.len()
+            "archive entry count {} mismatches preflight ({})",
+            archive.len(),
+            preflight_entries.len()
         )));
     }
 
@@ -853,7 +897,7 @@ pub(crate) fn extract_verified_crx3_zip_into_fd(
     let mut total_bytes = 0u64;
     let mut buf = [0u8; STREAM_BUF_BYTES];
 
-    for i in 0..archive.len() {
+    for (i, expected_cd) in preflight_entries.iter().enumerate() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| Crx3Error::Zip(e.to_string()))?;
@@ -861,6 +905,16 @@ pub(crate) fn extract_verified_crx3_zip_into_fd(
             .name()
             .map_err(|e| Crx3Error::UnsafeZipEntry(format!("invalid zip entry name: {e}")))?
             .into_owned();
+        if entry_name != expected_cd.raw_name
+            || entry.header_start() != expected_cd.local_header_offset
+        {
+            return Err(Crx3Error::UnsafeZipEntry(format!(
+                "ZIP parser disagreement at index {i}: expected (`{}`, @{}), got (`{entry_name}`, @{})",
+                expected_cd.raw_name,
+                expected_cd.local_header_offset,
+                entry.header_start()
+            )));
+        }
         if entry.encrypted() {
             return Err(Crx3Error::UnsafeZipEntry(format!(
                 "encrypted zip entry `{entry_name}` forbidden"
@@ -1007,13 +1061,14 @@ pub(crate) fn extract_verified_crx3_zip_with_key_binding(
                 "extraction destination directory must be empty".into(),
             ));
         }
-        let expected_raw_entries = preflight_raw_zip_central_directory(zip_bytes)?;
+        let preflight_entries = preflight_raw_zip_central_directory(zip_bytes)?;
         let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
             .map_err(|e| Crx3Error::Zip(e.to_string()))?;
-        if archive.len() != expected_raw_entries || archive.len() > MAX_EXTENSION_FILES {
+        if archive.len() != preflight_entries.len() || archive.len() > MAX_EXTENSION_FILES {
             return Err(Crx3Error::UnsafeZipEntry(format!(
-                "archive entry count {} mismatches preflight ({expected_raw_entries})",
-                archive.len()
+                "archive entry count {} mismatches preflight ({})",
+                archive.len(),
+                preflight_entries.len()
             )));
         }
 
@@ -1022,7 +1077,7 @@ pub(crate) fn extract_verified_crx3_zip_with_key_binding(
         let mut total_bytes = 0u64;
         let mut buf = [0u8; STREAM_BUF_BYTES];
 
-        for i in 0..archive.len() {
+        for (i, expected_cd) in preflight_entries.iter().enumerate() {
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| Crx3Error::Zip(e.to_string()))?;
@@ -1030,6 +1085,16 @@ pub(crate) fn extract_verified_crx3_zip_with_key_binding(
                 .name()
                 .map_err(|e| Crx3Error::UnsafeZipEntry(format!("invalid zip entry name: {e}")))?
                 .into_owned();
+            if entry_name != expected_cd.raw_name
+                || entry.header_start() != expected_cd.local_header_offset
+            {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "ZIP parser disagreement at index {i}: expected (`{}`, @{}), got (`{entry_name}`, @{})",
+                    expected_cd.raw_name,
+                    expected_cd.local_header_offset,
+                    entry.header_start()
+                )));
+            }
             if entry.encrypted() {
                 return Err(Crx3Error::UnsafeZipEntry(format!(
                     "encrypted zip entry `{entry_name}` forbidden"

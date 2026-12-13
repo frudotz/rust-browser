@@ -327,7 +327,9 @@ def main():
         assert agent_plan["runtime_mode"] == "Disabled"
         assert agent_plan["verified_extension_dirs"] == []
         assert "--disable-extensions" in agent_plan["args"]
-        assert "--disable-features=AsyncDns" in agent_plan["args"]
+        assert "--disable-features=AsyncDns,DnsOverHttps" in agent_plan["args"]
+        assert "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" in agent_plan["args"]
+        assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in agent_plan["args"]
 
         unverified_proxy_rc, _, _ = run_rb_cli(
             "prepare-launch",

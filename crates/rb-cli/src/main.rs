@@ -37,6 +37,16 @@ fn parse_hex_sha256(hex_str: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+fn validate_chromium_extension_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        return Err(format!(
+            "invalid --expected-id `{id}`; must be 32 lowercase characters in a..=p"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Strict CRX3 CLI flag parser: rejects ALL unknown arguments or malformed security options (M1).
 fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
     let mut policy = Crx3VerifyPolicy::default();
@@ -63,13 +73,13 @@ fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
             if policy.expected_extension_id.is_some() {
                 return Err("duplicate --expected-id flag".into());
             }
-            policy.expected_extension_id = Some(id_str.trim().to_string());
+            policy.expected_extension_id = Some(validate_chromium_extension_id(id_str)?);
             i += 2;
         } else if let Some(id_str) = arg.strip_prefix("--expected-id=") {
             if policy.expected_extension_id.is_some() {
                 return Err("duplicate --expected-id flag".into());
             }
-            policy.expected_extension_id = Some(id_str.trim().to_string());
+            policy.expected_extension_id = Some(validate_chromium_extension_id(id_str)?);
             i += 1;
         } else {
             return Err(format!("unknown or malformed CRX3 option `{arg}`"));

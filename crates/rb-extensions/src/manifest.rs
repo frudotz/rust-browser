@@ -68,7 +68,7 @@ pub struct ExtensionManifest {
     pub version: String,
     /// Optional base64-encoded DER SubjectPublicKeyInfo (`manifest.key`) binding Chromium unpacked
     /// `chrome.runtime.id` to the verified CRX3 developer key (PR #4 C1).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
@@ -84,18 +84,27 @@ pub struct ExtensionManifest {
     pub externally_connectable: Option<ExternallyConnectable>,
 }
 
+/// Per-script normalized content script scope `(matches, exclude_matches)` (M6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedContentScript {
+    pub matches: BTreeSet<String>,
+    pub exclude_matches: BTreeSet<String>,
+}
+
 /// Independently normalized host/match-pattern & identity sets per MV3 category (C1, M6).
-/// Keeping categories separate ensures promotion from `optional_host_permissions` to
-/// `host_permissions`, adding `content_scripts[].matches`, removing `exclude_matches`,
-/// or expanding `externally_connectable.ids` is NEVER missed.
+/// Preserves per-script `(matches, exclude_matches)` pairs AND Chrome's documented
+/// `externally_connectable` default (`None` => `ids: {"*"}`) so effective scope expansions
+/// are NEVER missed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategorizedHostPatterns {
     pub host_permissions: BTreeSet<String>,
     pub optional_host_permissions: BTreeSet<String>,
     pub content_script_matches: BTreeSet<String>,
-    pub content_script_exclude_matches: BTreeSet<String>,
+    pub content_scripts: Vec<NormalizedContentScript>,
     pub externally_connectable_matches: BTreeSet<String>,
-    pub externally_connectable_ids: BTreeSet<String>,
+    /// Effective connectable extension IDs per Chrome docs: when `externally_connectable` is
+    /// omitted (`None`), ANY extension (`"*"`) may connect; when present (`Some`), ONLY listed IDs.
+    pub effective_externally_connectable_ids: BTreeSet<String>,
 }
 
 impl ExtensionManifest {
@@ -109,17 +118,25 @@ impl ExtensionManifest {
             optional_host_permissions.insert(normalize_match_pattern(p, true)?);
         }
         let mut content_script_matches = BTreeSet::new();
-        let mut content_script_exclude_matches = BTreeSet::new();
+        let mut content_scripts = Vec::with_capacity(self.content_scripts.len());
         for cs in &self.content_scripts {
+            let mut m_set = BTreeSet::new();
             for m in &cs.matches {
-                content_script_matches.insert(normalize_match_pattern(m, false)?);
+                let norm = normalize_match_pattern(m, false)?;
+                content_script_matches.insert(norm.clone());
+                m_set.insert(norm);
             }
+            let mut ex_set = BTreeSet::new();
             for ex in &cs.exclude_matches {
-                content_script_exclude_matches.insert(normalize_match_pattern(ex, false)?);
+                ex_set.insert(normalize_match_pattern(ex, false)?);
             }
+            content_scripts.push(NormalizedContentScript {
+                matches: m_set,
+                exclude_matches: ex_set,
+            });
         }
         let mut externally_connectable_matches = BTreeSet::new();
-        let mut externally_connectable_ids = BTreeSet::new();
+        let mut effective_externally_connectable_ids = BTreeSet::new();
         if let Some(ec) = &self.externally_connectable {
             for m in &ec.matches {
                 externally_connectable_matches.insert(normalize_match_pattern(m, false)?);
@@ -129,16 +146,19 @@ impl ExtensionManifest {
                 if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
                     return Err(ManifestError::InvalidMatchPattern(id.clone()));
                 }
-                externally_connectable_ids.insert(trimmed.to_string());
+                effective_externally_connectable_ids.insert(trimmed.to_string());
             }
+        } else {
+            // Per Chrome docs, omitting `externally_connectable` defaults to allowing all extensions ("*").
+            effective_externally_connectable_ids.insert("*".to_string());
         }
         Ok(CategorizedHostPatterns {
             host_permissions,
             optional_host_permissions,
             content_script_matches,
-            content_script_exclude_matches,
+            content_scripts,
             externally_connectable_matches,
-            externally_connectable_ids,
+            effective_externally_connectable_ids,
         })
     }
 }
@@ -259,6 +279,53 @@ impl PermissionDiff {
         let old_c = old.categorized_host_patterns()?;
         let new_c = new.categorized_host_patterns()?;
 
+        // Per-script effective content-script scope check (M6):
+        // Every `(new_cs, m)` must be covered by some `old_cs` that matched `m` AND whose
+        // `exclude_matches` is a subset of `new_cs.exclude_matches` (no loosened exclusions!).
+        let mut added_content_script_matches = BTreeSet::new();
+        let mut removed_content_script_exclude_matches = BTreeSet::new();
+        for new_cs in &new_c.content_scripts {
+            for m in &new_cs.matches {
+                let matching_old: Vec<&NormalizedContentScript> = old_c
+                    .content_scripts
+                    .iter()
+                    .filter(|old_cs| old_cs.matches.contains(m))
+                    .collect();
+                if matching_old.is_empty() {
+                    added_content_script_matches.insert(m.clone());
+                } else {
+                    let covered_without_loosening = matching_old
+                        .iter()
+                        .any(|old_cs| old_cs.exclude_matches.is_subset(&new_cs.exclude_matches));
+                    if !covered_without_loosening {
+                        // Record every exclusion removed relative to the matching old script(s).
+                        for old_cs in matching_old {
+                            for dropped in
+                                old_cs.exclude_matches.difference(&new_cs.exclude_matches)
+                            {
+                                removed_content_script_exclude_matches
+                                    .insert(format!("{m} (dropped exclude {dropped})"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Effective externally_connectable.ids check (M6):
+        // If old allowed "*", no new ID expands beyond "*"; otherwise any newly allowed ID
+        // (including "*" when removing `externally_connectable`) triggers quarantine!
+        let added_externally_connectable_ids: BTreeSet<String> =
+            if old_c.effective_externally_connectable_ids.contains("*") {
+                BTreeSet::new()
+            } else {
+                new_c
+                    .effective_externally_connectable_ids
+                    .difference(&old_c.effective_externally_connectable_ids)
+                    .cloned()
+                    .collect()
+            };
+
         Ok(Self {
             added_permissions: new
                 .permissions
@@ -282,26 +349,14 @@ impl PermissionDiff {
                 .difference(&old_c.optional_host_permissions)
                 .cloned()
                 .collect(),
-            added_content_script_matches: new_c
-                .content_script_matches
-                .difference(&old_c.content_script_matches)
-                .cloned()
-                .collect(),
-            removed_content_script_exclude_matches: old_c
-                .content_script_exclude_matches
-                .difference(&new_c.content_script_exclude_matches)
-                .cloned()
-                .collect(),
+            added_content_script_matches,
+            removed_content_script_exclude_matches,
             added_externally_connectable_matches: new_c
                 .externally_connectable_matches
                 .difference(&old_c.externally_connectable_matches)
                 .cloned()
                 .collect(),
-            added_externally_connectable_ids: new_c
-                .externally_connectable_ids
-                .difference(&old_c.externally_connectable_ids)
-                .cloned()
-                .collect(),
+            added_externally_connectable_ids,
         })
     }
 
@@ -1303,22 +1358,49 @@ mod tests {
         );
         assert!(diff_cs.requires_human_reapproval());
 
-        // Removing content_scripts[].exclude_matches MUST quarantine (M6)!
-        let dropped_excl = ExtensionManifest {
-            version: "1.0.3".into(),
-            content_scripts: vec![ContentScriptEntry {
-                matches: vec!["https://example.com/*".into()],
-                exclude_matches: vec![],
-            }],
+        // Removing content_scripts[].exclude_matches from ONE script even when ANOTHER script
+        // still lists the same exclusion MUST quarantine (M6 per-script scope)!
+        let two_scripts = ExtensionManifest {
+            version: "1.0.2".into(),
+            content_scripts: vec![
+                ContentScriptEntry {
+                    matches: vec!["https://example.com/*".into()],
+                    exclude_matches: vec!["https://example.com/admin/*".into()],
+                },
+                ContentScriptEntry {
+                    matches: vec!["https://other.example/*".into()],
+                    exclude_matches: vec!["https://example.com/admin/*".into()],
+                },
+            ],
             ..added_cs.clone()
         };
-        let diff_excl = PermissionDiff::between(&added_cs, &dropped_excl).unwrap();
-        assert!(
-            diff_excl
-                .removed_content_script_exclude_matches
-                .contains("https://example.com/admin/*")
-        );
+        let dropped_one_script_excl = ExtensionManifest {
+            version: "1.0.3".into(),
+            content_scripts: vec![
+                ContentScriptEntry {
+                    matches: vec!["https://example.com/*".into()],
+                    exclude_matches: vec![],
+                },
+                ContentScriptEntry {
+                    matches: vec!["https://other.example/*".into()],
+                    exclude_matches: vec!["https://example.com/admin/*".into()],
+                },
+            ],
+            ..two_scripts.clone()
+        };
+        let diff_excl = PermissionDiff::between(&two_scripts, &dropped_one_script_excl).unwrap();
+        assert!(!diff_excl.removed_content_script_exclude_matches.is_empty());
         assert!(diff_excl.requires_human_reapproval());
+
+        // Removing `externally_connectable` altogether restores Chrome's default ("*" = all extensions) -> MUST quarantine (M6)!
+        let removed_ec = ExtensionManifest {
+            version: "1.0.5".into(),
+            externally_connectable: None,
+            ..added_cs.clone()
+        };
+        let diff_rm_ec = PermissionDiff::between(&added_cs, &removed_ec).unwrap();
+        assert!(diff_rm_ec.added_externally_connectable_ids.contains("*"));
+        assert!(diff_rm_ec.requires_human_reapproval());
 
         // Adding externally_connectable.ids MUST quarantine (M6)!
         let added_ext_id = ExtensionManifest {

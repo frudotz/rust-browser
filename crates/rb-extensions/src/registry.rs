@@ -8,7 +8,8 @@ use crate::crx3::extract_verified_crx3_zip_into_fd;
 use crate::crx3::extract_verified_crx3_zip_with_key_binding;
 use crate::crx3::{Crx3Error, Crx3VerifyPolicy, VerifiedCrx3, verify_crx3_file};
 use crate::manifest::{
-    ExtensionManifest, ManifestError, ManifestPolicy, PermissionDiff, open_regular_nofollow,
+    ContentScriptEntry, ExtensionManifest, ExternallyConnectable, ManifestError, ManifestPolicy,
+    PermissionDiff, open_regular_nofollow,
 };
 #[cfg(not(unix))]
 use crate::manifest::{compute_extension_digest, stage_and_verify_copy_non_unix};
@@ -30,7 +31,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-pub const LOCKFILE_VERSION: u32 = 1;
+pub const LOCKFILE_VERSION_V1: u32 = 1;
+pub const LOCKFILE_VERSION: u32 = 2;
 pub const MAX_LOCKFILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 
 #[derive(Debug, Error)]
@@ -123,6 +125,131 @@ struct SignedLockfile {
     hmac_sha256_hex: String,
 }
 
+// --- Legacy Lockfile v1 Schema (PR #3) for authenticated v1 -> v2 migration ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExtensionManifestV1 {
+    manifest_version: u32,
+    name: String,
+    version: String,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    optional_permissions: Vec<String>,
+    #[serde(default)]
+    host_permissions: Vec<String>,
+    #[serde(default)]
+    optional_host_permissions: Vec<String>,
+    #[serde(default)]
+    content_scripts: Vec<ContentScriptEntry>,
+    #[serde(default)]
+    externally_connectable: Option<ExternallyConnectable>,
+}
+
+impl From<ExtensionManifestV1> for ExtensionManifest {
+    fn from(v1: ExtensionManifestV1) -> Self {
+        Self {
+            manifest_version: v1.manifest_version,
+            name: v1.name,
+            version: v1.version,
+            key: None,
+            permissions: v1.permissions,
+            optional_permissions: v1.optional_permissions,
+            host_permissions: v1.host_permissions,
+            optional_host_permissions: v1.optional_host_permissions,
+            content_scripts: v1.content_scripts,
+            externally_connectable: v1.externally_connectable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PermissionDiffV1 {
+    added_permissions: std::collections::BTreeSet<String>,
+    added_optional_permissions: std::collections::BTreeSet<String>,
+    added_host_permissions: std::collections::BTreeSet<String>,
+    added_optional_host_permissions: std::collections::BTreeSet<String>,
+    added_content_script_matches: std::collections::BTreeSet<String>,
+    added_externally_connectable_matches: std::collections::BTreeSet<String>,
+}
+
+impl From<PermissionDiffV1> for PermissionDiff {
+    fn from(v1: PermissionDiffV1) -> Self {
+        Self {
+            added_permissions: v1.added_permissions,
+            added_optional_permissions: v1.added_optional_permissions,
+            added_host_permissions: v1.added_host_permissions,
+            added_optional_host_permissions: v1.added_optional_host_permissions,
+            added_content_script_matches: v1.added_content_script_matches,
+            removed_content_script_exclude_matches: std::collections::BTreeSet::new(),
+            added_externally_connectable_matches: v1.added_externally_connectable_matches,
+            added_externally_connectable_ids: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuarantinedUpdateV1 {
+    staged_digest: String,
+    staged_manifest: ExtensionManifestV1,
+    staged_dir: PathBuf,
+    diff: PermissionDiffV1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum InstallStateV1 {
+    Active,
+    QuarantinedPendingHumanApproval(Box<QuarantinedUpdateV1>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstalledExtensionV1 {
+    id: String,
+    runtime_mode: ExtensionRuntimeMode,
+    dir: PathBuf,
+    sha256_digest: String,
+    manifest: ExtensionManifestV1,
+    state: InstallStateV1,
+}
+
+impl From<InstalledExtensionV1> for InstalledExtension {
+    fn from(v1: InstalledExtensionV1) -> Self {
+        let state = match v1.state {
+            InstallStateV1::Active => InstallState::Active,
+            InstallStateV1::QuarantinedPendingHumanApproval(q) => {
+                InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                    staged_digest: q.staged_digest,
+                    staged_manifest: q.staged_manifest.into(),
+                    staged_dir: q.staged_dir,
+                    diff: q.diff.into(),
+                }))
+            }
+        };
+        Self {
+            id: v1.id,
+            runtime_mode: v1.runtime_mode,
+            provenance: InstallProvenance::UnpackedLocal,
+            dir: v1.dir,
+            sha256_digest: v1.sha256_digest,
+            manifest: v1.manifest.into(),
+            state,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignedLockfileV1 {
+    version: u32,
+    profile_binding: String,
+    entries: BTreeMap<String, InstalledExtensionV1>,
+    hmac_sha256_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LockfileVersionProbe {
+    version: u32,
+}
+
 /// Exclusive per-profile lock guard serializing concurrent registry instances & key creation (C3, M4).
 struct ProfileLockGuard {
     _file: File,
@@ -168,20 +295,29 @@ fn profile_binding_string(profile: &ProfileHandle) -> String {
     format!("{:?}:{}", profile.kind(), profile.data_dir().display())
 }
 
-fn compute_lockfile_hmac(
+fn compute_lockfile_hmac_raw(
     key: &SecretToken,
     version: u32,
     profile_binding: &str,
-    entries: &BTreeMap<String, InstalledExtension>,
+    entries_json: &[u8],
 ) -> String {
-    let entries_json = serde_json::to_vec(entries).expect("entries serializable");
     let mut payload = Vec::with_capacity(32 + profile_binding.len() + entries_json.len());
     payload.extend_from_slice(b"rb-ext-lockfile-hmac-v1:");
     payload.extend_from_slice(&version.to_le_bytes());
     payload.extend_from_slice(&(profile_binding.len() as u64).to_le_bytes());
     payload.extend_from_slice(profile_binding.as_bytes());
-    payload.extend_from_slice(&entries_json);
+    payload.extend_from_slice(entries_json);
     hmac_sha256_hex(key.as_key_bytes(), &payload)
+}
+
+fn compute_lockfile_hmac<T: Serialize>(
+    key: &SecretToken,
+    version: u32,
+    profile_binding: &str,
+    entries: &BTreeMap<String, T>,
+) -> String {
+    let entries_json = serde_json::to_vec(entries).expect("entries serializable");
+    compute_lockfile_hmac_raw(key, version, profile_binding, &entries_json)
 }
 
 fn write_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
@@ -367,18 +503,39 @@ impl ExtensionRegistry {
         if (raw.len() as u64) > MAX_LOCKFILE_BYTES {
             return Err(RegistryError::LockfileTooLarge);
         }
-        let signed: SignedLockfile = serde_json::from_slice(&raw)?;
-        if signed.version != LOCKFILE_VERSION {
-            return Err(RegistryError::UnsupportedLockfileVersion(signed.version));
+        let probe: LockfileVersionProbe = serde_json::from_slice(&raw)?;
+        match probe.version {
+            LOCKFILE_VERSION => {
+                let signed: SignedLockfile = serde_json::from_slice(&raw)?;
+                if signed.profile_binding != binding {
+                    return Err(RegistryError::IntegrityCheckFailed);
+                }
+                let expected =
+                    compute_lockfile_hmac(mac_key, signed.version, &binding, &signed.entries);
+                if !ct_eq(expected.as_bytes(), signed.hmac_sha256_hex.as_bytes()) {
+                    return Err(RegistryError::IntegrityCheckFailed);
+                }
+                Ok(signed.entries)
+            }
+            LOCKFILE_VERSION_V1 => {
+                // Authenticated v1 -> v2 migration: verify exact PR #3 v1 HMAC before upgrading!
+                let signed_v1: SignedLockfileV1 = serde_json::from_slice(&raw)?;
+                if signed_v1.profile_binding != binding {
+                    return Err(RegistryError::IntegrityCheckFailed);
+                }
+                let expected =
+                    compute_lockfile_hmac(mac_key, signed_v1.version, &binding, &signed_v1.entries);
+                if !ct_eq(expected.as_bytes(), signed_v1.hmac_sha256_hex.as_bytes()) {
+                    return Err(RegistryError::IntegrityCheckFailed);
+                }
+                Ok(signed_v1
+                    .entries
+                    .into_iter()
+                    .map(|(k, v)| (k, InstalledExtension::from(v)))
+                    .collect())
+            }
+            other => Err(RegistryError::UnsupportedLockfileVersion(other)),
         }
-        if signed.profile_binding != binding {
-            return Err(RegistryError::IntegrityCheckFailed);
-        }
-        let expected = compute_lockfile_hmac(mac_key, signed.version, &binding, &signed.entries);
-        if !ct_eq(expected.as_bytes(), signed.hmac_sha256_hex.as_bytes()) {
-            return Err(RegistryError::IntegrityCheckFailed);
-        }
-        Ok(signed.entries)
     }
 
     /// Open or initialize an extension registry bound strictly to a `ProfileKind::Human` profile.
@@ -897,43 +1054,53 @@ impl ExtensionRegistry {
             .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
             .clone();
 
-        // Merge caller policy with persisted provenance (cannot weaken original publisher pins — M2!)
-        let mut effective_policy = crx_policy.clone();
-        effective_policy.expected_extension_id = Some(id.to_string());
-        let persisted_dev_hash = match &existing.provenance {
+        // Enforce caller policy AND persisted provenance policy INDEPENDENTLY (never union-weaken — M2)!
+        let mut caller_policy = crx_policy.clone();
+        caller_policy.expected_extension_id = Some(id.to_string());
+        let (verified, zip_bytes) = verify_crx3_file(crx_path, &caller_policy)?;
+
+        let persisted_publisher_hashes_hex: Vec<String> = match &existing.provenance {
             InstallProvenance::SignedCrx3 {
                 developer_spki_sha256_hex,
                 required_publisher_key_hashes_hex,
             } => {
-                for h_hex in required_publisher_key_hashes_hex {
-                    let decoded =
-                        hex::decode(h_hex).map_err(|_| RegistryError::IntegrityCheckFailed)?;
-                    if decoded.len() != 32 {
-                        return Err(RegistryError::IntegrityCheckFailed);
-                    }
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&decoded);
-                    if !effective_policy
-                        .required_publisher_key_hashes
-                        .contains(&arr)
-                    {
-                        effective_policy.required_publisher_key_hashes.push(arr);
+                if !ct_eq(
+                    verified.developer_public_key_sha256_hex.as_bytes(),
+                    developer_spki_sha256_hex.as_bytes(),
+                ) {
+                    return Err(RegistryError::Crx3(Crx3Error::CrxIdMismatch));
+                }
+                // Independently enforce persisted publisher pin set (cannot be bypassed by caller hashes!).
+                if !required_publisher_key_hashes_hex.is_empty() {
+                    let matches_persisted_pub = verified.verified_proofs.iter().any(|proof| {
+                        required_publisher_key_hashes_hex.iter().any(|req_hex| {
+                            ct_eq(proof.public_key_sha256_hex.as_bytes(), req_hex.as_bytes())
+                        })
+                    });
+                    if !matches_persisted_pub {
+                        return Err(RegistryError::Crx3(
+                            Crx3Error::MissingRequiredPublisherProof,
+                        ));
                     }
                 }
-                Some(developer_spki_sha256_hex.clone())
+                // Never widen a persisted non-empty publisher allowlist; if persisted was empty
+                // and caller pinned a publisher, adopt the stricter caller policy.
+                if !required_publisher_key_hashes_hex.is_empty() {
+                    required_publisher_key_hashes_hex.clone()
+                } else {
+                    caller_policy
+                        .required_publisher_key_hashes
+                        .iter()
+                        .map(hex::encode)
+                        .collect()
+                }
             }
-            InstallProvenance::UnpackedLocal => None,
+            InstallProvenance::UnpackedLocal => caller_policy
+                .required_publisher_key_hashes
+                .iter()
+                .map(hex::encode)
+                .collect(),
         };
-
-        let (verified, zip_bytes) = verify_crx3_file(crx_path, &effective_policy)?;
-        if let Some(expected_dev_hash) = persisted_dev_hash
-            && !ct_eq(
-                verified.developer_public_key_sha256_hex.as_bytes(),
-                expected_dev_hash.as_bytes(),
-            )
-        {
-            return Err(RegistryError::Crx3(Crx3Error::CrxIdMismatch));
-        }
 
         let (staged_dir, new_manifest, new_digest) = self.stage_crx3_zip_into_store_locked(
             id,
@@ -945,11 +1112,7 @@ impl ExtensionRegistry {
 
         let new_provenance = InstallProvenance::SignedCrx3 {
             developer_spki_sha256_hex: verified.developer_public_key_sha256_hex.clone(),
-            required_publisher_key_hashes_hex: effective_policy
-                .required_publisher_key_hashes
-                .iter()
-                .map(hex::encode)
-                .collect(),
+            required_publisher_key_hashes_hex: persisted_publisher_hashes_hex,
         };
 
         let updated = if diff.requires_human_reapproval() {
@@ -1401,6 +1564,34 @@ mod tests {
             ))
         ));
 
+        // Caller passing a DIFFERENT publisher pin MUST NOT weaken persisted publisher pin (M2)!
+        let attacker_pub = make_key();
+        let attacker_pub_spki = attacker_pub.verifying_key().to_public_key_der().unwrap();
+        let attacker_pub_hash = spki_sha256(attacker_pub_spki.as_bytes());
+        let crx_attacker_pub = build_signed_crx3(
+            &zip_v2,
+            &[],
+            &[&dev_key, &attacker_pub],
+            dev_spki.as_bytes(),
+        )
+        .unwrap();
+        let crx_attacker_pub_path = tmp.path().join("ext-attacker-pub.crx");
+        fs::write(&crx_attacker_pub_path, &crx_attacker_pub).unwrap();
+        assert!(matches!(
+            reg.stage_update_crx3(
+                &expected_id,
+                &crx_attacker_pub_path,
+                &Crx3VerifyPolicy {
+                    required_publisher_key_hashes: vec![attacker_pub_hash],
+                    expected_extension_id: None,
+                },
+                &ManifestPolicy::default()
+            ),
+            Err(RegistryError::Crx3(
+                Crx3Error::MissingRequiredPublisherProof
+            ))
+        ));
+
         // Update signed by a DIFFERENT developer key MUST be rejected (key/ID pinning)!
         let crx_wrong_dev =
             build_signed_crx3(&zip_v2, &[], &[&other_key, &pub_key], other_spki.as_bytes())
@@ -1434,5 +1625,66 @@ mod tests {
             staged.state,
             InstallState::QuarantinedPendingHumanApproval(_)
         ));
+    }
+
+    #[test]
+    fn migrates_authenticated_v1_lockfile_without_rejecting_existing_registries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "legacy-v1").unwrap();
+        let mac_key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let store_root = human.data_dir().join("extensions_store");
+        fs::create_dir_all(&store_root).unwrap();
+
+        let ext_dir = store_root.join("legacy-ext-0123456789abcdef");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Legacy","version":"1.0.0","permissions":["activeTab"]}"#,
+        )
+        .unwrap();
+        let digest = crate::manifest::compute_extension_digest(&ext_dir).unwrap();
+
+        let mut v1_entries = BTreeMap::new();
+        v1_entries.insert(
+            "legacy-ext".to_string(),
+            InstalledExtensionV1 {
+                id: "legacy-ext".into(),
+                runtime_mode: ExtensionRuntimeMode::CefChromeStyleNative,
+                dir: ext_dir.clone(),
+                sha256_digest: digest,
+                manifest: ExtensionManifestV1 {
+                    manifest_version: 3,
+                    name: "Legacy".into(),
+                    version: "1.0.0".into(),
+                    permissions: vec!["activeTab".into()],
+                    optional_permissions: vec![],
+                    host_permissions: vec![],
+                    optional_host_permissions: vec![],
+                    content_scripts: vec![],
+                    externally_connectable: None,
+                },
+                state: InstallStateV1::Active,
+            },
+        );
+        let binding = profile_binding_string(&human);
+        let v1_hmac = compute_lockfile_hmac(&mac_key, LOCKFILE_VERSION_V1, &binding, &v1_entries);
+        let signed_v1 = SignedLockfileV1 {
+            version: LOCKFILE_VERSION_V1,
+            profile_binding: binding,
+            entries: v1_entries,
+            hmac_sha256_hex: v1_hmac,
+        };
+        let lock_path = human.data_dir().join("extensions.lock.json");
+        fs::write(&lock_path, serde_json::to_vec_pretty(&signed_v1).unwrap()).unwrap();
+
+        // Opening an authenticated PR #3 v1 lockfile MUST succeed cleanly!
+        let reg = ExtensionRegistry::open(human, mac_key).unwrap();
+        assert_eq!(reg.entries().len(), 1);
+        assert_eq!(
+            reg.entries()["legacy-ext"].provenance,
+            InstallProvenance::UnpackedLocal
+        );
+        assert_eq!(reg.verified_active_dirs().unwrap(), vec![ext_dir]);
     }
 }

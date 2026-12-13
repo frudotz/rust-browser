@@ -5,7 +5,7 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
-    ui_state::BLANK,
+    ui_state::{ApprovalIntent, BLANK},
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
@@ -20,6 +20,7 @@ struct Companion {
     focus: FocusHandle,
     input: Option<String>,
     message: String,
+    approval: ApprovalIntent,
     restart: Rc<RefCell<Option<ProfileKind>>>,
 }
 
@@ -34,6 +35,8 @@ enum Action {
     Go,
     Restart(ProfileKind),
     Stage,
+    Review(String, String),
+    CancelReview,
     Approve(String, String),
     Reject(String),
     Revoke(String),
@@ -46,6 +49,9 @@ enum Action {
 impl Companion {
     fn act(&mut self, action: &Action, cx: &mut Context<Self>) {
         self.message.clear();
+        if !matches!(action, Action::Approve(..)) {
+            self.approval.clear();
+        }
         let result = (|| -> Result<()> {
             let mut guard = self.shell.borrow_mut();
             let app = guard.as_mut().ok_or("Session closed")?;
@@ -97,6 +103,7 @@ impl Companion {
                                 .file_name()
                                 .and_then(|name| name.to_str())
                                 .unwrap_or_default();
+                            this.approval.clear();
                             this.message = match app.stage_extension(id, path) {
                                 Ok(()) => {
                                     "Quarantined for review. Running extensions change on restart."
@@ -109,7 +116,12 @@ impl Companion {
                     })
                     .detach();
                 }
+                Action::Review(id, digest) => self.approval.begin(id, digest),
+                Action::CancelReview => {}
                 Action::Approve(id, digest) => {
+                    if !self.approval.consume(id, digest) {
+                        return Err("Review this version again before approving.".into());
+                    }
                     app.approve_extension(id, digest)?;
                     self.message = "Approved for next launch".into();
                 }
@@ -138,6 +150,7 @@ impl Companion {
         cx.notify();
     }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.approval.clear();
         let key = &event.keystroke;
         match (key.modifiers.platform, key.key.as_str()) {
             (true, "l" | "a") => self.input = Some(String::new()),
@@ -340,10 +353,24 @@ impl Render for Companion {
                     .into(),
                     Action::Reject(id.clone()),
                 ));
-                if !app.safe_mode() {
+                if kind == ProfileKind::Human && !app.safe_mode() {
+                    if self.approval.matches(&id, e.digest) {
+                        // Keep Cancel in the position of the first click.
+                        decisions = decisions.child(button("Cancel".into(), Action::CancelReview));
+                        page = page
+                            .child(decisions)
+                            .child(div().mt_3().text_color(rgb(0xffca76)).child(format!(
+                                "Allow {id} to use the permissions above on next launch?"
+                            )))
+                            .child(row().child(button(
+                                "Confirm approval".into(),
+                                Action::Approve(id, e.digest.into()),
+                            )));
+                        continue;
+                    }
                     decisions = decisions.child(button(
-                        "Approve this version".into(),
-                        Action::Approve(id, e.digest.into()),
+                        "Review approval…".into(),
+                        Action::Review(id, e.digest.into()),
                     ));
                 }
                 page = page.child(decisions);
@@ -451,6 +478,7 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             focus,
                             input: None,
                             message: String::new(),
+                            approval: ApprovalIntent::default(),
                             restart,
                         }
                     })

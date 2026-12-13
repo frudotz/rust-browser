@@ -87,3 +87,50 @@ impl<'a> From<&'a InstalledExtension> for ExtensionRow<'a> {
         }
     }
 }
+
+/// Transient UI intent only. The registry independently verifies the staged bytes.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Default)]
+pub(crate) struct ApprovalIntent(Option<(String, String)>);
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+impl ApprovalIntent {
+    pub fn begin(&mut self, id: &str, digest: &str) {
+        self.0 = Some((id.into(), digest.into()));
+    }
+
+    pub fn matches(&self, id: &str, digest: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(extension, hash)| extension == id && hash == digest)
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn consume(&mut self, id: &str, digest: &str) -> bool {
+        let valid = self.matches(id, digest);
+        self.clear();
+        valid
+    }
+}
+
+#[test]
+fn confirmation_is_cancelable_single_use_and_version_bound() {
+    let mut intent = ApprovalIntent::default();
+    assert!(!intent.consume("a", "1"));
+    intent.begin("a", "1");
+    assert!(!intent.consume("b", "1"));
+    assert!(!intent.consume("a", "1"));
+    intent.begin("a", "1");
+    assert!(!intent.consume("a", "2"));
+    intent.begin("a", "1");
+    intent.clear();
+    assert!(!intent.consume("a", "1"));
+    intent.begin("a", "1");
+    intent.begin("b", "2");
+    assert!(!intent.matches("a", "1"));
+    assert!(intent.consume("b", "2"));
+    assert!(!intent.consume("b", "2"));
+}

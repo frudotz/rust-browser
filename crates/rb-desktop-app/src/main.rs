@@ -19,6 +19,8 @@ fn main() -> Result<()> {
                         .ok_or(USAGE)?,
                 ))
             }
+            #[cfg(all(feature = "gpui-window", target_os = "macos"))]
+            "--native-smoke" if mode.is_none() => mode = Some(arg),
             "--safe-mode" => safe = true,
             "--ephemeral" => kind = ProfileKind::Ephemeral,
             "--headless-smoke" | "--interactive-repl" if mode.is_none() => mode = Some(arg),
@@ -34,7 +36,9 @@ fn main() -> Result<()> {
         Some("--headless-smoke") => driver::smoke(&root, kind, safe),
         Some("--interactive-repl") => driver::repl(&root, kind, safe),
         #[cfg(all(feature = "gpui-window", target_os = "macos"))]
-        None => rb_desktop_app::gpui_view::run(root, kind, safe),
+        None | Some("--native-smoke") => {
+            rb_desktop_app::gpui_view::run(root, kind, safe, mode.is_some())
+        }
         _ => Err(USAGE.into()),
     }
 }

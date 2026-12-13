@@ -64,6 +64,66 @@ def detect_gpui_version():
     return m.group(1) if m else "unknown"
 
 
+def package_bundle(rust_bin, app, cef_dir, name, bundle_id):
+    if app.exists():
+        shutil.rmtree(app)
+    macos = app / "Contents" / "MacOS"
+    fws = app / "Contents" / "Frameworks"
+    macos.mkdir(parents=True)
+    fws.mkdir(parents=True)
+
+    shutil.copy2(rust_bin, macos / name)
+    write_plist(
+        app / "Contents" / "Info.plist",
+        name,
+        bundle_id,
+        False,
+    )
+
+    fw_src = cef_dir / "Release" / "Chromium Embedded Framework.framework"
+    subprocess.check_call(
+        ["cp", "-cR", str(fw_src), str(fws / "Chromium Embedded Framework.framework")]
+    )
+
+    helper_tmp = app.parent / (name + "HelperBin")
+    inc = ["-I", str(cef_dir), "-std=c++17", "-O2", "-DOS_MAC", "-DWRAPPING_CEF_SHARED"]
+    loader_mm = str(cef_dir / "libcef_dll" / "wrapper" / "cef_scoped_library_loader_mac.mm")
+    sandbox_mm = str(cef_dir / "libcef_dll" / "wrapper" / "cef_scoped_sandbox_context_mac.mm")
+    dylib_cc = str(cef_dir / "libcef_dll" / "wrapper" / "libcef_dll_dylib.cc")
+    subprocess.check_call(
+        [
+            "clang++",
+            *inc,
+            "poc/phase02/cef_opt/helper.mm",
+            loader_mm,
+            sandbox_mm,
+            dylib_cc,
+            "-framework",
+            "Foundation",
+            "-o",
+            str(helper_tmp),
+        ]
+    )
+    for suffix, bid_suf in [
+        ("Helper", "helper"),
+        ("Helper (GPU)", "helper.gpu"),
+        ("Helper (Renderer)", "helper.renderer"),
+        ("Helper (Plugin)", "helper.plugin"),
+        ("Helper (Alerts)", "helper.alerts"),
+    ]:
+        hname = f"{name} {suffix}"
+        happ = fws / f"{hname}.app"
+        (happ / "Contents" / "MacOS").mkdir(parents=True)
+        shutil.copy2(helper_tmp, happ / "Contents" / "MacOS" / hname)
+        write_plist(
+            happ / "Contents" / "Info.plist",
+            hname,
+            f"{bundle_id}.{bid_suf}",
+            True,
+        )
+    helper_tmp.unlink(missing_ok=True)
+
+
 def build_bundle():
     env = {
         **os.environ,
@@ -89,63 +149,7 @@ def build_bundle():
     rust_bin = CACHE / "target" / "release" / "stage-d-chrome-style"
     assert rust_bin.exists(), f"missing built binary {rust_bin}"
 
-    if APP.exists():
-        shutil.rmtree(APP)
-    macos = APP / "Contents" / "MacOS"
-    fws = APP / "Contents" / "Frameworks"
-    macos.mkdir(parents=True)
-    fws.mkdir(parents=True)
-
-    shutil.copy2(rust_bin, macos / "StageDChromeStyle")
-    write_plist(
-        APP / "Contents" / "Info.plist",
-        "StageDChromeStyle",
-        "org.rustbrowser.stagedchromestyle",
-        False,
-    )
-
-    fw_src = CEF_DIR / "Release" / "Chromium Embedded Framework.framework"
-    subprocess.check_call(
-        ["cp", "-cR", str(fw_src), str(fws / "Chromium Embedded Framework.framework")]
-    )
-
-    helper_tmp = CACHE / "StageDHelperBin"
-    inc = ["-I", str(CEF_DIR), "-std=c++17", "-O2", "-DOS_MAC", "-DWRAPPING_CEF_SHARED"]
-    loader_mm = str(CEF_DIR / "libcef_dll" / "wrapper" / "cef_scoped_library_loader_mac.mm")
-    sandbox_mm = str(CEF_DIR / "libcef_dll" / "wrapper" / "cef_scoped_sandbox_context_mac.mm")
-    dylib_cc = str(CEF_DIR / "libcef_dll" / "wrapper" / "libcef_dll_dylib.cc")
-    subprocess.check_call(
-        [
-            "clang++",
-            *inc,
-            "poc/phase02/cef_opt/helper.mm",
-            loader_mm,
-            sandbox_mm,
-            dylib_cc,
-            "-framework",
-            "Foundation",
-            "-o",
-            str(helper_tmp),
-        ]
-    )
-    for suffix, bid_suf in [
-        ("Helper", "helper"),
-        ("Helper (GPU)", "helper.gpu"),
-        ("Helper (Renderer)", "helper.renderer"),
-        ("Helper (Plugin)", "helper.plugin"),
-        ("Helper (Alerts)", "helper.alerts"),
-    ]:
-        hname = f"StageDChromeStyle {suffix}"
-        happ = fws / f"{hname}.app"
-        (happ / "Contents" / "MacOS").mkdir(parents=True)
-        shutil.copy2(helper_tmp, happ / "Contents" / "MacOS" / hname)
-        write_plist(
-            happ / "Contents" / "Info.plist",
-            hname,
-            f"org.rustbrowser.stagedchromestyle.{bid_suf}",
-            True,
-        )
-    helper_tmp.unlink(missing_ok=True)
+    package_bundle(rust_bin, APP, CEF_DIR, "StageDChromeStyle", "org.rustbrowser.stagedchromestyle")
     resolved_gpui_version = detect_gpui_version()
     # Remove temporary Cargo.lock copy from poc dir to keep git status clean
     lock_dst.unlink(missing_ok=True)

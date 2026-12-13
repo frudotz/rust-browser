@@ -1,3 +1,8 @@
+use rb_desktop::shell::{Locale, QuarantinePrompt};
+use rb_extensions::manifest::ExtensionManifest;
+use rb_extensions::registry::{InstallState, InstalledExtension};
+use serde::Serialize;
+
 use rb_storage::session::MAX_TAB_URL_BYTES;
 use url::Url;
 
@@ -52,11 +57,6 @@ fn address_policy() {
         assert_eq!(normalize_address(invalid), Err(BLOCKED));
     }
 }
-
-use rb_desktop::shell::{Locale, QuarantinePrompt};
-use rb_extensions::manifest::ExtensionManifest;
-use rb_extensions::registry::{InstallState, InstalledExtension};
-use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct ExtensionRow<'a> {

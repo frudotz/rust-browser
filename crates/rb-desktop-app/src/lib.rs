@@ -5,3 +5,6 @@ pub mod downloads;
 pub mod driver;
 pub mod ui_state;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(all(feature = "gpui-window", target_os = "macos"))]
+pub mod gpui_view;

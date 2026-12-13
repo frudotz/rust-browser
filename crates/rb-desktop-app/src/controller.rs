@@ -90,7 +90,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 return Err("Agent profiles cannot use the interactive shell".into());
             }
         };
-        engine.start(session.launch())?;
+        if let Err(err) = engine.start(session.launch()) {
+            session.launch().cleanup()?;
+            return Err(err.into());
+        }
         let mut app = Self {
             session,
             engine,
@@ -150,14 +153,14 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if self.shell().tabs().len() >= MAX_SESSION_TABS {
             return Err("Tab limit reached".into());
         }
-        let previous = self.shell().active_tab().map(|t| t.id);
+        let previous = self.shell().active_tab().cloned();
         let id = self.session.shell_mut().open_tab(&url, "New tab");
         if let Err(err) = self.engine.send(id, Command::Open(&url)) {
             self.session.shell_mut().close_tab(id);
             if let Some(prev) = previous
-                && !self.active().is_suspended
+                && !prev.is_suspended
             {
-                self.activate(prev)?;
+                self.activate(prev.id)?;
             }
             return Err(err.into());
         }
@@ -195,15 +198,28 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             .iter()
             .find(|t| t.id == id)
             .ok_or("Unknown tab")?;
-        if !tab.is_suspended {
-            self.engine.send(id, Command::Close)?;
+        if tab.is_suspended {
+            return self.remove(id);
         }
-        self.remove(id)
+        // A page may cancel a native close. Keep it until CEF acknowledges closure.
+        self.engine.send(id, Command::Close)?;
+        self.poll()?;
+        Ok(())
     }
     fn remove(&mut self, id: u64) -> Result<()> {
         self.session.shell_mut().close_tab(id);
         if self.shell().tabs().is_empty() {
-            self.open_tab(BLANK)?;
+            if let Err(err) = self.open_tab(BLANK) {
+                // A failed renderer creation must still leave a selectable tab.
+                if self.shell().tabs().is_empty() {
+                    let shell = self.session.shell_mut();
+                    let id = shell.open_tab(BLANK, "Retry");
+                    let tab = shell.tab_mut(id).unwrap();
+                    tab.is_suspended = true;
+                    tab.is_loading = false;
+                }
+                return Err(err);
+            }
         } else {
             self.focus_active()?;
         }
@@ -255,6 +271,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             }
             match event {
                 Event::Closed => self.remove(id)?,
+                Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
+                Event::Download { name, source, file } => self.download(&name, &source, file)?,
                 Event::Loading {
                     busy,
                     back,

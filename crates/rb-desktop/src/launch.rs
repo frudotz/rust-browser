@@ -7,7 +7,8 @@
 //!   and materializing descriptor-pinned `0700`-dir / `0400`-file session copies on Unix while
 //!   failing closed on unsupported non-Unix targets (M4).
 
-use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
+use rb_core::net_policy::NetworkPolicy;
+use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind, ProfileManager};
 use rb_extensions::ExtensionRuntimeMode;
 use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_net_proxy::LocalEnforcementProxy;
@@ -175,13 +176,28 @@ pub struct PreparedCefLaunch {
     /// Dropping without calling [`Self::mark_clean_shutdown`] records an unclean exit on next start.
     #[serde(skip)]
     session_lease: Option<ActiveSessionLease>,
+    /// Original already-authenticated [`SessionStore`] bound to this launch's `MasterKeyProvider`
+    /// so [`Self::mark_clean_shutdown`] can never reopen storage under a different provider (M5).
+    #[serde(skip)]
+    session_store: Option<SessionStore>,
 }
 
 impl std::fmt::Debug for PreparedCefLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedCefLaunch")
-            .field("plan", &self.plan)
-            .field("runtime_session_dir", &self.runtime_session_dir)
+            .field("runtime_mode", &self.plan.runtime_mode)
+            .field("recovery_mode", &self.plan.recovery_mode)
+            .field("profile_kind", &self.plan.profile_kind)
+            .field(
+                "start_url",
+                &NetworkPolicy::default().sanitize_url_for_log(&self.plan.start_url),
+            )
+            .field("extension_count", &self.plan.verified_extension_dirs.len())
+            .field("arg_count", &self.plan.args.len())
+            .field(
+                "has_runtime_session_dir",
+                &self.runtime_session_dir.is_some(),
+            )
             .field("session_summary", &self.session_summary)
             .field("has_bound_proxy", &self._bound_proxy.is_some())
             .field("session_lease_held", &self.session_lease_held)
@@ -240,21 +256,15 @@ impl PreparedCefLaunch {
     }
 
     /// Persist a clean browser exit, resetting the crash-loop counter and releasing the exclusive
-    /// session lease using the default [`ProfileKeyFileProvider`].
-    pub fn mark_clean_shutdown(self, profile: &ProfileHandle) -> Result<(), DesktopLaunchError> {
-        self.mark_clean_shutdown_with_provider(profile, &ProfileKeyFileProvider)
-    }
-
-    /// Persist a clean browser exit using a caller-supplied [`MasterKeyProvider`] (such as
-    /// `WindowsDpapiKeyProvider`, `MacOsKeychainKeyProvider`, or `ProfileKeyFileProvider`).
-    pub fn mark_clean_shutdown_with_provider(
+    /// session lease through the ORIGINAL already-authenticated [`SessionStore`] bound at launch
+    /// (prevents switching [`MasterKeyProvider`] or creating unwanted keyfiles at shutdown — M5).
+    pub fn mark_clean_shutdown(
         mut self,
         profile: &ProfileHandle,
-        key_provider: &dyn MasterKeyProvider,
     ) -> Result<(), DesktopLaunchError> {
-        if let Some(lease) = self.session_lease.take() {
+        if let (Some(store), Some(lease)) = (self.session_store.take(), self.session_lease.take()) {
             self.session_lease_held = false;
-            let store = SessionStore::open(profile.clone(), key_provider)?;
+            ProfileManager::authorize_access(profile, store.profile())?;
             store.mark_clean_shutdown(lease)?;
         }
         Ok(())
@@ -550,19 +560,25 @@ pub fn prepare_verified_cef_launch_with_provider(
 
     // 2. For Human profiles, acquire the exclusive authenticated SessionStore lease and enforce
     //    the crash-loop circuit breaker (never downgrade SafeModeLazyRestore!).
-    let (session_lease, session_startup, session_summary, effective_recovery) =
+    let (session_store, session_lease, session_startup, session_summary, effective_recovery) =
         if profile.kind() == ProfileKind::Human {
             let store = SessionStore::open(profile.clone(), key_provider)?;
             let (lease, mut decision) = store.begin_session()?;
             let effective = combine_recovery_mode(decision.recovery_mode, requested_recovery_mode);
             // Synchronize the startup decision's recovery_mode with the effective mode so
-            // downstream shell restoration (e.g. CompanionShellState::apply_session_startup_decision)
+            // downstream shell restoration (e.g. CompanionShellState::restore_from_session_startup)
             // never eagerly restores tabs when SafeModeLazyRestore was explicitly requested!
             decision.recovery_mode = effective;
             let summary = RedactedSessionSummary::from_decision(&decision);
-            (Some(lease), Some(decision), Some(summary), effective)
+            (
+                Some(store),
+                Some(lease),
+                Some(decision),
+                Some(summary),
+                effective,
+            )
         } else {
-            (None, None, None, requested_recovery_mode)
+            (None, None, None, None, requested_recovery_mode)
         };
 
     // 3. Materialize verified runtime extensions (suppressed completely in SafeModeLazyRestore!).
@@ -591,6 +607,7 @@ pub fn prepare_verified_cef_launch_with_provider(
             session_startup,
             _bound_proxy: bound_proxy.cloned(),
             session_lease,
+            session_store,
         }),
         Err(e) => {
             let _ = cleanup_runtime_session_dir(session_dir.as_deref());

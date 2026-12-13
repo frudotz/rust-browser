@@ -268,6 +268,10 @@ impl SessionStore {
         Ok(store)
     }
 
+    pub fn profile(&self) -> &ProfileHandle {
+        &self.profile
+    }
+
     /// Genuinely read-only inspection without creating directories, keys, or lockfiles.
     pub fn inspect_readonly_summary(
         profile: &ProfileHandle,

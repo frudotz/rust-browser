@@ -23,7 +23,7 @@ use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::{
-    active_os_sandbox_name, build_sandboxed_command, run_sandboxed_parse,
+    SandboxError, active_os_sandbox_name, run_sandboxed_escape_probe, run_sandboxed_parse,
 };
 use rb_storage::downloads::sanitize_download_filename;
 use rb_storage::os_key::os_key_backend_name;
@@ -771,36 +771,34 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let port_str = live_tcp
-                .local_addr()
-                .map(|a| a.port().to_string())
-                .unwrap_or_else(|_| "80".to_string());
-            let mut probe_cmd =
-                match build_sandboxed_command(&bin, &["--self-test-sandbox-escape", &port_str]) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": false,
-                                "error_category": "unsupported_os_sandbox_platform",
-                                "sandbox_mechanism": active_os_sandbox_name(),
-                            })
-                        );
-                        std::process::exit(1);
-                    }
-                };
-            probe_cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
-            let out = {
-                let _spawn_guard = rb_core::acquire_spawn_fd_lock();
-                probe_cmd.output()
-            };
-            drop(live_tcp);
-            let out = match out {
-                Ok(o) if o.status.success() => o,
-                _ => {
+            let live_port = live_tcp.local_addr().map(|a| a.port()).unwrap_or(80);
+            let probe_report = match run_sandboxed_escape_probe(&bin, live_port, None) {
+                Ok(v) if v["all_permission_denied"] == true => v,
+                Ok(_) => {
+                    drop(live_tcp);
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error_category": "sandbox_probe_not_all_denied",
+                        })
+                    );
+                    std::process::exit(1);
+                }
+                Err(SandboxError::UnsupportedPlatform) => {
+                    drop(live_tcp);
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error_category": "unsupported_os_sandbox_platform",
+                            "sandbox_mechanism": active_os_sandbox_name(),
+                        })
+                    );
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    drop(live_tcp);
                     println!(
                         "{}",
                         serde_json::json!({
@@ -812,20 +810,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let probe_report: serde_json::Value =
-                match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    Ok(v) if v["all_permission_denied"] == true => v,
-                    _ => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ok": false,
-                                "error_category": "sandbox_probe_not_all_denied",
-                            })
-                        );
-                        std::process::exit(1);
-                    }
-                };
+            drop(live_tcp);
             let positive_ok = run_sandboxed_parse(
                 &bin,
                 &ParseRequest {
@@ -849,7 +834,7 @@ fn main() {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true,
-                    "sandbox_mechanism": active_os_sandbox_name(),
+                    "sandbox_mechanism": probe_report["sandbox_mechanism"],
                     "os_key_backend": os_key_backend_name(),
                     "escape_probe": probe_report,
                     "positive_parse_ok": true,
@@ -896,7 +881,7 @@ fn main() {
                     },
                     "security_gates": security,
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) + macOS Seatbelt & Linux Landlock/seccomp-bpf parser worker proofs verified; active Chromium renderer & Windows AppContainer sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) + macOS Seatbelt & Linux seccomp-bpf (with runtime-reported optional Landlock LSM) parser worker proofs verified; active Chromium renderer & Windows AppContainer sandbox proofs pending",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",

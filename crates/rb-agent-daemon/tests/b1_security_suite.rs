@@ -44,10 +44,12 @@ use rb_parser_worker::ParseRequest;
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use rb_parser_worker::sandbox::{build_sandboxed_command, run_sandboxed_parse};
+use rb_parser_worker::sandbox::{run_sandboxed_escape_probe, run_sandboxed_parse};
 #[cfg(unix)]
 use serde_json::json;
 
@@ -106,37 +108,31 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     );
 
     // Bind a REAL listening TCP socket on 127.0.0.1 so an unsandboxed connect WOULD succeed!
-    // Inside Seatbelt, connecting to this live port MUST specifically fail with PermissionDenied!
+    // Also open a sensitive file and explicitly clear FD_CLOEXEC to prove pre_exec descriptor
+    // hygiene closes ALL inherited non-stdio FDs >= 3 on exec (M2)!
     let live_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let live_port = live_tcp.local_addr().unwrap().port();
-    let port_str = live_port.to_string();
 
-    let mut probe_cmd = build_sandboxed_command(&bin, &["--self-test-sandbox-escape", &port_str])
-        .expect("build Seatbelt command");
-    probe_cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let probe_child = {
-        let _spawn_guard = rb_core::acquire_spawn_fd_lock();
-        probe_cmd.spawn().expect("spawn sandbox-exec self-test")
-    };
-    let out = probe_child
-        .wait_with_output()
-        .expect("wait for sandbox-exec self-test");
-    assert!(
-        out.status.success(),
-        "sandbox escape self-test failed (exit={:?}): stdout={} stderr={}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("parse self-test JSON");
+    let secret_tmp = tempfile::tempdir().unwrap();
+    let secret_path = secret_tmp.path().join("inherited-secret.txt");
+    std::fs::write(&secret_path, b"INHERITED_FD_SECRET").unwrap();
+    let leaked_file = std::fs::File::open(&secret_path).unwrap();
+    let leaked_fd = std::os::fd::AsRawFd::as_raw_fd(&leaked_file);
+    unsafe {
+        assert_eq!(libc::fcntl(leaked_fd, libc::F_SETFD, 0), 0);
+    }
+
+    let report = run_sandboxed_escape_probe(&bin, live_port, Some(leaked_fd))
+        .expect("bounded OS sandbox escape probe must succeed");
     assert_eq!(report["etc_read_permission_denied"], true);
     assert_eq!(report["tmp_write_permission_denied"], true);
     assert_eq!(report["tcp_connect_permission_denied"], true);
     assert_eq!(report["subprocess_spawn_permission_denied"], true);
+    assert_eq!(report["inherited_fd_closed"], true);
     assert_eq!(report["all_permission_denied"], true);
+    #[cfg(target_os = "linux")]
+    assert_eq!(report["seccomp_enforced"], true);
+    drop(leaked_file);
     drop(live_tcp);
 
     // Positive proof inside the same parameterized Seatbelt sandbox

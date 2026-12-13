@@ -93,15 +93,19 @@ pub const fn active_os_sandbox_name() -> Option<&'static str> {
     }
     #[cfg(all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        Some("linux-landlock-seccomp-bpf")
+        Some("linux-seccomp-bpf-with-optional-landlock")
     }
     #[cfg(not(any(
         target_os = "macos",
         all(
             target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little",
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     )))]
@@ -110,11 +114,69 @@ pub const fn active_os_sandbox_name() -> Option<&'static str> {
     }
 }
 
+/// Mark every inherited file descriptor `>= 3` close-on-exec without closing Rust's internal
+/// `O_CLOEXEC` exec-error pipe prior to `execve`.
+///
+/// SAFETY: Intended to be invoked inside `CommandExt::pre_exec`. Uses only direct kernel syscalls
+/// (`close_range` on Linux 5.11+, falling back to `getrlimit` + `fcntl(F_SETFD, FD_CLOEXEC)`)
+/// with zero heap allocation and zero locks.
+#[cfg(unix)]
+unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        // Generic Linux UAPI `SYS_close_range = 436` (x86_64 & aarch64), `CLOSE_RANGE_CLOEXEC = 1 << 2`.
+        const SYS_CLOSE_RANGE: libc::c_long = 436;
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        let rc = unsafe {
+            libc::syscall(
+                SYS_CLOSE_RANGE,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw != libc::ENOSYS && raw != libc::EINVAL {
+            return Err(err);
+        }
+    }
+
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd: libc::c_int = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        let cap: libc::rlim_t = 65536;
+        if rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur > cap {
+            cap as libc::c_int
+        } else {
+            rl.rlim_cur as libc::c_int
+        }
+    } else {
+        4096
+    };
+    for fd in 3..max_fd {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub fn build_sandboxed_command(
     worker_bin: &Path,
     extra_args: &[&str],
 ) -> Result<Command, SandboxError> {
+    use std::os::unix::process::CommandExt;
+
     let canonical = std::fs::canonicalize(worker_bin)
         .map_err(|e| SandboxError::InvalidWorkerPath(e.to_string()))?;
     if !canonical.is_file() {
@@ -129,11 +191,17 @@ pub fn build_sandboxed_command(
         .arg(MACOS_SEATBELT_PROFILE)
         .arg(&canonical)
         .args(extra_args);
+    // SAFETY: `mark_non_stdio_fds_cloexec` uses only `getrlimit` + `fcntl(F_SETFD, FD_CLOEXEC)`.
+    unsafe {
+        cmd.pre_exec(|| mark_non_stdio_fds_cloexec());
+    }
     Ok(cmd)
 }
 
 #[cfg(all(
     target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn build_sandboxed_command(
@@ -151,13 +219,26 @@ pub fn build_sandboxed_command(
     let mut cmd = Command::new(&canonical);
     cmd.env_clear().args(extra_args);
 
-    // Enforce kernel resource caps and non-dumpable flag before exec; the worker binary then
-    // unconditionally installs PR_SET_NO_NEW_PRIVS + Landlock + strict seccomp-bpf at entry of
-    // main() (after dynamic linker load) and aborts with exit code 98 if installation fails.
-    // SAFETY: pre_exec closure invokes only async-signal-safe libc syscalls (`setrlimit`, `prctl`).
+    // Enforce descriptor hygiene, kernel resource caps, and non-dumpable flag before exec;
+    // the worker binary then unconditionally installs PR_SET_NO_NEW_PRIVS + Landlock + strict
+    // seccomp-bpf at entry of main() (after dynamic linker load) and aborts with exit code 98
+    // if installation fails.
+    // SAFETY: Linux `pre_exec` invokes direct kernel syscall wrappers (`close_range`/`fcntl`,
+    // `setrlimit`, `prctl`) with zero heap allocation or mutexes. (Note: `setrlimit`/`prctl`
+    // are Linux syscall wrappers rather than portable POSIX async-signal-safe functions.)
     unsafe {
         cmd.pre_exec(|| {
-            let set_lim = |resource: libc::__rlimit_resource_t, lim: libc::rlim_t| {
+            // Mark all inherited FDs >= 3 close-on-exec BEFORE lowering RLIMIT_NOFILE!
+            mark_non_stdio_fds_cloexec()?;
+
+            let limits = [
+                (libc::RLIMIT_FSIZE, 0 as libc::rlim_t),
+                (libc::RLIMIT_CORE, 0 as libc::rlim_t),
+                (libc::RLIMIT_CPU, 10 as libc::rlim_t),
+                (libc::RLIMIT_NOFILE, 32 as libc::rlim_t),
+                (libc::RLIMIT_AS, (1024 * 1024 * 1024) as libc::rlim_t),
+            ];
+            for (resource, lim) in limits {
                 let r = libc::rlimit {
                     rlim_cur: lim,
                     rlim_max: lim,
@@ -165,14 +246,15 @@ pub fn build_sandboxed_command(
                 if libc::setrlimit(resource, &r) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
-            };
-            set_lim(libc::RLIMIT_FSIZE, 0)?;
-            set_lim(libc::RLIMIT_CORE, 0)?;
-            set_lim(libc::RLIMIT_CPU, 10)?;
-            set_lim(libc::RLIMIT_NOFILE, 32)?;
-            set_lim(libc::RLIMIT_AS, 1024 * 1024 * 1024)?;
-            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            }
+            if libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -185,6 +267,8 @@ pub fn build_sandboxed_command(
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
@@ -195,6 +279,25 @@ pub fn build_sandboxed_command(
     Err(SandboxError::UnsupportedPlatform)
 }
 
+/// Actual runtime Linux kernel sandbox layers enforced in the worker process.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxSandboxStatus {
+    pub landlock_enforced: bool,
+    pub seccomp_enforced: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSandboxStatus {
+    pub const fn mechanism_name(&self) -> &'static str {
+        if self.landlock_enforced && self.seccomp_enforced {
+            "linux-landlock-seccomp-bpf"
+        } else {
+            "linux-seccomp-bpf-only"
+        }
+    }
+}
+
 /// Unconditionally install the Linux kernel worker sandbox (`PR_SET_NO_NEW_PRIVS` +
 /// `PR_SET_DUMPABLE(0)` + Landlock zero-path filesystem ruleset when supported + strict
 /// architecture-verified `seccomp-bpf` syscall allowlist with W^X enforcement).
@@ -202,13 +305,21 @@ pub fn build_sandboxed_command(
 /// Must be called at the very start of `rb-parser-worker`'s `main()` before reading untrusted
 /// input. Fails closed on unsupported Linux architectures or kernel filter installation errors.
 #[cfg(target_os = "linux")]
-pub fn enter_linux_worker_sandbox() -> Result<(), SandboxError> {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn enter_linux_worker_sandbox() -> Result<LinuxSandboxStatus, SandboxError> {
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     {
         return Err(SandboxError::UnsupportedPlatform);
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         linux_sandbox::install_landlock_and_seccomp()
     }
@@ -216,10 +327,12 @@ pub fn enter_linux_worker_sandbox() -> Result<(), SandboxError> {
 
 #[cfg(all(
     target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_sandbox {
-    use super::SandboxError;
+    use super::{LinuxSandboxStatus, SandboxError};
 
     const BPF_LD: u16 = 0x00;
     const BPF_JMP: u16 = 0x05;
@@ -284,7 +397,7 @@ mod linux_sandbox {
         SockFilter { code, jt, jf, k }
     }
 
-    fn apply_landlock_zero_fs() -> Result<(), SandboxError> {
+    fn apply_landlock_zero_fs() -> Result<bool, SandboxError> {
         let attr = LandlockRulesetAttr {
             handled_access_fs: LANDLOCK_ACCESS_FS_ABI_V1,
         };
@@ -302,7 +415,7 @@ mod linux_sandbox {
             let raw = err.raw_os_error().unwrap_or(0);
             // Older kernels without Landlock LSM still receive mandatory seccomp-bpf below.
             if raw == libc::ENOSYS || raw == libc::EOPNOTSUPP {
-                return Ok(());
+                return Ok(false);
             }
             return Err(SandboxError::Launch(format!(
                 "landlock_create_ruleset failed: {err}"
@@ -324,7 +437,7 @@ mod linux_sandbox {
                 "landlock_restrict_self failed: {err}"
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn build_seccomp_filter() -> Vec<SockFilter> {
@@ -402,16 +515,30 @@ mod linux_sandbox {
         f
     }
 
-    pub(super) fn install_landlock_and_seccomp() -> Result<(), SandboxError> {
-        // SAFETY: `prctl` with `PR_SET_DUMPABLE` and `PR_SET_NO_NEW_PRIVS` takes scalar arguments.
+    pub(super) fn install_landlock_and_seccomp() -> Result<LinuxSandboxStatus, SandboxError> {
+        // SAFETY: Variadic `prctl` receives `c_int` op and four explicit `c_ulong` machine-word arguments.
         unsafe {
-            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            if libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
                 return Err(SandboxError::Launch(format!(
                     "PR_SET_DUMPABLE failed: {}",
                     std::io::Error::last_os_error()
                 )));
             }
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            if libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
                 return Err(SandboxError::Launch(format!(
                     "PR_SET_NO_NEW_PRIVS failed: {}",
                     std::io::Error::last_os_error()
@@ -420,7 +547,7 @@ mod linux_sandbox {
         }
 
         // Defense-in-depth Layer 1: Landlock LSM denying all filesystem paths (0 allowed rules).
-        apply_landlock_zero_fs()?;
+        let landlock_enforced = apply_landlock_zero_fs()?;
 
         // Mandatory Layer 2: strict seccomp-bpf allowlist.
         let filter = build_seccomp_filter();
@@ -429,12 +556,15 @@ mod linux_sandbox {
                 .map_err(|_| SandboxError::Launch("seccomp filter too large".into()))?,
             filter: filter.as_ptr(),
         };
-        // SAFETY: `prog` points to `filter` which stays alive across the synchronous `prctl` call.
+        // SAFETY: `prog` points to `filter` alive across the synchronous `prctl` call; all variadic
+        // slots are explicit `c_ulong` machine-word arguments.
         let rc = unsafe {
             libc::prctl(
                 libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &prog as *const SockFprog,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                (&prog as *const SockFprog) as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             )
         };
         if rc != 0 {
@@ -443,48 +573,56 @@ mod linux_sandbox {
                 std::io::Error::last_os_error()
             )));
         }
-        Ok(())
+        Ok(LinuxSandboxStatus {
+            landlock_enforced,
+            seccomp_enforced: true,
+        })
     }
 }
 
-/// Run `rb-parser-worker` inside macOS Seatbelt with bounded wall-clock timeout and output caps.
-pub fn run_sandboxed_parse(
-    worker_bin: &Path,
-    req: &ParseRequest,
-) -> Result<SemanticDocument, SandboxError> {
-    let mut cmd = build_sandboxed_command(worker_bin, &[])?;
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+/// Shared bounded subprocess runner with spawn-only mutex scope, wall-clock deadline,
+/// capped stdout collection, and kill-and-reap `ChildGuard` on every exit path (M3).
+pub fn run_sandboxed_command_bounded(
+    mut cmd: Command,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+) -> Result<Vec<u8>, SandboxError> {
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
     let child = {
-        // Participate in the workspace-wide FD creation / spawn lock so concurrent spawns
-        // inside the same process (e.g. `rb-cdp` pipe creation) cannot leak private FDs.
+        // Participate in the workspace-wide FD creation / spawn lock ONLY during `spawn()`
+        // so concurrent spawns inside the same process cannot leak private FDs and waiting
+        // on the child never holds the mutex (M3).
         let _spawn_guard = rb_core::acquire_spawn_fd_lock();
         cmd.spawn()
             .map_err(|e| SandboxError::Launch(e.to_string()))?
     };
     let mut guard = ChildGuard::new(child);
 
-    let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let mut stdin = guard.as_mut().stdin.take().expect("piped stdin");
-    let mut stdout = guard.as_mut().stdout.take().expect("piped stdout");
-
-    // Concurrent bounded stdin write + bounded stdout read prevents pipe deadlocks.
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&payload);
-        let _ = stdin.flush();
+    let writer = stdin_payload.map(|payload| {
+        let mut stdin = guard.as_mut().stdin.take().expect("piped stdin");
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        })
     });
+    let mut stdout = guard.as_mut().stdout.take().expect("piped stdout");
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout
             .by_ref()
-            .take(MAX_OUTPUT_BYTES + 1)
+            .take(max_stdout_bytes + 1)
             .read_to_end(&mut buf);
         res.map(|_| buf)
     });
 
-    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match guard.as_mut().try_wait() {
             Ok(Some(st)) => break st,
@@ -492,9 +630,11 @@ pub fn run_sandboxed_parse(
                 if Instant::now() >= deadline {
                     // Drop kills and reaps child cleanly.
                     drop(guard);
-                    let _ = writer.join();
+                    if let Some(w) = writer {
+                        let _ = w.join();
+                    }
                     let _ = reader.join();
-                    return Err(SandboxError::Timeout(DEFAULT_TIMEOUT));
+                    return Err(SandboxError::Timeout(timeout));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -502,13 +642,15 @@ pub fn run_sandboxed_parse(
         }
     };
     let _ = guard.take().wait();
-    let _ = writer.join();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let stdout_bytes = reader
         .join()
         .map_err(|_| SandboxError::Launch("reader thread panicked".into()))?
         .map_err(|e| SandboxError::Launch(e.to_string()))?;
 
-    if (stdout_bytes.len() as u64) > MAX_OUTPUT_BYTES {
+    if (stdout_bytes.len() as u64) > max_stdout_bytes {
         return Err(SandboxError::OutputLimitExceeded);
     }
     if !status.success() {
@@ -516,6 +658,36 @@ pub fn run_sandboxed_parse(
             code: status.code(),
         });
     }
+    Ok(stdout_bytes)
+}
 
+/// Run the live OS sandbox escape probe (`--self-test-sandbox-escape`) with bounded wall-clock
+/// timeout (`5s`), capped output (`64 KiB`), kill-and-reap guard, and spawn-only mutex scope (M3).
+pub fn run_sandboxed_escape_probe(
+    worker_bin: &Path,
+    live_tcp_port: u16,
+    leaked_fd: Option<i32>,
+) -> Result<serde_json::Value, SandboxError> {
+    let port_str = live_tcp_port.to_string();
+    let fd_str = leaked_fd.map(|fd| fd.to_string());
+    let mut args = vec!["--self-test-sandbox-escape", port_str.as_str()];
+    if let Some(ref fd_s) = fd_str {
+        args.push("--probe-inherited-fd");
+        args.push(fd_s.as_str());
+    }
+    let cmd = build_sandboxed_command(worker_bin, &args)?;
+    let stdout_bytes = run_sandboxed_command_bounded(cmd, None, DEFAULT_TIMEOUT, 64 * 1024)?;
+    serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+}
+
+/// Run `rb-parser-worker` inside the active OS kernel sandbox with bounded timeout and output caps.
+pub fn run_sandboxed_parse(
+    worker_bin: &Path,
+    req: &ParseRequest,
+) -> Result<SemanticDocument, SandboxError> {
+    let cmd = build_sandboxed_command(worker_bin, &[])?;
+    let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    let stdout_bytes =
+        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?;
     serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
 }

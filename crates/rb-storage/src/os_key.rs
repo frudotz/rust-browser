@@ -255,20 +255,23 @@ mod win_dpapi {
             let dir = PinnedProfileDir::open(profile)?;
             let _lock = dir.acquire_lock(DPAPI_KEY_LOCK_NAME)?;
 
-            if let Some(existing) = dir.open_regular_read(DPAPI_KEY_FILE_NAME, false)? {
+            if let Some(existing) = dir.open_regular_read(DPAPI_KEY_FILE_NAME, true)? {
                 return read_dpapi_key_file(existing, profile);
             }
 
             let fresh = MasterKey::generate()?;
             let entropy = profile_entropy(profile);
             let protected = dpapi_protect(fresh.as_bytes(), &entropy)?;
+            if (protected.len() as u64) > MAX_DPAPI_BLOB_BYTES {
+                return Err(VaultError::QuotaExceeded);
+            }
             let created = dir.publish_atomic_no_replace(DPAPI_KEY_FILE_NAME, &protected)?;
             if created {
                 return Ok(fresh);
             }
 
             let existing = dir
-                .open_regular_read(DPAPI_KEY_FILE_NAME, false)?
+                .open_regular_read(DPAPI_KEY_FILE_NAME, true)?
                 .ok_or(VaultError::IntegrityCheckFailed)?;
             read_dpapi_key_file(existing, profile)
         }
@@ -278,7 +281,7 @@ mod win_dpapi {
                 return Err(VaultError::ForbiddenProfileKind(profile.kind()));
             }
             let dir = PinnedProfileDir::open(profile)?;
-            match dir.open_regular_read(DPAPI_KEY_FILE_NAME, false)? {
+            match dir.open_regular_read(DPAPI_KEY_FILE_NAME, true)? {
                 Some(file) => Ok(Some(read_dpapi_key_file(file, profile)?)),
                 None => Ok(None),
             }
@@ -300,8 +303,28 @@ mod macos_keychain {
     const KEYCHAIN_LOCK_NAME: &str = ".storage.keychain.lock";
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+    const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
     const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+    const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+
+    fn classify_keychain_error(status: OsStatus, fallback: &'static str) -> VaultError {
+        match status {
+            ERR_SEC_MISSING_ENTITLEMENT => {
+                VaultError::OsKeychainUnavailable("macos_keychain_missing_entitlement")
+            }
+            ERR_SEC_INTERACTION_NOT_ALLOWED => {
+                VaultError::OsKeychainUnavailable("macos_keychain_locked_or_non_interactive")
+            }
+            ERR_SEC_NO_SUCH_KEYCHAIN => {
+                VaultError::OsKeychainUnavailable("macos_keychain_not_found")
+            }
+            ERR_SEC_AUTH_FAILED => VaultError::OsKeychainUnavailable("macos_keychain_auth_failed"),
+            _ => VaultError::OsKeychainUnavailable(fallback),
+        }
+    }
 
     #[repr(C)]
     struct CfTypeRefMarker {
@@ -352,6 +375,7 @@ mod macos_keychain {
         static kSecValueData: CfTypeRef;
         static kSecAttrAccessible: CfTypeRef;
         static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CfTypeRef;
+        static kSecUseDataProtectionKeychain: CfTypeRef;
         static kSecReturnData: CfTypeRef;
         static kSecMatchLimit: CfTypeRef;
         static kSecMatchLimitOne: CfTypeRef;
@@ -458,6 +482,7 @@ mod macos_keychain {
             let query = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
                     (kSecAttrService, svc.as_ref()),
                     (kSecAttrAccount, acct.as_ref()),
                 ])?
@@ -466,7 +491,8 @@ mod macos_keychain {
             match status {
                 ERR_SEC_SUCCESS => Ok(true),
                 ERR_SEC_ITEM_NOT_FOUND => Ok(false),
-                _ => Err(VaultError::OsKeychainUnavailable(
+                other => Err(classify_keychain_error(
+                    other,
                     "macos_keychain_delete_failed",
                 )),
             }
@@ -481,6 +507,7 @@ mod macos_keychain {
             let query = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
                     (kSecAttrService, svc.as_ref()),
                     (kSecAttrAccount, acct.as_ref()),
                     (kSecReturnData, kCFBooleanTrue),
@@ -511,7 +538,8 @@ mod macos_keychain {
                     raw.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, 32) });
                     Ok(Some(MasterKey::from_bytes(*raw)))
                 }
-                _ => Err(VaultError::OsKeychainUnavailable(
+                other => Err(classify_keychain_error(
+                    other,
                     "macos_keychain_query_failed",
                 )),
             }
@@ -537,6 +565,7 @@ mod macos_keychain {
             let attrs = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
                     (kSecAttrService, svc.as_ref()),
                     (kSecAttrAccount, acct.as_ref()),
                     (kSecValueData, data.as_ref()),
@@ -552,9 +581,7 @@ mod macos_keychain {
                 ERR_SEC_DUPLICATE_ITEM => self
                     .fetch_existing_key(profile)?
                     .ok_or(VaultError::IntegrityCheckFailed),
-                _ => Err(VaultError::OsKeychainUnavailable(
-                    "macos_keychain_add_failed",
-                )),
+                other => Err(classify_keychain_error(other, "macos_keychain_add_failed")),
             }
         }
 
@@ -574,6 +601,7 @@ pub use macos_keychain::MacOsKeychainKeyProvider;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "macos"))]
     use crate::vault::{CredentialVault, OriginKey, StoredSecret};
     use rb_core::profile::{ProfileKind, ProfileManager};
 
@@ -709,11 +737,18 @@ mod tests {
                 assert!(provider.delete_key(&human).unwrap());
                 assert!(provider.load_existing(&human).unwrap().is_none());
             }
-            Err(VaultError::OsKeychainUnavailable(_)) => {
-                // Headless CI runner without unlocked login keychain: verified fail-closed!
+            // Only specific environment-provisioning conditions are accepted when running an
+            // unsigned cargo test binary or locked headless CI session (never generic param/query errors!).
+            Err(VaultError::OsKeychainUnavailable(
+                "macos_keychain_missing_entitlement"
+                | "macos_keychain_locked_or_non_interactive"
+                | "macos_keychain_not_found",
+            )) => {
+                // Unsigned test binary or headless CI runner without Data Protection entitlement:
+                // verified fail-closed without touching plaintext disk keyfiles!
                 assert!(!human.data_dir().join("storage.master.key").exists());
             }
-            Err(other) => panic!("unexpected macOS Keychain error: {other:?}"),
+            Err(other) => panic!("unexpected macOS Keychain error (regression!): {other:?}"),
         }
     }
 }

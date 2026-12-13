@@ -14,6 +14,7 @@ use crate::launch::{
     DesktopLaunchError, PreparedCefLaunch, prepare_verified_cef_launch_with_provider,
 };
 use crate::shell::{CompanionShellState, Locale};
+use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_governor::{
@@ -53,13 +54,27 @@ pub enum DesktopRuntimeError {
 }
 
 /// Configuration for booting a live `ProfileKind::Human` desktop browser runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DesktopBootConfig {
     pub locale: Locale,
     pub start_url: String,
     pub lang: Option<String>,
     pub requested_recovery_mode: RecoveryMode,
     pub governor_config: GovernorConfig,
+}
+
+impl std::fmt::Debug for DesktopBootConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopBootConfig")
+            .field("locale", &self.locale)
+            .field(
+                "start_url",
+                &NetworkPolicy::default().sanitize_url_for_log(&self.start_url),
+            )
+            .field("lang", &self.lang)
+            .field("requested_recovery_mode", &self.requested_recovery_mode)
+            .finish()
+    }
 }
 
 impl Default for DesktopBootConfig {
@@ -139,7 +154,11 @@ impl DesktopBrowserRuntime {
         )?;
 
         let mut shell = CompanionShellState::new(cfg.locale);
-        shell.sync_from_browsing_store(&browsing_state)?;
+        if let Err(e) = shell.sync_from_browsing_store(&browsing_state) {
+            // Ensure materialized runtime extension copies are never orphaned on post-launch boot error (M6).
+            let _ = prepared_launch.cleanup();
+            return Err(DesktopRuntimeError::Storage(e));
+        }
         if let Some(decision) = prepared_launch.session_startup() {
             shell.restore_from_session_startup(decision);
         }
@@ -306,16 +325,18 @@ impl DesktopBrowserRuntime {
         )?)
     }
 
-    /// Cleanly shut down the desktop runtime: persists open tabs, removes temporary runtime
-    /// extension copies, resets the crash-loop counter, and releases the exclusive session lease.
-    pub fn shutdown_cleanly(
-        self,
-        key_provider: &dyn MasterKeyProvider,
-    ) -> Result<(), DesktopRuntimeError> {
-        self.persist_open_tabs()?;
-        self.prepared_launch.cleanup()?;
-        self.prepared_launch
-            .mark_clean_shutdown_with_provider(&self.profile, key_provider)?;
+    /// Cleanly shut down the desktop runtime: persists open tabs, ALWAYS cleans up materialized
+    /// runtime extension copies even if persistence fails (M6), and releases the exclusive session
+    /// lease through the ORIGINAL launch-bound `SessionStore` (impossible to switch key providers — M5).
+    pub fn shutdown_cleanly(self) -> Result<(), DesktopRuntimeError> {
+        let persist_res = self.persist_open_tabs();
+        let cleanup_res = self.prepared_launch.cleanup();
+        // Preserve any persistence failure (leaving the unclean-exit marker intact on drop)
+        // after cleanup has already been attempted!
+        persist_res?;
+        let shutdown_res = self.prepared_launch.mark_clean_shutdown(&self.profile);
+        cleanup_res?;
+        shutdown_res?;
         Ok(())
     }
 }
@@ -355,11 +376,13 @@ mod tests {
         //    and simulate a sudden crash (drop without shutdown_cleanly)!
         let boot_cfg = DesktopBootConfig {
             locale: Locale::Tr,
-            start_url: "https://news.example/home".to_string(),
+            start_url: "https://news.example/home?session_token=TOP_SECRET_QUERY".to_string(),
             lang: Some("tr".to_string()),
             requested_recovery_mode: RecoveryMode::Normal,
             governor_config: GovernorConfig::default(),
         };
+        // Privacy redaction check on DesktopBootConfig Debug (m5):
+        assert!(!format!("{boot_cfg:?}").contains("TOP_SECRET_QUERY"));
         let mut rt1 =
             DesktopBrowserRuntime::boot_human_session(human.clone(), &key_provider, &boot_cfg)
                 .unwrap();
@@ -413,10 +436,13 @@ mod tests {
         assert!(!saved_dl.sanitized_filename.contains('\u{202E}'));
         assert!(!saved_dl.sanitized_source_url.contains("secret"));
 
-        // Redacted Debug must NEVER leak secret credential or private tab URLs!
+        // Redacted Debug must NEVER leak secret credential, private tab URLs, query tokens, or profile paths (m5)!
         let dbg = format!("{rt1:?}");
+        let launch_dbg = format!("{:?}", rt1.prepared_launch());
         assert!(!dbg.contains("s3cr3t-runtime"));
         assert!(!dbg.contains("docs.example"));
+        assert!(!launch_dbg.contains("TOP_SECRET_QUERY"));
+        assert!(!launch_dbg.contains("desktop-e2e"));
         assert!(t1 > 0);
 
         // Concurrent boot on SAME profile MUST fail closed with SessionAlreadyActive!
@@ -474,14 +500,14 @@ mod tests {
         assert_eq!(creds[0].username, "alice");
         assert_eq!(creds[0].secret.expose(), "s3cr3t-runtime");
 
-        // User wakes suspended tab manually and exits cleanly.
+        // User wakes suspended tab manually and exits cleanly (bound to original EphemeralMemoryKeyProvider — M5!).
         let restored_id = rt4.shell().tabs()[0].id;
         assert!(rt4.activate_tab(restored_id));
         assert!(!rt4.shell().tabs()[0].is_suspended);
-        rt4.shutdown_cleanly(&key_provider).unwrap();
+        rt4.shutdown_cleanly().unwrap();
 
         // 4. 5th boot returns cleanly to RecoveryMode::Normal!
-        let rt5 =
+        let mut rt5 =
             DesktopBrowserRuntime::boot_human_session(human.clone(), &key_provider, &boot_cfg)
                 .unwrap();
         assert_eq!(
@@ -489,9 +515,33 @@ mod tests {
             RecoveryMode::Normal
         );
         assert!(rt5.shell().safe_mode_notice().is_none());
-        rt5.shutdown_cleanly(&key_provider).unwrap();
 
-        // EphemeralMemoryKeyProvider never wrote plaintext storage.master.key to disk!
+        // 5. Failed shutdown_cleanly (overflowing MAX_SESSION_TABS -> QuotaExceeded) MUST STILL
+        //    clean up materialized runtime_session_dir while preserving crash semantics (M6)!
+        #[cfg(unix)]
+        {
+            let rt_dir = rt5.prepared_launch().runtime_session_dir.clone().unwrap();
+            assert!(rt_dir.exists());
+            for idx in 0..300 {
+                let _ = rt5
+                    .shell_mut()
+                    .open_tab(format!("https://overflow.example/{idx}"), "Overflow");
+            }
+            assert!(matches!(
+                rt5.shutdown_cleanly(),
+                Err(DesktopRuntimeError::Storage(VaultError::QuotaExceeded))
+            ));
+            assert!(
+                !rt_dir.exists(),
+                "runtime_session_dir must be cleaned up even when shutdown persistence fails (M6)"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            rt5.shutdown_cleanly().unwrap();
+        }
+
+        // EphemeralMemoryKeyProvider never wrote plaintext storage.master.key to disk (M5)!
         assert!(!human.data_dir().join("storage.master.key").exists());
     }
 }

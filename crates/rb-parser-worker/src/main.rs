@@ -5,10 +5,13 @@ use std::io::{self, ErrorKind, Read, Write};
 
 fn main() {
     #[cfg(target_os = "linux")]
-    if let Err(e) = rb_parser_worker::sandbox::enter_linux_worker_sandbox() {
-        eprintln!("linux worker sandbox enforcement failed: {e}");
-        std::process::exit(98);
-    }
+    let linux_status = match rb_parser_worker::sandbox::enter_linux_worker_sandbox() {
+        Ok(st) => st,
+        Err(e) => {
+            eprintln!("linux worker sandbox enforcement failed: {e}");
+            std::process::exit(98);
+        }
+    };
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -40,13 +43,60 @@ fn main() {
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
-        let all_denied = etc_denied && write_denied && net_denied && fork_denied;
+        let inherited_fd_closed: Option<bool> = args
+            .iter()
+            .position(|a| a == "--probe-inherited-fd")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|fd| {
+                #[cfg(unix)]
+                {
+                    let mut buf = [0u8; 8];
+                    // SAFETY: probing whether an inherited FD >= 3 was closed on exec.
+                    let rc = unsafe {
+                        libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = fd;
+                    true
+                }
+            });
+
+        let all_denied = etc_denied
+            && write_denied
+            && net_denied
+            && fork_denied
+            && inherited_fd_closed.unwrap_or(true);
+
+        #[cfg(target_os = "linux")]
+        let (mechanism, landlock_enforced, seccomp_enforced) = (
+            Some(linux_status.mechanism_name()),
+            Some(linux_status.landlock_enforced),
+            Some(linux_status.seccomp_enforced),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (mechanism, landlock_enforced, seccomp_enforced): (
+            Option<&'static str>,
+            Option<bool>,
+            Option<bool>,
+        ) = (
+            rb_parser_worker::sandbox::active_os_sandbox_name(),
+            None,
+            None,
+        );
+
         let report = serde_json::json!({
-            "sandbox_mechanism": rb_parser_worker::sandbox::active_os_sandbox_name(),
+            "sandbox_mechanism": mechanism,
+            "landlock_enforced": landlock_enforced,
+            "seccomp_enforced": seccomp_enforced,
             "etc_read_permission_denied": etc_denied,
             "tmp_write_permission_denied": write_denied,
             "tcp_connect_permission_denied": net_denied,
             "subprocess_spawn_permission_denied": fork_denied,
+            "inherited_fd_closed": inherited_fd_closed,
             "all_permission_denied": all_denied
         });
         println!("{report}");

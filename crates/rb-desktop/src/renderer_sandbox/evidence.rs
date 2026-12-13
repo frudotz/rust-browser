@@ -245,7 +245,7 @@ pub fn verify_linux_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence
     pair.validate("linux", |r, browser, negative| {
         let ns = &r.different_namespaces;
         let valid = if negative {
-            r.verify().is_err() && (r.status.seccomp < 2 || !r.status.no_new_privs)
+            r.status.seccomp < 2 || (r.status.seccomp == 2 && !r.status.no_new_privs)
         } else {
             r.verify().is_ok() && ns.pid && ns.net
         };
@@ -262,7 +262,7 @@ pub fn verify_windows_renderer_proof(json: &str) -> Result<PlatformSandboxEviden
             if negative {
                 r.integrity_rid >= 0x2000
             } else {
-                r.verify().is_ok()
+                r.verify().is_ok() && (r.app_container || r.restricted_token)
             },
         )
     })
@@ -300,6 +300,43 @@ mod tests {
                 "{pointer}"
             );
         }
+    }
+
+    #[test]
+    fn windows_integrity_cannot_be_overridden_by_flags() {
+        let mut proof = WindowsRendererSandboxProof {
+            pid: 1,
+            integrity_rid: 0,
+            app_container: true,
+            restricted_token: true,
+            dep_enabled: None,
+            aslr_flags: None,
+            prohibit_dynamic_code: None,
+            disable_win32k_system_calls: None,
+        };
+        for rid in [0, 0x1000] {
+            proof.integrity_rid = rid;
+            proof.verify().unwrap();
+        }
+        for rid in [0x1001, 0x2000, 0x3000, 0x4000] {
+            proof.integrity_rid = rid;
+            assert!(proof.verify().is_err());
+        }
+    }
+
+    #[test]
+    fn a_kernel_pair_cannot_be_relabelled_as_cef() {
+        let pair = serde_json::json!({
+            "scope": "LiveCefRenderer",
+            "platform": "linux",
+            "sandbox_verified": true,
+            "negative_control_detected": true,
+            "positive": {"pid": 1},
+            "negative": {"pid": 2}
+        });
+        assert!(verify_linux_renderer_proof(&pair.to_string()).is_err());
+        assert!(verify_windows_renderer_proof(MACOS_CAPTURE).is_err());
+        assert!(verify_linux_renderer_proof(MACOS_CAPTURE).is_err());
     }
 
     #[test]

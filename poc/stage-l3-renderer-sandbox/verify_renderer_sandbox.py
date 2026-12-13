@@ -181,6 +181,9 @@ def inspect_tree(browser, binary, negative):
             if HOST == "linux":
                 ns = obs["different_namespaces"]
                 require(ns["pid"] and ns["net"], "missing PID or network isolation")
+            if HOST == "windows":
+                require(obs["app_container"] or obs["restricted_token"],
+                        "missing AppContainer or restricted renderer token")
             if HOST == "macos":
                 require(any(t.startswith("--seatbelt-client=") for t in tree[pid]),
                         "missing Seatbelt client")

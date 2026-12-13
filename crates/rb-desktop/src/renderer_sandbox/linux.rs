@@ -1,5 +1,6 @@
-use super::{LinuxRendererSandboxProof, NamespaceDifferences};
-use super::{field, parse_proc_status_sandbox_fields};
+use super::{
+    LinuxRendererSandboxProof, NamespaceDifferences, field, parse_proc_status_sandbox_fields,
+};
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;

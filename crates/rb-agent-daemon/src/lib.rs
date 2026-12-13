@@ -11,16 +11,23 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rb_core::crypto::{zeroize_bytes, SecretToken};
+#[cfg(unix)]
+use rb_core::crypto::zeroize_bytes;
+use rb_core::crypto::SecretToken;
+#[cfg(unix)]
 use rb_core::ipc::{
-    bind_private_unix_socket, read_frame, verify_peer_uid, write_frame, AuthContext,
-    BoundPrivateSocket, Capability, IpcEnvelope, IpcError, IpcResponse,
+    bind_private_unix_socket, read_frame, verify_peer_uid, write_frame, BoundPrivateSocket,
+    IpcError,
 };
+use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse};
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::policy::ExternalAuthPolicy;
 use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};

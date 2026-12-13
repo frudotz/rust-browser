@@ -1,22 +1,39 @@
 //! Phase 1 / Stage C — Hardened B1 Security & Integration Verification Suite
 //! (Covers Codex review findings #1–#17 with real OS boundaries).
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::thread;
 
+#[cfg(unix)]
 use rb_agent_daemon::{serve_unix_socket, DaemonClient, DaemonState};
+#[cfg(target_os = "macos")]
 use rb_cdp::{CdpError, CdpLaunchConfig, CdpPipeClient};
+#[cfg(unix)]
 use rb_core::crypto::SecretToken;
+#[cfg(unix)]
 use rb_core::ipc::{AuthContext, Capability};
+#[cfg(target_os = "macos")]
 use rb_core::net_policy::NetworkPolicy;
+#[cfg(target_os = "macos")]
 use rb_core::profile::{ProfileKind, ProfileManager};
-use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, SignalState, TabLiveProbe, TrackedTab};
+#[cfg(unix)]
+use rb_governor::{SignalState, TabLiveProbe};
+#[cfg(target_os = "macos")]
+use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
+#[cfg(target_os = "macos")]
 use rb_parser_worker::sandbox::{build_sandboxed_command, run_sandboxed_parse};
+#[cfg(target_os = "macos")]
 use rb_parser_worker::ParseRequest;
+#[cfg(unix)]
 use serde_json::json;
 
+#[cfg(unix)]
 fn worker_binary_path() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
@@ -26,6 +43,20 @@ fn worker_binary_path() -> PathBuf {
         }
     }
     PathBuf::from("rb-parser-worker")
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn b1_non_macos_parser_sandbox_fails_closed() {
+    let err = rb_parser_worker::sandbox::build_sandboxed_command(
+        std::path::Path::new("rb-parser-worker"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        rb_parser_worker::sandbox::SandboxError::UnsupportedPlatform
+    ));
 }
 
 #[cfg(target_os = "macos")]

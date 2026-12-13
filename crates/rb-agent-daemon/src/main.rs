@@ -2,10 +2,14 @@
 
 use std::io;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 use rb_agent_daemon::{bind_and_serve_unix_socket, DaemonState};
+#[cfg(unix)]
 use rb_core::crypto::SecretToken;
+#[cfg(unix)]
 use rb_core::ipc::{bind_private_unix_socket, write_private_token_file, AuthContext, Capability};
 use rb_mcp_server::McpServer;
 
@@ -32,6 +36,7 @@ fn main() {
         return;
     }
 
+    #[cfg(unix)]
     if let Some(pos) = args.iter().position(|a| a == "--socket") {
         let sock = args
             .get(pos + 1)

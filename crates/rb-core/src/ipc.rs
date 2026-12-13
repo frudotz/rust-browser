@@ -10,10 +10,14 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -331,6 +335,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_non_socket_file_and_loose_parent_dir() {
         let tmp = tempfile::tempdir().unwrap();

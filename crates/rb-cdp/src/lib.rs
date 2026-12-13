@@ -13,10 +13,16 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rb_core::net_policy::{NetPolicyError, NetworkPolicy};
@@ -208,6 +214,17 @@ impl CdpPipeClient {
             auth_policy: cfg.auth_policy,
             allowed_local_fixture_port: cfg.allowed_local_fixture_port,
         })
+    }
+
+    #[cfg(not(unix))]
+    pub fn launch(profile: ProfileHandle, _cfg: CdpLaunchConfig) -> Result<Self, CdpError> {
+        if profile.kind() == ProfileKind::Human {
+            return Err(CdpError::HumanProfileForbidden);
+        }
+        profile.verify_directory_identity()?;
+        Err(CdpError::Launch(
+            "private FD 3/4 CDP pipe is not yet implemented on Windows (tracked in Stage D)".into(),
+        ))
     }
 
     pub fn pid(&self) -> u32 {

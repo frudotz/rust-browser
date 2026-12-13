@@ -3,7 +3,9 @@
 use std::io;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use rb_agent_daemon::DaemonClient;
+#[cfg(unix)]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::SecurityInvariants;
@@ -77,6 +79,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(unix)]
         Some("daemon-invariants") => {
             let (Some(sock), Some(tok_file)) = (args.get(2), args.get(3)) else {
                 eprintln!("Usage: rb-cli daemon-invariants <socket_path> <0600_token_file>");

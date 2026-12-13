@@ -1,14 +1,11 @@
-//! Strict Agent vs. Human vs. Ephemeral Profile Isolation (B1).
-//!
-//! Security guarantees (hardened per Codex B1 review #3):
-//! - `ProfileHandle` is opaque and NOT deserializable from untrusted JSON.
-//! - Uses `openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstat` + `fchmod(0o700)` + UID ownership check
-//!   to eliminate path-vs-symlink TOCTOU races.
-//! - Binds `(st_dev, st_ino)` identity and provides `verify_directory_identity()` before launch.
+//! Strict Agent vs. Human vs. Ephemeral Profile Isolation (B1, cross-platform).
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
@@ -16,11 +13,8 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProfileKind {
-    /// Interactive human user browsing profile.
     Human,
-    /// Dedicated AI agent browsing profile (never shares cookies/storage with Human).
     Agent,
-    /// Ephemeral single-task profile destroyed on close.
     Ephemeral,
 }
 
@@ -41,7 +35,7 @@ pub enum ProfileError {
     Io(String),
 }
 
-/// Opaque, non-forgeable profile handle (cannot be constructed outside `ProfileManager`).
+/// Opaque, non-forgeable profile handle (cannot be deserialized from untrusted input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProfileHandle {
     kind: ProfileKind,
@@ -66,13 +60,10 @@ impl ProfileHandle {
         &self.data_dir
     }
 
-    /// Re-verify via `lstat` that `data_dir` is STILL a real directory owned by current euid
-    /// with the exact `(dev, ino)` captured at open time (no symlink swap).
     #[cfg(unix)]
     pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
         let meta = fs::symlink_metadata(&self.data_dir)
             .map_err(|_| ProfileError::PathBoundaryViolation)?;
-        // SAFETY: `geteuid` has no preconditions.
         let euid = unsafe { libc::geteuid() };
         if meta.file_type().is_symlink()
             || !meta.file_type().is_dir()
@@ -84,11 +75,23 @@ impl ProfileHandle {
         }
         Ok(())
     }
+
+    #[cfg(not(unix))]
+    pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
+        let meta = fs::symlink_metadata(&self.data_dir)
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        Ok(())
+    }
 }
 
 pub struct ProfileManager {
     root: PathBuf,
+    #[cfg(unix)]
     root_dev: u64,
+    #[cfg(unix)]
     root_ino: u64,
 }
 
@@ -118,6 +121,19 @@ impl ProfileManager {
         })
     }
 
+    #[cfg(not(unix))]
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
+        let root_path = root.as_ref();
+        if let Ok(meta) = fs::symlink_metadata(root_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+        }
+        fs::create_dir_all(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let canonical = fs::canonicalize(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        Ok(Self { root: canonical })
+    }
+
     pub fn validate_id(id: &str) -> Result<(), ProfileError> {
         if id.is_empty()
             || id.len() > 48
@@ -139,8 +155,6 @@ impl ProfileManager {
         }
     }
 
-    /// Open or create a profile directory using `openat` + `mkdirat` + `O_NOFOLLOW | O_DIRECTORY` +
-    /// `fstat` ownership verification + `fchmod(0o700)` to prevent symlink/TOCTOU races.
     #[cfg(unix)]
     pub fn open_or_create(&self, kind: ProfileKind, id: &str) -> Result<ProfileHandle, ProfileError> {
         Self::validate_id(id)?;
@@ -149,7 +163,6 @@ impl ProfileManager {
             .map_err(|_| ProfileError::PathBoundaryViolation)?;
         let folder_c = CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
 
-        // SAFETY: Valid C strings; FDs are closed before returning.
         let (dev, ino) = unsafe {
             let root_fd = libc::open(
                 root_c.as_ptr(),
@@ -216,8 +229,30 @@ impl ProfileManager {
         Ok(handle)
     }
 
-    /// Destroy an ephemeral profile directory ONLY after verifying exact inode identity.
-    #[cfg(unix)]
+    #[cfg(not(unix))]
+    pub fn open_or_create(&self, kind: ProfileKind, id: &str) -> Result<ProfileHandle, ProfileError> {
+        Self::validate_id(id)?;
+        let folder = Self::folder_name(kind, id);
+        let dir = self.root.join(&folder);
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+        }
+        fs::create_dir_all(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let canon = fs::canonicalize(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        if !canon.starts_with(&self.root) || canon == self.root {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        Ok(ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: canon,
+            dev: 0,
+            ino: 0,
+        })
+    }
+
     pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
         if handle.kind != ProfileKind::Ephemeral {
             return Err(ProfileError::PathBoundaryViolation);
@@ -226,13 +261,13 @@ impl ProfileManager {
         fs::remove_dir_all(&handle.data_dir).map_err(|e| ProfileError::Io(e.to_string()))
     }
 
-    /// Enforce strict profile isolation between sessions.
     pub fn authorize_access(
         caller: &ProfileHandle,
         target: &ProfileHandle,
     ) -> Result<(), ProfileError> {
         if caller.kind != target.kind
             || caller.id != target.id
+            || caller.data_dir != target.data_dir
             || caller.dev != target.dev
             || caller.ino != target.ino
         {

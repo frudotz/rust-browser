@@ -133,12 +133,36 @@ class NegativeControlTests(unittest.TestCase):
     def test_unrelated_linux_zombie_does_not_abort_discovery(self):
         zombie_stat = b"999 (zombie) Z 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0"
         live_stat = b"10 (cefclient) S 1 10 10 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 54321 0"
-        self.assertIsNone(probe._linux_stat_identity(zombie_stat))
-        self.assertEqual(probe._linux_stat_identity(live_stat), (1, 54321))
+        self.assertEqual(probe._linux_stat_identity(zombie_stat), (1, 12345, False))
+        self.assertEqual(probe._linux_stat_identity(live_stat), (1, 54321, True))
+        # Unrelated zombie (outside root subtree) is tolerated.
+        unrelated_snapshot = {
+            1: (0, 10, ["cefclient"]),
+            2: (1, 20, ["cefclient", "--type=renderer"]),
+            999: (500, 12345, None),
+        }
         with patch.object(probe, "HOST", "linux"), \
-             patch.object(probe, "_process_snapshot", return_value={1: (0, 10, ["cefclient"])}):
-            with self.assertRaisesRegex(probe.ProbeError, "incomplete process tree"):
-                probe.process_tree(999)
+             patch.object(probe, "_process_snapshot", return_value=unrelated_snapshot):
+            tree, _, _ = probe.process_tree(1)
+            self.assertEqual(set(tree.keys()), {1, 2})
+        # Zombie root, zombie renderer child, and zombie intermediate ancestor all fail closed.
+        for label, bad_snapshot in [
+            ("zombie root", {1: (0, 10, None), 2: (1, 20, ["cefclient", "--type=renderer"])}),
+            ("zombie renderer", {
+                1: (0, 10, ["cefclient"]),
+                2: (1, 20, ["cefclient", "--type=renderer"]),
+                3: (1, 25, None),
+            }),
+            ("zombie ancestor", {
+                1: (0, 10, ["cefclient"]),
+                2: (1, 15, None),
+                3: (2, 20, ["cefclient", "--type=renderer"]),
+            }),
+        ]:
+            with self.subTest(label=label), patch.object(probe, "HOST", "linux"), \
+                 patch.object(probe, "_process_snapshot", return_value=bad_snapshot):
+                with self.assertRaisesRegex(probe.ProbeError, "incomplete process tree"):
+                    probe.process_tree(1)
 
     def test_linux_kernel_control_requires_an_observed_denial(self):
         data = {"scope": "KernelHarnessOnly", "sandbox_verified": True,

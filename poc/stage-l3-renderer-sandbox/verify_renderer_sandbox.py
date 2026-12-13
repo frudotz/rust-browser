@@ -74,9 +74,10 @@ def _linux_stat_identity(stat):
     if end < 0:
         return None
     fields = stat[end + 1:].split()
-    if len(fields) <= 19 or fields[0] in (b"X", b"x", b"Z"):
+    if len(fields) <= 19:
         return None
-    return int(fields[1]), int(fields[19])
+    alive = fields[0] not in (b"X", b"x", b"Z")
+    return int(fields[1]), int(fields[19]), alive
 
 
 def _linux_processes():
@@ -95,13 +96,21 @@ def _linux_processes():
                     before = _linux_stat_identity(stream.read())
                 if before is None:
                     continue
+                if not before[2]:
+                    records[int(entry.name)] = (before[0], before[1], None)
+                    continue
                 cmd_fd = os.open("cmdline", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
                 with os.fdopen(cmd_fd, "rb") as stream:
                     raw_args = stream.read()
                 stat_fd = os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
                 with os.fdopen(stat_fd, "rb") as stream:
                     after = _linux_stat_identity(stream.read())
-                if after is None or before != after:
+                if after is None:
+                    continue
+                if not after[2]:
+                    records[int(entry.name)] = (after[0], after[1], None)
+                    continue
+                if before != after:
                     continue
                 args = [part.decode("utf-8", "surrogateescape")
                         for part in raw_args.rstrip(b"\0").split(b"\0") if part]

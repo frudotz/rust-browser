@@ -1,0 +1,32 @@
+[package]
+name = "rb-desktop-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage L1 interactive desktop browser shell: Human-profile tabs, validated address bar, Safe Mode recovery banner, MV3 quarantine approvals, CEF 158 Chrome Style host supervisor, and optional native GPUI 0.3 window"
+
+[[bin]]
+name = "rb-desktop-app"
+path = "src/main.rs"
+
+[features]
+default = []
+# Native GPUI 0.3 window frontend (macOS only; requires Metal/AppKit). The core controller,
+# address-bar validator, REPL frontend, and CEF supervisor build everywhere without it.
+gpui-window = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+rb-net-proxy.workspace = true
+url.workspace = true
+tempfile.workspace = true
+rb-core.workspace = true
+rb-desktop.workspace = true
+rb-extensions.workspace = true
+rb-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"], optional = true }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }

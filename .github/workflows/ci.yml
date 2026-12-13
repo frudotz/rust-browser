@@ -43,19 +43,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Verify zero GPL/AGPL dependencies in Stage C workspace
-        run: |
-          python3 - <<'EOF'
-          import json, subprocess
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1"], text=True))
-          violations = []
-          for pkg in meta["packages"]:
-              lic = (pkg.get("license") or "UNKNOWN").strip()
-              # Allow triple-licensed crates that include MIT or Apache-2.0 (e.g. r-efi: MIT OR Apache-2.0 OR LGPL-2.1-or-later)
-              if ("GPL" in lic.upper() or "AGPL" in lic.upper()) and " OR " not in lic:
-                  violations.append((pkg["name"], pkg["version"], lic))
-          print(f"Audited {len(meta['packages'])} crates; GPL/AGPL-only violations: {violations}")
-          assert not violations, f"Forbidden copyleft dependency: {violations}"
-          EOF
+        run: python3 .github/scripts/check_licenses.py
 
       - name: Verify MASTER_BRIEF integrity, research links & no leaked secrets
         run: |

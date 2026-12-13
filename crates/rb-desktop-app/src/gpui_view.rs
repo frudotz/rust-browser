@@ -1,0 +1,536 @@
+//! GPUI companion to native CEF Chrome Style Views. CEF can initialize only once
+//! per process, so recovery and profile changes use a clean process restart.
+use crate::{
+    Result,
+    cef_host::{Command, native::CefRuntimeAdapter},
+    controller::Controller,
+    driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
+    ui_state::BLANK,
+};
+use gpui::{
+    App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size,
+};
+use rb_core::profile::ProfileKind;
+use std::{cell::RefCell, os::unix::process::CommandExt, path::PathBuf, rc::Rc, time::Duration};
+
+type Shell = Controller<CefRuntimeAdapter>;
+struct Companion {
+    shell: Rc<RefCell<Option<Shell>>>,
+    focus: FocusHandle,
+    input: Option<String>,
+    message: String,
+    restart: Rc<RefCell<Option<ProfileKind>>>,
+}
+
+#[derive(Clone)]
+enum Action {
+    New,
+    Select(u64),
+    Close,
+    Pin,
+    Control(Command<'static>),
+    Edit,
+    Go,
+    Restart(ProfileKind),
+    Stage,
+    Approve(String, String),
+    Reject(String),
+    Revoke(String),
+    Preview(usize),
+    Reveal(usize),
+    Clear,
+    Quit,
+}
+
+impl Companion {
+    fn act(&mut self, action: &Action, cx: &mut Context<Self>) {
+        self.message.clear();
+        let result = (|| -> Result<()> {
+            let mut guard = self.shell.borrow_mut();
+            let app = guard.as_mut().ok_or("Session closed")?;
+            match action {
+                Action::New => {
+                    app.open_tab(BLANK)?;
+                    self.input = Some(String::new());
+                }
+                Action::Select(id) => {
+                    app.activate(*id)?;
+                    self.input = None;
+                }
+                Action::Close => {
+                    app.close(app.active().id)?;
+                    self.input = None;
+                }
+                Action::Pin => app.pin()?,
+                Action::Control(cmd) => {
+                    app.control(*cmd)?;
+                    self.input = None;
+                }
+                Action::Edit => self.input = Some(String::new()),
+                Action::Go => {
+                    if let Some(input) = &self.input {
+                        app.navigate(input)?;
+                        self.input = None;
+                    }
+                }
+                Action::Restart(kind) => {
+                    self.restart.replace(Some(*kind));
+                    cx.quit();
+                }
+                Action::Stage => {
+                    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Review MV3 folder".into()),
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Ok(Ok(Some(paths))) = paths.await else {
+                            return;
+                        };
+                        let Some(path) = paths.first() else { return };
+                        let _ = this.update(cx, |this, cx| {
+                            let mut guard = this.shell.borrow_mut();
+                            let Some(app) = guard.as_mut() else { return };
+                            let id = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or_default();
+                            this.message = match app.stage_extension(id, path) {
+                                Ok(()) => {
+                                    "Quarantined for review. Running extensions change on restart."
+                                        .into()
+                                }
+                                Err(e) => format!("Could not stage folder: {e}"),
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Action::Approve(id, digest) => {
+                    app.approve_extension(id, digest)?;
+                    self.message = "Approved for next launch".into();
+                }
+                Action::Reject(id) => {
+                    app.reject_extension(id)?;
+                    if !app.launch().plan.verified_extension_dirs.is_empty() {
+                        self.restart.replace(Some(ProfileKind::Human));
+                        cx.quit();
+                    }
+                }
+                Action::Revoke(id) => {
+                    app.revoke_extension(id)?;
+                    self.restart.replace(Some(ProfileKind::Human));
+                    cx.quit();
+                }
+                Action::Preview(i) => self.message = app.downloads.open(*i)?,
+                Action::Reveal(i) => cx.reveal_path(&app.downloads.reveal(*i)?),
+                Action::Clear => app.downloads.clear(),
+                Action::Quit => cx.quit(),
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.message = e.to_string();
+        }
+        cx.notify();
+    }
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        match (key.modifiers.platform, key.key.as_str()) {
+            (true, "l" | "a") => self.input = Some(String::new()),
+            (true, "t") => self.act(&Action::New, cx),
+            (true, "w") => self.act(&Action::Close, cx),
+            (true, "q") => self.act(&Action::Quit, cx),
+            (true, "v") => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.input.get_or_insert_default().push_str(&text);
+                }
+            }
+            (false, "enter") => self.act(&Action::Go, cx),
+            (false, "escape") => self.input = None,
+            (false, "backspace") => {
+                self.input.get_or_insert_default().pop();
+            }
+            (false, _) => {
+                if let Some(text) = &key.key_char {
+                    self.input.get_or_insert_default().push_str(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Companion {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let guard = self.shell.borrow();
+        let mut page = div()
+            .id("shell")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .bg(rgb(0x111b28))
+            .text_color(rgb(0xe6edf6))
+            .text_size(px(13.0));
+        let Some(app) = guard.as_ref() else {
+            return page;
+        };
+        let mut seq = 0usize;
+        let mut button = |label: String, action: Action| {
+            seq += 1;
+            div()
+                .id(seq)
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .bg(rgb(0x24364b))
+                .hover(|s| s.bg(rgb(0x365679)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.act(&action, cx)))
+        };
+        let row = || div().flex().flex_wrap().gap_1().items_center();
+        let kind = app.launch().plan.profile_kind;
+        let other = if kind == ProfileKind::Human {
+            ProfileKind::Ephemeral
+        } else {
+            ProfileKind::Human
+        };
+        page = page.child(
+            row()
+                .child(
+                    div()
+                        .text_color(rgb(0x71d7c5))
+                        .child(format!("Rust Browser   /   {kind:?}")),
+                )
+                .child(button(
+                    format!("Switch to {other:?}"),
+                    Action::Restart(other),
+                ))
+                .child(button("Quit".into(), Action::Quit)),
+        );
+        if app.safe_mode() {
+            page = page.child(
+                div()
+                    .text_color(rgb(0xffca76))
+                    .child("Safe Mode • Extensions disabled")
+                    .child(
+                        app.shell()
+                            .safe_mode_notice()
+                            .map(|n| n.body.clone())
+                            .unwrap_or_default(),
+                    )
+                    .child(button(
+                        "Resume Normal Session".into(),
+                        Action::Restart(kind),
+                    )),
+            );
+        }
+        let active = app.active();
+        let mut strip = row();
+        for t in app.shell().tabs() {
+            let label = format!(
+                "{}{}{} {}",
+                if t.id == active.id { "● " } else { "" },
+                if t.is_pinned { "★ " } else { "" },
+                if t.is_suspended {
+                    "Resume"
+                } else if t.is_loading {
+                    "Loading"
+                } else {
+                    ""
+                },
+                if t.title.is_empty() {
+                    t.url.chars().take(28).collect::<String>()
+                } else {
+                    t.title.chars().take(28).collect()
+                }
+            );
+            strip = strip.child(button(label, Action::Select(t.id)));
+        }
+        page = page
+            .child(strip.child(button("+ Tab".into(), Action::New)))
+            .child(
+                row()
+                    .child(button("Back".into(), Action::Control(Command::Back)))
+                    .child(button("Forward".into(), Action::Control(Command::Forward)))
+                    .child(button("Reload".into(), Action::Control(Command::Reload)))
+                    .child(button("Stop".into(), Action::Control(Command::Stop)))
+                    .child(button(
+                        if active.is_pinned { "Unpin" } else { "Pin" }.into(),
+                        Action::Pin,
+                    ))
+                    .child(button("Close".into(), Action::Close)),
+            )
+            .child(button(
+                self.input
+                    .as_ref()
+                    .map(|s| format!("{s}▏"))
+                    .unwrap_or_else(|| active.url.clone()),
+                Action::Edit,
+            ))
+            .child(
+                row()
+                    .child(button("Go".into(), Action::Go))
+                    .child("⌘L to enter an address • Return to go"),
+            );
+        if !self.message.is_empty() || app.notice.is_some() {
+            page = page.child(
+                div()
+                    .text_color(rgb(0xffca76))
+                    .child(if self.message.is_empty() {
+                        app.notice.clone().unwrap_or_default()
+                    } else {
+                        self.message.clone()
+                    }),
+            );
+        }
+        page = page.child(
+            div()
+                .mt_3()
+                .text_color(rgb(0x71d7c5))
+                .child("Extension review"),
+        );
+        if kind == ProfileKind::Human && !app.safe_mode() {
+            page = page.child(button("Review unpacked MV3 folder…".into(), Action::Stage));
+        }
+        if app.extensions().is_empty() {
+            page = page.child("No extensions in this profile");
+        }
+        for e in app.extensions() {
+            let id = e.id.to_string();
+            page = page
+                .child(format!(
+                    "{}   ·   {:?}   ·   {:?}   ·   {}",
+                    id, e.requested.name, e.requested.version, e.status
+                ))
+                .child(format!(
+                    "API {:?}  Optional {:?}",
+                    e.requested.permissions, e.requested.optional_permissions
+                ))
+                .child(format!(
+                    "Hosts {:?}  Optional {:?}",
+                    e.requested.host_permissions, e.requested.optional_host_permissions
+                ))
+                .child(format!(
+                    "Scripts {}  External {:?}",
+                    serde_json::to_string(&e.requested.content_scripts)
+                        .expect("content-script serialization is infallible"),
+                    e.requested.externally_connectable
+                ));
+            if e.status == "quarantined" {
+                page = page
+                    .child(format!("Added capabilities {:?}", e.additions))
+                    .child(format!("SHA-256 {}", e.digest));
+                let mut decisions = row().child(button(
+                    if app.launch().plan.verified_extension_dirs.is_empty() {
+                        "Reject"
+                    } else {
+                        "Reject and restart"
+                    }
+                    .into(),
+                    Action::Reject(id.clone()),
+                ));
+                if !app.safe_mode() {
+                    decisions = decisions.child(button(
+                        "Approve this version".into(),
+                        Action::Approve(id, e.digest.into()),
+                    ));
+                }
+                page = page.child(decisions);
+            } else if e.status == "approved" {
+                page = page.child(button("Revoke and restart".into(), Action::Revoke(id)));
+            }
+        }
+        page = page.child(div().mt_3().text_color(rgb(0x71d7c5)).child("Downloads"));
+        for (i, d) in app.downloads.notices().enumerate() {
+            page = page.child(d.localized_status).child(
+                row()
+                    .child(button("Open as text".into(), Action::Preview(i)))
+                    .child(button("Show in Finder".into(), Action::Reveal(i))),
+            );
+        }
+        page.child(button("Clear download list".into(), Action::Clear))
+    }
+}
+
+pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<()> {
+    let fixture = smoke.then(tempfile::tempdir).transpose()?;
+    let root = fixture
+        .as_ref()
+        .map(|d| d.path().to_path_buf())
+        .unwrap_or(root);
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            let startup = CefRuntimeAdapter::new(smoke)
+                .map_err(Into::into)
+                .and_then(|engine| Shell::boot(&root, kind, safe, engine));
+            let app = startup.unwrap_or_else(|e| {
+                eprintln!("Browser startup failed: {e}");
+                std::process::exit(1)
+            });
+            let shell = Rc::new(RefCell::new(Some(app)));
+            let restart = Rc::new(RefCell::new(None));
+            let session = shell.clone();
+            let requested = restart.clone();
+            let mut fixture = fixture;
+            cx.on_app_quit(move |_| {
+                if let Some(app) = session.borrow_mut().take() {
+                    if let Err(e) = app.shutdown() {
+                        eprintln!("Shutdown failed: {e}");
+                        std::process::exit(1);
+                    }
+                    if let Some(next) = requested.take() {
+                        if smoke {
+                            std::process::exit(1);
+                        }
+                        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                        cmd.arg("--profile-root").arg(&root);
+                        if next == ProfileKind::Ephemeral {
+                            cmd.arg("--ephemeral");
+                        }
+                        eprintln!("Restart failed: {}", cmd.exec());
+                        std::process::exit(1);
+                    }
+                    drop(fixture.take());
+                    println!("RB_CLEAN_SHUTDOWN");
+                }
+                async {}
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(470.), px(700.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        if smoke {
+                            native_smoke(cx);
+                        }
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                                if this
+                                    .update(cx, |this: &mut Companion, cx| {
+                                        let mut guard = this.shell.borrow_mut();
+                                        let Some(app) = guard.as_mut() else { return };
+                                        match app.poll() {
+                                            Ok(false) => {}
+                                            Ok(true) => cx.notify(),
+                                            Err(e) => {
+                                                this.message = e.to_string();
+                                                cx.notify();
+                                            }
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        Companion {
+                            shell,
+                            focus,
+                            input: None,
+                            message: String::new(),
+                            restart,
+                        }
+                    })
+                },
+            )
+            .detach();
+            cx.activate(true);
+        });
+    Ok(())
+}
+
+/// Runs only against an isolated profile and the runner's loopback fixture.
+fn native_smoke(cx: &mut Context<Companion>) {
+    let port = std::env::var("RB_FIXTURE_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok());
+    cx.spawn(async move |this, cx| {
+        let mut step = 0;
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let done = this
+                .update(cx, |this, cx| {
+                    let mut guard = this.shell.borrow_mut();
+                    let app = guard.as_mut().unwrap();
+                    app.poll().unwrap();
+                    if app.active().is_loading {
+                        return false;
+                    }
+                    match step {
+                        0 => {
+                            app.open_tab(BLANK).unwrap();
+                        }
+                        1 => app.close(app.active().id).unwrap(),
+                        2 if app.shell().tabs().len() != 1 => return false,
+                        2 if native_smoke_after_tab_close(app.launch().plan.profile_kind)
+                            == NativeSmokeCompletion::CleanShutdown =>
+                        {
+                            println!("RB_NATIVE_TABS_OK");
+                            cx.quit();
+                            return true;
+                        }
+                        2 if port.is_some()
+                            && app.launch().plan.profile_kind == ProfileKind::Human =>
+                        {
+                            app.navigate(&format!("http://127.0.0.1:{}/", port.unwrap()))
+                                .unwrap();
+                        }
+                        3 => {
+                            if app.active().title != "L1 fixture"
+                                || !app.active().url.starts_with("http://127.0.0.1:")
+                            {
+                                return false;
+                            }
+                            app.navigate(&format!("{}download", app.active().url))
+                                .unwrap();
+                        }
+                        4 => {
+                            if app.downloads.notices().next().is_none() {
+                                return false;
+                            }
+                            assert_eq!(app.downloads.open(0).unwrap(), "fixture");
+                            println!("RB_NATIVE_NAV_DOWNLOAD_OK");
+                        }
+                        _ => {
+                            println!("RB_NATIVE_TABS_OK");
+                            cx.quit();
+                            return true;
+                        }
+                    }
+                    step += 1;
+                    false
+                })
+                .unwrap();
+            if done {
+                return;
+            }
+        }
+        panic!("Native CEF smoke timed out at step {step}");
+    })
+    .detach();
+}

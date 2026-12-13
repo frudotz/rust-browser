@@ -26,6 +26,8 @@ pub struct TabSummary {
     pub title: String,
     pub url: String,
     pub is_loading: bool,
+    #[serde(default)]
+    pub awaiting_safe_reset: bool,
     /// Explicitly suspended (gated from navigation) until selected by the user (e.g. Safe Mode).
     pub is_suspended: bool,
     pub can_go_back: bool,
@@ -84,6 +86,7 @@ impl QuarantinePrompt {
         for ex in &q.diff.removed_content_script_exclude_matches {
             added_items.push(format!("removed_exclude_match:{ex}"));
         }
+        added_items.extend(q.diff.content_script_scope_changes.iter().cloned());
         for e in &q.diff.added_externally_connectable_matches {
             added_items.push(format!("externally_connectable:{e}"));
         }
@@ -279,6 +282,7 @@ impl CompanionShellState {
             title: title_s.clone(),
             url: url_s.clone(),
             is_loading: true,
+            awaiting_safe_reset: false,
             is_suspended: false,
             can_go_back: false,
             can_go_forward: false,
@@ -326,6 +330,11 @@ impl CompanionShellState {
 
     pub fn tabs(&self) -> &[TabSummary] {
         &self.tabs
+    }
+
+    /// Apply browser events by stable tab ID. Late events for closed tabs are ignored.
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut TabSummary> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
     pub fn add_bookmark(
@@ -415,6 +424,7 @@ impl CompanionShellState {
                 title: persisted.title.clone(),
                 url: persisted.url.clone(),
                 is_loading: !lazy,
+                awaiting_safe_reset: false,
                 is_suspended: lazy,
                 can_go_back: false,
                 can_go_forward: false,
@@ -509,8 +519,14 @@ mod tests {
             r#"{"manifest_version":3,"name":"Kalkan","version":"1.0.0","permissions":["activeTab"]}"#,
         )
         .unwrap();
-        reg.install("kalkan", &v1, &ManifestPolicy::default())
+        let staged = reg
+            .install("kalkan", &v1, &ManifestPolicy::default())
             .unwrap();
+        let digest = match staged.state {
+            InstallState::QuarantinedPendingHumanApproval(q) => q.staged_digest.clone(),
+            other => panic!("expected initial install quarantine, got {other:?}"),
+        };
+        reg.approve_quarantined_update("kalkan", &digest).unwrap();
 
         let v2 = tmp.path().join("v2");
         fs::create_dir_all(&v2).unwrap();

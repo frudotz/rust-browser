@@ -741,9 +741,16 @@ mod tests {
             r#"{"manifest_version":3,"name":"Dnr","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
         )
         .unwrap();
-        let installed = reg
+        let staged = reg
             .install("dnr-ext", &ext_src, &ManifestPolicy::default())
             .unwrap();
+        let digest = match &staged.state {
+            rb_extensions::registry::InstallState::QuarantinedPendingHumanApproval(q) => {
+                q.staged_digest.clone()
+            }
+            other => panic!("expected initial install quarantine, got {other:?}"),
+        };
+        let installed = reg.approve_quarantined_update("dnr-ext", &digest).unwrap();
 
         // 1. Human dry-run plan wires verified extension path and Chrome Style
         let plan = build_cef_launch_plan(
@@ -958,7 +965,16 @@ mod tests {
             r#"{"manifest_version":3,"name":"CrashExt","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
         )
         .unwrap();
-        reg.install("crash-ext", &ext_src, &ManifestPolicy::default())
+        let staged = reg
+            .install("crash-ext", &ext_src, &ManifestPolicy::default())
+            .unwrap();
+        let digest = match staged.state {
+            rb_extensions::registry::InstallState::QuarantinedPendingHumanApproval(q) => {
+                q.staged_digest.clone()
+            }
+            other => panic!("expected initial install quarantine, got {other:?}"),
+        };
+        reg.approve_quarantined_update("crash-ext", &digest)
             .unwrap();
 
         // Simulate 3 consecutive crashes on live Human launches (dropping PreparedCefLaunch

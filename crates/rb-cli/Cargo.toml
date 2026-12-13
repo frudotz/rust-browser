@@ -6,8 +6,10 @@ license.workspace = true
 description = "CLI and Rust SDK entry point for rust-browser Agent Daemon, Tier 0 parser, and Resource Governor"
 
 [dependencies]
+hex.workspace = true
 rb-agent-daemon.workspace = true
 rb-core.workspace = true
+rb-desktop.workspace = true
 rb-extensions.workspace = true
 rb-governor.workspace = true
 rb-mcp-server.workspace = true

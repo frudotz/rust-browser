@@ -1,0 +1,598 @@
+//! Profile-verified CEF 158 Chrome Style launch contract (ADR-0007 + ADR-0008).
+//!
+//! - `build_cef_launch_plan`: dry-run / inspection plan builder (accepts declarative `CefLaunchConfig`).
+//! - `prepare_verified_cef_launch`: live launch preparation requiring an opaque
+//!   `BoundEnforcementProxy` constructed from a real live `rb_net_proxy::EnforcementProxy` for
+//!   `Agent`/`Ephemeral` profiles (M5), validating ALL arguments BEFORE materialization (MINOR #4),
+//!   and materializing descriptor-pinned `0700`-dir / `0400`-file session copies on Unix while
+//!   failing closed on unsupported non-Unix targets (M4).
+
+use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
+use rb_extensions::ExtensionRuntimeMode;
+use rb_extensions::registry::{ExtensionRegistry, RegistryError};
+use rb_net_proxy::LocalEnforcementProxy;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum DesktopLaunchError {
+    #[error("profile error: {0}")]
+    Profile(#[from] ProfileError),
+    #[error("extension registry error: {0}")]
+    Registry(#[from] RegistryError),
+    #[error("extensions are strictly forbidden on {0:?} profiles (Human profiles only)")]
+    ExtensionsForbiddenOnProfile(ProfileKind),
+    #[error("extension registry profile does not match target launch profile")]
+    RegistryProfileMismatch,
+    #[error("non-Human profile {0:?} requires a live bound rb-net-proxy EnforcementProxy")]
+    MissingProxyForNonHumanProfile(ProfileKind),
+    #[error("invalid or disallowed start URL `{0}`")]
+    InvalidStartUrl(String),
+    #[error("disallowed Chromium launch argument `{0}`")]
+    ForbiddenArgument(String),
+    #[error("unsafe path for Chromium command line `{0}`")]
+    UnsafePath(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Opaque handle holding a strong reference to a live `rb_net_proxy::LocalEnforcementProxy` (M5).
+/// Cannot be fabricated from a port integer and keeps the proxy alive through launch & execution.
+#[derive(Clone)]
+pub struct BoundEnforcementProxy {
+    proxy: Arc<LocalEnforcementProxy>,
+}
+
+impl std::fmt::Debug for BoundEnforcementProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundEnforcementProxy")
+            .field("port", &self.proxy.addr().port())
+            .finish()
+    }
+}
+
+impl BoundEnforcementProxy {
+    /// Construct a verified proxy binding retaining ownership of a live `LocalEnforcementProxy`.
+    pub fn from_live_proxy(proxy: Arc<LocalEnforcementProxy>) -> Self {
+        Self { proxy }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.proxy.addr().port()
+    }
+
+    pub fn proxy(&self) -> &LocalEnforcementProxy {
+        &self.proxy
+    }
+}
+
+/// Declarative configuration for dry-run launch plan inspection (`build_cef_launch_plan`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CefLaunchConfig {
+    pub start_url: String,
+    pub proxy_loopback_port: Option<u16>,
+    pub lang: Option<String>,
+}
+
+impl Default for CefLaunchConfig {
+    fn default() -> Self {
+        Self {
+            start_url: "about:blank".to_string(),
+            proxy_loopback_port: None,
+            lang: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CefLaunchPlan {
+    /// `CefChromeStyleNative` for `Human` profiles; `Disabled` for `Agent`/`Ephemeral` (MINOR #6).
+    pub runtime_mode: ExtensionRuntimeMode,
+    pub profile_kind: ProfileKind,
+    pub user_data_dir: PathBuf,
+    pub start_url: String,
+    pub verified_extension_dirs: Vec<PathBuf>,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreparedCefLaunch {
+    pub plan: CefLaunchPlan,
+    /// Per-session materialized runtime extensions directory (`0700` dirs / `0400` immutable files)
+    /// isolating Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden
+    /// store. Note: writable by the same OS UID for Chromium `_metadata` creation.
+    pub runtime_session_dir: Option<PathBuf>,
+    /// Retained strong reference to the live enforcement proxy so it stays bound throughout
+    /// browser execution until `PreparedCefLaunch` is dropped (M5).
+    #[serde(skip)]
+    _bound_proxy: Option<BoundEnforcementProxy>,
+}
+
+impl PreparedCefLaunch {
+    pub fn bound_proxy(&self) -> Option<&LocalEnforcementProxy> {
+        self._bound_proxy.as_ref().map(BoundEnforcementProxy::proxy)
+    }
+    /// Explicitly remove the per-session materialized runtime extensions directory after CEF exits.
+    pub fn cleanup(&self) -> std::io::Result<()> {
+        let Some(dir) = &self.runtime_session_dir else {
+            return Ok(());
+        };
+        if !dir.exists() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut stack = vec![dir.clone()];
+            while let Some(d) = stack.pop() {
+                let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+                if let Ok(rd) = std::fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if let Ok(md) = std::fs::symlink_metadata(&p) {
+                            if md.file_type().is_symlink() {
+                                continue;
+                            }
+                            if md.is_dir() {
+                                stack.push(p);
+                            } else {
+                                let _ = std::fs::set_permissions(
+                                    &p,
+                                    std::fs::Permissions::from_mode(0o600),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir)
+    }
+}
+
+fn validate_start_url(raw: &str) -> Result<String, DesktopLaunchError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DesktopLaunchError::InvalidStartUrl(raw.to_string()));
+    }
+    if trimmed == "about:blank" {
+        return Ok("about:blank".to_string());
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|_| DesktopLaunchError::InvalidStartUrl(raw.to_string()))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(DesktopLaunchError::InvalidStartUrl(raw.to_string()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DesktopLaunchError::InvalidStartUrl(raw.to_string()));
+    }
+    if parsed.host_str().is_none() {
+        return Err(DesktopLaunchError::InvalidStartUrl(raw.to_string()));
+    }
+    Ok(parsed.to_string())
+}
+
+fn validate_lang_tag(lang: &str) -> Result<String, DesktopLaunchError> {
+    let trimmed = lang.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(DesktopLaunchError::ForbiddenArgument(format!(
+            "--lang={lang}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_cli_path(path: &Path, forbid_comma: bool) -> Result<String, DesktopLaunchError> {
+    let Some(s) = path.to_str() else {
+        return Err(DesktopLaunchError::UnsafePath(path.display().to_string()));
+    };
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) || (forbid_comma && s.contains(','))
+    {
+        return Err(DesktopLaunchError::UnsafePath(s.to_string()));
+    }
+    Ok(s.to_string())
+}
+
+fn build_plan_from_validated(
+    profile: &ProfileHandle,
+    user_data_str: &str,
+    start_url: String,
+    safe_lang: Option<String>,
+    proxy_port: Option<u16>,
+    verified_extension_dirs: Vec<PathBuf>,
+) -> Result<CefLaunchPlan, DesktopLaunchError> {
+    let mut args = vec![
+        format!("--user-data-dir={user_data_str}"),
+        "--rb-runtime-style=chrome".to_string(),
+        "--enable-strict-mixed-content-checking".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
+
+    if let Some(lang) = safe_lang {
+        args.push(format!("--lang={lang}"));
+    }
+
+    let runtime_mode = match profile.kind() {
+        ProfileKind::Human => {
+            if let Some(port) = proxy_port {
+                args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+                args.push("--proxy-bypass-list=<-loopback>".to_string());
+            }
+            if !verified_extension_dirs.is_empty() {
+                let mut joined = Vec::with_capacity(verified_extension_dirs.len());
+                for d in &verified_extension_dirs {
+                    joined.push(validate_cli_path(d, true)?);
+                }
+                args.push(format!("--load-extension={}", joined.join(",")));
+            }
+            ExtensionRuntimeMode::CefChromeStyleNative
+        }
+        kind @ (ProfileKind::Agent | ProfileKind::Ephemeral) => {
+            let Some(port) = proxy_port.filter(|&p| p != 0) else {
+                return Err(DesktopLaunchError::MissingProxyForNonHumanProfile(kind));
+            };
+            // Exact rb-cdp B1 #2 proxy + DNS + QUIC + WebRTC + DoH escape lockdown parity (M5):
+            args.push("--disable-extensions".to_string());
+            args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+            args.push("--proxy-bypass-list=<-loopback>".to_string());
+            args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string());
+            args.push("--disable-quic".to_string());
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+            args.push("--disable-features=AsyncDns,DnsOverHttps".to_string());
+            args.push("--disable-background-networking".to_string());
+            args.push("--disable-component-update".to_string());
+            args.push("--disable-sync".to_string());
+            args.push("--disable-domain-reliability".to_string());
+            ExtensionRuntimeMode::Disabled
+        }
+    };
+
+    Ok(CefLaunchPlan {
+        runtime_mode,
+        profile_kind: profile.kind(),
+        user_data_dir: profile.data_dir().to_path_buf(),
+        start_url,
+        verified_extension_dirs,
+        args,
+    })
+}
+
+/// Build a read-only dry-run CEF 158 Chrome Style launch plan for inspection.
+/// For live launches, use [`prepare_verified_cef_launch`] which requires a live [`BoundEnforcementProxy`]
+/// for non-Human profiles and materializes per-session runtime extension copies.
+pub fn build_cef_launch_plan(
+    profile: &ProfileHandle,
+    registry: Option<&ExtensionRegistry>,
+    cfg: &CefLaunchConfig,
+) -> Result<CefLaunchPlan, DesktopLaunchError> {
+    profile.verify_directory_identity()?;
+    let start_url = validate_start_url(&cfg.start_url)?;
+    let user_data_str = validate_cli_path(profile.data_dir(), false)?;
+    let safe_lang = cfg.lang.as_deref().map(validate_lang_tag).transpose()?;
+    if cfg.proxy_loopback_port == Some(0) {
+        return Err(DesktopLaunchError::ForbiddenArgument(
+            "--proxy-server port 0".into(),
+        ));
+    }
+
+    let verified_dirs = match profile.kind() {
+        ProfileKind::Human => {
+            if let Some(reg) = registry {
+                if reg.profile().kind() != ProfileKind::Human
+                    || reg.profile().data_dir() != profile.data_dir()
+                {
+                    return Err(DesktopLaunchError::RegistryProfileMismatch);
+                }
+                reg.verified_active_dirs()?
+            } else {
+                Vec::new()
+            }
+        }
+        kind @ (ProfileKind::Agent | ProfileKind::Ephemeral) => {
+            if registry.is_some() {
+                return Err(DesktopLaunchError::ExtensionsForbiddenOnProfile(kind));
+            }
+            if cfg.proxy_loopback_port.is_none() {
+                return Err(DesktopLaunchError::MissingProxyForNonHumanProfile(kind));
+            }
+            Vec::new()
+        }
+    };
+    build_plan_from_validated(
+        profile,
+        &user_data_str,
+        start_url,
+        safe_lang,
+        cfg.proxy_loopback_port,
+        verified_dirs,
+    )
+}
+
+/// Prepare a live CEF 158 Chrome Style launch session:
+/// - Validates ALL inputs (`profile`, `start_url`, `lang`, `bound_proxy`, `registry` ownership)
+///   BEFORE materializing any session directories so validation failures leave zero leftovers (MINOR #4).
+/// - Requires a live [`BoundEnforcementProxy`] (constructed from an active `rb_net_proxy::EnforcementProxy`)
+///   for `Agent` / `Ephemeral` profiles (M5).
+/// - On Unix, materializes a descriptor-pinned `0700`-dir / `0400`-file session copy isolating
+///   Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden store;
+///   on non-Unix targets, fails closed (`UnsupportedPlatform` — M4).
+pub fn prepare_verified_cef_launch(
+    profile: &ProfileHandle,
+    registry: Option<&ExtensionRegistry>,
+    start_url_raw: &str,
+    lang: Option<&str>,
+    bound_proxy: Option<&BoundEnforcementProxy>,
+) -> Result<PreparedCefLaunch, DesktopLaunchError> {
+    // 1. Validate EVERY input BEFORE creating any session directory (MINOR #4).
+    profile.verify_directory_identity()?;
+    let start_url = validate_start_url(start_url_raw)?;
+    let user_data_str = validate_cli_path(profile.data_dir(), false)?;
+    let safe_lang = lang.map(validate_lang_tag).transpose()?;
+    let proxy_port = bound_proxy.map(BoundEnforcementProxy::port);
+    if proxy_port == Some(0) {
+        return Err(DesktopLaunchError::ForbiddenArgument(
+            "--proxy-server port 0".into(),
+        ));
+    }
+
+    match profile.kind() {
+        ProfileKind::Human => {
+            if let Some(reg) = registry
+                && (reg.profile().kind() != ProfileKind::Human
+                    || reg.profile().data_dir() != profile.data_dir())
+            {
+                return Err(DesktopLaunchError::RegistryProfileMismatch);
+            }
+        }
+        kind @ (ProfileKind::Agent | ProfileKind::Ephemeral) => {
+            if registry.is_some() {
+                return Err(DesktopLaunchError::ExtensionsForbiddenOnProfile(kind));
+            }
+            if proxy_port.is_none() {
+                return Err(DesktopLaunchError::MissingProxyForNonHumanProfile(kind));
+            }
+        }
+    }
+
+    // 2. Materialize verified runtime extensions (only after all inputs validated!).
+    let (session_dir, runtime_dirs) = match (profile.kind(), registry) {
+        (ProfileKind::Human, Some(reg)) => reg.materialize_verified_runtime_extensions()?,
+        _ => (None, Vec::new()),
+    };
+
+    // 3. Build final plan; clean up session directory if any post-materialization check fails.
+    match build_plan_from_validated(
+        profile,
+        &user_data_str,
+        start_url,
+        safe_lang,
+        proxy_port,
+        runtime_dirs,
+    ) {
+        Ok(plan) => Ok(PreparedCefLaunch {
+            plan,
+            runtime_session_dir: session_dir,
+            _bound_proxy: bound_proxy.cloned(),
+        }),
+        Err(e) => {
+            if let Some(dir) = session_dir {
+                let dummy = PreparedCefLaunch {
+                    plan: CefLaunchPlan {
+                        runtime_mode: ExtensionRuntimeMode::Disabled,
+                        profile_kind: profile.kind(),
+                        user_data_dir: profile.data_dir().to_path_buf(),
+                        start_url: String::new(),
+                        verified_extension_dirs: Vec::new(),
+                        args: Vec::new(),
+                    },
+                    runtime_session_dir: Some(dir),
+                    _bound_proxy: None,
+                };
+                let _ = dummy.cleanup();
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_core::net_policy::NetworkPolicy;
+    use rb_core::profile::ProfileManager;
+    use rb_extensions::manifest::ManifestPolicy;
+    use rb_net_proxy::ProxyConfig;
+    use rb_net_proxy::filter::ContentFilter;
+    use std::fs;
+
+    #[test]
+    fn wires_verified_human_extensions_and_locks_down_agent_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+
+        let human = mgr.open_or_create(ProfileKind::Human, "primary").unwrap();
+        let human_other = mgr.open_or_create(ProfileKind::Human, "secondary").unwrap();
+        let agent = mgr.open_or_create(ProfileKind::Agent, "bot1").unwrap();
+
+        let key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let mut reg = ExtensionRegistry::open(human.clone(), key).unwrap();
+
+        let ext_src = tmp.path().join("dnr-ext");
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::write(
+            ext_src.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Dnr","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
+        )
+        .unwrap();
+        let installed = reg
+            .install("dnr-ext", &ext_src, &ManifestPolicy::default())
+            .unwrap();
+
+        // 1. Human dry-run plan wires verified extension path and Chrome Style
+        let plan = build_cef_launch_plan(
+            &human,
+            Some(&reg),
+            &CefLaunchConfig {
+                start_url: "https://example.com".into(),
+                proxy_loopback_port: None,
+                lang: Some("tr".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plan.runtime_mode,
+            ExtensionRuntimeMode::CefChromeStyleNative
+        );
+        assert_eq!(plan.verified_extension_dirs, vec![installed.dir.clone()]);
+        assert!(plan.args.iter().any(|a| a == "--rb-runtime-style=chrome"));
+        assert!(plan.args.iter().any(|a| a.starts_with("--load-extension=")));
+        assert!(!plan.args.iter().any(|a| a.contains("--no-sandbox")));
+
+        // 2. Cross-profile registry mismatch MUST fail closed!
+        assert!(matches!(
+            build_cef_launch_plan(&human_other, Some(&reg), &CefLaunchConfig::default()),
+            Err(DesktopLaunchError::RegistryProfileMismatch)
+        ));
+
+        // 3. Agent profile with registry MUST fail closed!
+        assert!(matches!(
+            build_cef_launch_plan(
+                &agent,
+                Some(&reg),
+                &CefLaunchConfig {
+                    proxy_loopback_port: Some(18080),
+                    ..Default::default()
+                }
+            ),
+            Err(DesktopLaunchError::ExtensionsForbiddenOnProfile(
+                ProfileKind::Agent
+            ))
+        ));
+
+        // 4. Agent profile without proxy MUST fail closed!
+        assert!(matches!(
+            prepare_verified_cef_launch(&agent, None, "https://example.com", None, None),
+            Err(DesktopLaunchError::MissingProxyForNonHumanProfile(
+                ProfileKind::Agent
+            ))
+        ));
+
+        // 5. Agent live launch with REAL BoundEnforcementProxy retains live Arc + full rb-cdp parity (M5, MINOR #6)
+        let live_proxy = Arc::new(
+            LocalEnforcementProxy::start(
+                ProxyConfig {
+                    net_policy: NetworkPolicy::default(),
+                    ..Default::default()
+                },
+                ContentFilter::empty(),
+            )
+            .unwrap(),
+        );
+        let bound = BoundEnforcementProxy::from_live_proxy(Arc::clone(&live_proxy));
+        let agent_prepared =
+            prepare_verified_cef_launch(&agent, None, "https://example.com", None, Some(&bound))
+                .unwrap();
+        drop(bound);
+        drop(live_proxy);
+        assert!(agent_prepared.bound_proxy().is_some());
+        assert_eq!(
+            agent_prepared.plan.runtime_mode,
+            ExtensionRuntimeMode::Disabled
+        );
+        assert!(agent_prepared.plan.verified_extension_dirs.is_empty());
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--disable-extensions")
+        );
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
+        );
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        );
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--disable-features=AsyncDns,DnsOverHttps")
+        );
+        let expected_port = agent_prepared.bound_proxy().unwrap().addr().port();
+        assert!(
+            agent_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == &format!("--proxy-server=http://127.0.0.1:{expected_port}"))
+        );
+
+        // 6. Invalid start URL rejected BEFORE materialization (zero leaked session dirs — MINOR #4)!
+        assert!(matches!(
+            prepare_verified_cef_launch(&human, Some(&reg), "file:///etc/passwd", None, None),
+            Err(DesktopLaunchError::InvalidStartUrl(_))
+        ));
+        assert!(!human.data_dir().join("runtime_extensions").exists());
+
+        // 7. Live materialized launch on Unix isolates Chromium _metadata writes & cleans up cleanly!
+        #[cfg(unix)]
+        {
+            let prepared = prepare_verified_cef_launch(
+                &human,
+                Some(&reg),
+                "https://example.com",
+                Some("en"),
+                None,
+            )
+            .unwrap();
+            assert!(prepared.runtime_session_dir.is_some());
+            let rt_ext_dir = &prepared.plan.verified_extension_dirs[0];
+            assert_ne!(rt_ext_dir, &installed.dir);
+            fs::create_dir_all(rt_ext_dir.join("_metadata/generated_indexed_rulesets")).unwrap();
+            fs::write(
+                rt_ext_dir.join("_metadata/generated_indexed_rulesets/_ruleset1"),
+                b"indexed",
+            )
+            .unwrap();
+            assert_eq!(reg.verified_active_dirs().unwrap(), vec![installed.dir]);
+            prepared.cleanup().unwrap();
+            assert!(!prepared.runtime_session_dir.as_ref().unwrap().exists());
+        }
+
+        // On non-Unix, live runtime materialization fails closed explicitly (M4)!
+        #[cfg(not(unix))]
+        {
+            assert!(matches!(
+                prepare_verified_cef_launch(
+                    &human,
+                    Some(&reg),
+                    "https://example.com",
+                    Some("en"),
+                    None,
+                ),
+                Err(DesktopLaunchError::Registry(
+                    RegistryError::UnsupportedPlatform(_)
+                ))
+            ));
+        }
+    }
+}

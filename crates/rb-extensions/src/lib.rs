@@ -10,6 +10,7 @@
 //! - Chrome Replacement Index (CRI) scoring with mandatory external security pass/fail gate.
 
 pub mod cri;
+pub mod crx3;
 pub mod manifest;
 pub mod registry;
 

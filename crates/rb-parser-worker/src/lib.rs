@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod sandbox;
+#[cfg(windows)]
+mod win_sandbox;
 
 pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const MAX_NODES: usize = 50_000;

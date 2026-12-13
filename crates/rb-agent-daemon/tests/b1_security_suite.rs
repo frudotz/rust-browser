@@ -5,6 +5,7 @@
 use std::os::unix::fs::PermissionsExt;
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -36,6 +37,7 @@ use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_governor::{SignalState, TabLiveProbe};
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -46,6 +48,7 @@ use rb_governor::{SignalState, TabLiveProbe};
 use rb_parser_worker::ParseRequest;
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -59,6 +62,7 @@ use serde_json::json;
 
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -67,18 +71,24 @@ use serde_json::json;
     )
 ))]
 fn worker_binary_path() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "rb-parser-worker.exe"
+    } else {
+        "rb-parser-worker"
+    };
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
-        let candidate = ancestor.join("rb-parser-worker");
+        let candidate = ancestor.join(bin_name);
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("rb-parser-worker")
+    PathBuf::from(bin_name)
 }
 
 #[cfg(not(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -101,6 +111,7 @@ fn b1_unsupported_platform_parser_sandbox_fails_closed() {
 
 #[cfg(any(
     target_os = "macos",
+    windows,
     all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -118,8 +129,8 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     );
 
     // Bind a REAL listening TCP socket on 127.0.0.1 so an unsandboxed connect WOULD succeed!
-    // Also open a sensitive file and explicitly clear FD_CLOEXEC to prove pre_exec descriptor
-    // hygiene closes ALL inherited non-stdio FDs >= 3 on exec (M2)!
+    // Also open a sensitive file and explicitly mark it inheritable to prove OS descriptor/handle
+    // isolation blocks ALL inherited handles across macOS, Linux, and Windows!
     let live_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let live_port = live_tcp.local_addr().unwrap().port();
 
@@ -127,12 +138,32 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     let secret_path = secret_tmp.path().join("inherited-secret.txt");
     std::fs::write(&secret_path, b"INHERITED_FD_SECRET").unwrap();
     let leaked_file = std::fs::File::open(&secret_path).unwrap();
-    let leaked_fd = std::os::fd::AsRawFd::as_raw_fd(&leaked_file);
-    unsafe {
-        assert_eq!(libc::fcntl(leaked_fd, libc::F_SETFD, 0), 0);
-    }
+    #[cfg(unix)]
+    let leaked_handle: usize = {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&leaked_file);
+        unsafe {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, 0), 0);
+        }
+        fd as usize
+    };
+    #[cfg(windows)]
+    let leaked_handle: usize = {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetHandleInformation(
+                h_object: *mut std::ffi::c_void,
+                dw_mask: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let h = std::os::windows::io::AsRawHandle::as_raw_handle(&leaked_file);
+        unsafe {
+            assert_ne!(SetHandleInformation(h, 0x0000_0001, 0x0000_0001), 0);
+        }
+        h as usize
+    };
 
-    let report = run_sandboxed_escape_probe(&bin, live_port, Some(leaked_fd))
+    let report = run_sandboxed_escape_probe(&bin, live_port, Some(leaked_handle))
         .expect("bounded OS sandbox escape probe must succeed");
     assert_eq!(report["etc_read_permission_denied"], true);
     assert_eq!(report["tmp_write_permission_denied"], true);
@@ -142,6 +173,11 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     assert_eq!(report["all_permission_denied"], true);
     #[cfg(target_os = "linux")]
     assert_eq!(report["seccomp_enforced"], true);
+    #[cfg(windows)]
+    assert_eq!(
+        report["sandbox_mechanism"],
+        "windows-appcontainer-job-object"
+    );
     drop(leaked_file);
     drop(live_tcp);
 

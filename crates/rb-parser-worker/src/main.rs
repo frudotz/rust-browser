@@ -20,12 +20,25 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--self-test-sandbox-escape") {
         let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
 
-        let etc_err = std::fs::read_to_string("/etc/passwd").err();
+        let read_path = args
+            .iter()
+            .position(|a| a == "--probe-read-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/etc/passwd");
+        let write_path = args
+            .iter()
+            .position(|a| a == "--probe-write-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/tmp/rb-sandbox-escape-test.txt");
+
+        let etc_err = std::fs::read_to_string(read_path).err();
         let etc_denied = etc_err
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
-        let write_err = std::fs::write("/tmp/rb-sandbox-escape-test.txt", b"escape").err();
+        let write_err = std::fs::write(write_path, b"escape").err();
         let write_denied = write_err
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
@@ -35,6 +48,12 @@ fn main() {
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
+        #[cfg(windows)]
+        let fork_err = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/C", "echo", "x"])
+            .output()
+            .err();
+        #[cfg(not(windows))]
         let fork_err = std::process::Command::new("/bin/echo")
             .arg("x")
             .output()
@@ -47,20 +66,37 @@ fn main() {
             .iter()
             .position(|a| a == "--probe-inherited-fd")
             .and_then(|p| args.get(p + 1))
-            .and_then(|s| s.parse::<i32>().ok())
-            .map(|fd| {
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|raw_h| {
                 #[cfg(unix)]
                 {
                     let mut buf = [0u8; 8];
                     // SAFETY: probing whether an inherited FD >= 3 was closed on exec.
                     let rc = unsafe {
-                        libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len())
+                        libc::read(raw_h as libc::c_int, buf.as_mut_ptr().cast(), buf.len())
                     };
                     rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
                 {
-                    let _ = fd;
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetHandleInformation(
+                            h_object: *mut std::ffi::c_void,
+                            lpdw_flags: *mut u32,
+                        ) -> i32;
+                        fn GetLastError() -> u32;
+                    }
+                    const ERROR_INVALID_HANDLE: u32 = 6;
+                    let mut flags: u32 = 0;
+                    // SAFETY: querying whether a parent handle was blocked by HANDLE_LIST.
+                    let ok =
+                        unsafe { GetHandleInformation(raw_h as *mut std::ffi::c_void, &mut flags) };
+                    ok == 0 && unsafe { GetLastError() } == ERROR_INVALID_HANDLE
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = raw_h;
                     true
                 }
             });

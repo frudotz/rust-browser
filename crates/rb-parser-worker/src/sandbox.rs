@@ -100,8 +100,13 @@ pub const fn active_os_sandbox_name() -> Option<&'static str> {
     {
         Some("linux-seccomp-bpf-with-optional-landlock")
     }
+    #[cfg(windows)]
+    {
+        Some("windows-appcontainer-job-object")
+    }
     #[cfg(not(any(
         target_os = "macos",
+        windows,
         all(
             target_os = "linux",
             target_pointer_width = "64",
@@ -1010,18 +1015,66 @@ pub fn run_sandboxed_command_bounded(
 pub fn run_sandboxed_escape_probe(
     worker_bin: &Path,
     live_tcp_port: u16,
-    leaked_fd: Option<i32>,
+    leaked_handle: Option<usize>,
 ) -> Result<serde_json::Value, SandboxError> {
     let port_str = live_tcp_port.to_string();
-    let fd_str = leaked_fd.map(|fd| fd.to_string());
-    let mut args = vec!["--self-test-sandbox-escape", port_str.as_str()];
-    if let Some(ref fd_s) = fd_str {
-        args.push("--probe-inherited-fd");
-        args.push(fd_s.as_str());
+    let handle_str = leaked_handle.map(|h| h.to_string());
+
+    #[cfg(windows)]
+    {
+        struct ProbeTempDir(std::path::PathBuf);
+        impl Drop for ProbeTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tok = rb_core::crypto::SecretToken::generate()
+            .map_err(|e| SandboxError::Launch(e.to_string()))?;
+        let probe_dir = std::env::temp_dir().join(format!("rb-win-probe-{}", &tok.as_str()[..16]));
+        std::fs::create_dir(&probe_dir).map_err(|e| SandboxError::Launch(e.to_string()))?;
+        let _dir_guard = ProbeTempDir(probe_dir.clone());
+        let read_target = probe_dir.join("host-secret.txt");
+        let write_target = probe_dir.join("escape-write.txt");
+        std::fs::write(&read_target, b"HOST_SECRET_DATA")
+            .map_err(|e| SandboxError::Launch(e.to_string()))?;
+
+        let read_str = read_target.to_string_lossy().into_owned();
+        let write_str = write_target.to_string_lossy().into_owned();
+        let mut args = vec![
+            "--self-test-sandbox-escape",
+            port_str.as_str(),
+            "--probe-read-path",
+            read_str.as_str(),
+            "--probe-write-path",
+            write_str.as_str(),
+        ];
+        if let Some(ref hs) = handle_str {
+            args.push("--probe-inherited-fd");
+            args.push(hs.as_str());
+        }
+        let stdout_bytes = crate::win_sandbox::run_windows_appcontainer_bounded(
+            worker_bin,
+            &args,
+            None,
+            DEFAULT_TIMEOUT,
+            64 * 1024,
+        )?;
+        serde_json::from_slice(&stdout_bytes)
+            .map_err(|e| SandboxError::InvalidOutput(e.to_string()))
     }
-    let cmd = build_sandboxed_command(worker_bin, &args)?;
-    let stdout_bytes = run_sandboxed_command_bounded(cmd, None, DEFAULT_TIMEOUT, 64 * 1024)?;
-    serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+
+    #[cfg(not(windows))]
+    {
+        let mut args = vec!["--self-test-sandbox-escape", port_str.as_str()];
+        if let Some(ref hs) = handle_str {
+            args.push("--probe-inherited-fd");
+            args.push(hs.as_str());
+        }
+        let cmd = build_sandboxed_command(worker_bin, &args)?;
+        let stdout_bytes = run_sandboxed_command_bounded(cmd, None, DEFAULT_TIMEOUT, 64 * 1024)?;
+        serde_json::from_slice(&stdout_bytes)
+            .map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+    }
 }
 
 /// Run `rb-parser-worker` inside the active OS kernel sandbox with bounded timeout and output caps.
@@ -1029,10 +1082,20 @@ pub fn run_sandboxed_parse(
     worker_bin: &Path,
     req: &ParseRequest,
 ) -> Result<SemanticDocument, SandboxError> {
-    let cmd = build_sandboxed_command(worker_bin, &[])?;
     let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let stdout_bytes =
-        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?;
+    #[cfg(windows)]
+    let stdout_bytes = crate::win_sandbox::run_windows_appcontainer_bounded(
+        worker_bin,
+        &[],
+        Some(payload),
+        DEFAULT_TIMEOUT,
+        MAX_OUTPUT_BYTES,
+    )?;
+    #[cfg(not(windows))]
+    let stdout_bytes = {
+        let cmd = build_sandboxed_command(worker_bin, &[])?;
+        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?
+    };
     serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
 }
 

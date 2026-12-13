@@ -37,7 +37,12 @@ use rb_updater::{
 
 fn find_sibling_worker() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.join("rb-parser-worker");
+    let bin_name = if cfg!(windows) {
+        "rb-parser-worker.exe"
+    } else {
+        "rb-parser-worker"
+    };
+    let candidate = exe.parent()?.join(bin_name);
     candidate.is_file().then_some(candidate)
 }
 
@@ -873,7 +878,7 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage G (OS sandbox, OS-protected keys & desktop runtime)",
+                    "stage": "Stage H (3/3 OS parser kernel sandboxes & live macOS CEF 158 renderer proof)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
@@ -881,7 +886,7 @@ fn main() {
                     },
                     "security_gates": security,
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) + macOS Seatbelt & Linux seccomp-bpf (with runtime-reported optional Landlock LSM) parser worker proofs verified; active Chromium renderer & Windows AppContainer sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "OPEN (macOS verified; Linux/Windows CEF renderer pending): 3/3 Tier-1 OS parser worker kernel sandboxes verified (macOS Seatbelt, Linux seccomp-bpf/Landlock, Windows AppContainer/JobObject) + macOS ARM64 CEF 158.0.7 active renderer (4/4) & helpers (7/7) kernel-verified via sandbox_check; Linux & Windows live CEF renderer sandbox proofs pending",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",

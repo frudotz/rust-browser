@@ -105,7 +105,10 @@ impl LinuxRendererSandboxProof {
             .iter()
             .all(|t| t.tid != 0 && t.start_time != 0 && seen.insert(t.tid))
             && self.threads.iter().any(|t| {
-                t.tid == self.pid && t.start_time == self.start_time && t.status == self.status
+                t.tid == self.pid
+                    && t.start_time == self.start_time
+                    && t.status == self.status
+                    && t.different_net_namespace == self.different_namespaces.net
             })
     }
 
@@ -115,9 +118,6 @@ impl LinuxRendererSandboxProof {
         }
         for thread in &self.threads {
             thread.status.verify()?;
-            if !thread.different_net_namespace {
-                return Err("every thread must use a separate network namespace");
-            }
         }
         Ok(())
     }
@@ -129,6 +129,9 @@ impl LinuxRendererSandboxProof {
         self.verify_threads()?;
         if !self.different_namespaces.pid || !self.different_namespaces.net {
             return Err("separate PID and network namespaces required");
+        }
+        if !self.threads.iter().all(|t| t.different_net_namespace) {
+            return Err("every thread must use a separate network namespace");
         }
         Ok(())
     }

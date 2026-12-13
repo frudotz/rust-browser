@@ -23,7 +23,7 @@ blockers, provider routing and the next ready backlog.
 | Sub-stage | Description | Branch |
 | --- | --- | --- |
 | **L1** | Desktop App Shell | `feat/stage-l1-desktop-app-shell` |
-| **L2** | Agent Orchestration & Live Daemon/CDP Workflow | `feat/stage-l2-agent-orchestration-workflow` |
+| **L2** | Agent Orchestration & Live Daemon/CDP Workflow | `feat/stage-l2-agent-orchestration-workflow-2` |
 | **L3** | Cross-Platform CEF Renderer Sandbox Proof | `feat/stage-l3-cross-platform-cef-sandbox-proof` |
 
 All three sub-stages are in flight concurrently.
@@ -86,16 +86,16 @@ Status enum: `BACKLOG`, `READY`, `IN PROGRESS`, `REVIEW`, `BLOCKED`, `DONE`.
 | Issue | Status | Stage | Title | Branch | Provider |
 | --- | --- | --- | --- | --- | --- |
 | #12 | `IN PROGRESS` | L1 | Interactive GPUI 0.3 + CEF 158 Desktop App Shell | `feat/stage-l1-desktop-app-shell` | Antigravity Claude Opus 5.5 |
-| #13 | `IN PROGRESS` | L2 | Agent Orchestration & Live Daemon/CDP Workflow | `feat/stage-l2-agent-orchestration-workflow` | EVREN (`evren/deepseek-v4.1-flash`) |
+| #13 | `IN PROGRESS` | L2 | Agent Orchestration & Live Daemon/CDP Workflow | `feat/stage-l2-agent-orchestration-workflow-2` | Codex |
 | #14 | `IN PROGRESS` | L3 | Cross-Platform CEF Renderer Sandbox Proof (Linux & Windows) | `feat/stage-l3-cross-platform-cef-sandbox-proof` | Antigravity Claude Opus 5.5 |
 
 ### Stage L pull-request status
 
 | PR | Stage | State | Notes |
 | --- | --- | --- | --- |
-| **#15** | L3 | **Open, checks passing** | Cross-platform CEF sandbox proof; also carries the **B3** `benchmarks/check.py` fix. |
-| **#16** | L1 | **Open, checks passing** | Interactive GPUI + CEF Chrome Style shell, now ready for review (no longer a draft). |
-| **#19** | L2 | **Open, checks failing** | Bounded sandboxed agent orchestration on `feat/stage-l2-agent-orchestration-workflow-2`; CI needs attention before review. |
+| **#15** | L3 | **Merged** | CEF sandbox proof integrated into develop. |
+| **#16** | L1 | **Review** | Desktop lifecycle and permissions under verification. Require fresh CI and independent Codex review. |
+| **#19** | L2 | **Review** | Workflow and transport regression coverage updated. Require fresh CI and independent Codex review. |
 
 ---
 
@@ -170,8 +170,7 @@ _Last verified: 2026-12-14_
 | **Antigravity Gemini** (`gemini-4-neon`) | Selective architecture & lightweight coordination | **8% weekly, reserved** (conserved) |
 | **EVREN** (`evren/deepseek-v4.1-flash`) | Stage L2 agent orchestration, docs, GitHub progress tracking, public-repo hygiene | — |
 
-**Current assignment:** L1 (PR #16) and L3 (PR #15) were delivered on Antigravity
-Claude; L2 (PR #19) runs on EVREN; independent review stays with Codex.
+**Current assignment:** Codex only for development and independent review. Earlier quota figures are historical.
 
 **Disabled:** Claude Code CLI, GitHub Copilot, local models.
 

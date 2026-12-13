@@ -361,6 +361,9 @@ impl AgentWorkflowOrchestrator {
                 .cdp_browser_binary
                 .as_ref()
                 .ok_or(AgentWorkflowError::CdpPipeFailed)?;
+            if !browser_binary.is_absolute() {
+                return Err(AgentWorkflowError::CdpPipeFailed);
+            }
             let session = CdpPipeClient::launch(
                 profile.handle().clone(),
                 CdpLaunchConfig {

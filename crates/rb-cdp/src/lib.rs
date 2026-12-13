@@ -40,8 +40,6 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 #[cfg(unix)]
@@ -637,7 +635,17 @@ fn verify_committed_main_frame(
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| CdpError::Protocol("committed main frame omitted URL".into()))?;
-    let url = net_policy.validate_url_syntax(url)?;
+    let mut url = net_policy.validate_url_syntax(url)?;
+    if let Some(fragment) = frame.get("urlFragment") {
+        match fragment.as_str() {
+            Some("") => {}
+            Some(value) if value.starts_with('#') && url.fragment().is_none() => {
+                url.set_fragment(Some(&value[1..]));
+            }
+            _ => return Err(CdpError::Protocol("invalid committed URL fragment".into())),
+        }
+    }
+    let url = net_policy.validate_url_syntax(url.as_str())?;
     if url.scheme() != "https" {
         return Err(CdpError::Protocol(
             "committed main frame URL must use HTTPS".into(),
@@ -750,10 +758,27 @@ impl CdpPipeClient {
             return Err(CdpError::HumanProfileForbidden);
         }
         profile.verify_directory_identity()?;
-        if !Path::new(&cfg.chrome_binary).exists() {
-            return Err(CdpError::Launch(format!(
-                "Chrome binary not found at {}",
+        if !cfg.chrome_binary.is_absolute() {
+            return Err(CdpError::Launch(
+                "Chrome binary path must be absolute".into(),
+            ));
+        }
+        let chrome_binary = std::fs::canonicalize(&cfg.chrome_binary).map_err(|error| {
+            CdpError::Launch(format!(
+                "failed to canonicalize Chrome binary path {}: {error}",
                 cfg.chrome_binary.display()
+            ))
+        })?;
+        let metadata = std::fs::metadata(&chrome_binary).map_err(|error| {
+            CdpError::Launch(format!(
+                "failed to inspect Chrome binary {}: {error}",
+                chrome_binary.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(CdpError::Launch(format!(
+                "Chrome binary is not a file at {}",
+                chrome_binary.display()
             )));
         }
 
@@ -773,7 +798,7 @@ impl CdpPipeClient {
         let child_r = p2c_r.as_raw_fd();
         let child_w = c2p_w.as_raw_fd();
 
-        let mut cmd = Command::new(&cfg.chrome_binary);
+        let mut cmd = Command::new(&chrome_binary);
         cmd.arg("--remote-debugging-pipe")
             .arg(format!("--user-data-dir={}", profile.data_dir().display()))
             // Mandatory B1 #2 proxy + DNS + QUIC + WebRTC escape lockdown:
@@ -2056,6 +2081,23 @@ mod tests {
             &NetworkPolicy::default(),
         );
         assert!(matches!(result, Err(CdpError::Protocol(message)) if message.contains("loaderId")));
+    }
+
+    #[test]
+    fn committed_main_frame_preserves_url_fragment() {
+        let committed = verify_committed_main_frame(
+            &json!({
+                "id":"main-frame",
+                "loaderId":"new-loader",
+                "url":"https://example.com/page",
+                "urlFragment":"#section"
+            }),
+            "main-frame",
+            "new-loader",
+            &NetworkPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(committed.as_str(), "https://example.com/page#section");
     }
 
     #[cfg(unix)]

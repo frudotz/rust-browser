@@ -951,70 +951,82 @@ fn connect_unix_socket_until(
     address.sun_path[path_bytes.len()] = 0;
     let address_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
-    let result = unsafe {
-        libc::connect(
-            raw_fd,
-            (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-            address_len,
-        )
-    };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) | Some(libc::EALREADY)
-        ) {
-            return Err(error);
+    'connect: loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Unix socket connect deadline exceeded",
+            ));
         }
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Unix socket connect deadline exceeded",
-                ));
-            }
-            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-            let mut descriptor = libc::pollfd {
-                fd: raw_fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
-            if ready == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Unix socket connect deadline exceeded",
-                ));
-            }
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if descriptor.revents & libc::POLLNVAL != 0 {
-                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
-            }
-            let mut socket_error: libc::c_int = 0;
-            let mut socket_error_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            let status = unsafe {
-                libc::getsockopt(
-                    raw_fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut socket_error as *mut libc::c_int).cast(),
-                    &mut socket_error_len,
-                )
-            };
-            if status != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if socket_error != 0 {
-                return Err(std::io::Error::from_raw_os_error(socket_error));
-            }
+        let result = unsafe {
+            libc::connect(
+                raw_fd,
+                (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                address_len,
+            )
+        };
+        if result == 0 {
             break;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EAGAIN) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Some(libc::EINPROGRESS) | Some(libc::EALREADY) => loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Unix socket connect deadline exceeded",
+                    ));
+                }
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut descriptor = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+                if ready == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Unix socket connect deadline exceeded",
+                    ));
+                }
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if descriptor.revents & libc::POLLNVAL != 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+                }
+                let mut socket_error: libc::c_int = 0;
+                let mut socket_error_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let status = unsafe {
+                    libc::getsockopt(
+                        raw_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut socket_error as *mut libc::c_int).cast(),
+                        &mut socket_error_len,
+                    )
+                };
+                if status != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                match socket_error {
+                    0 => break 'connect,
+                    libc::EAGAIN => break,
+                    error => return Err(std::io::Error::from_raw_os_error(error)),
+                }
+            },
+            Some(libc::EISCONN) => break,
+            _ => return Err(error),
         }
     }
     let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
@@ -1116,6 +1128,12 @@ impl DaemonClient {
 #[cfg(all(test, unix))]
 mod daemon_connect_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn unix_client_connect_fails_promptly_for_missing_socket() {
@@ -1125,5 +1143,75 @@ mod daemon_connect_tests {
         let result = DaemonClient::connect(&socket, "test-token");
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_client_retries_a_full_listener_backlog_until_timeout() {
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = runtime.path().join("backlog.sock");
+        let path_bytes = socket.as_os_str().as_bytes();
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        assert!(path_bytes.len() < address.sun_path.len());
+        for (destination, source) in address.sun_path.iter_mut().zip(path_bytes) {
+            *destination = *source as libc::c_char;
+        }
+        let address_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+        let listener_fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(listener_fd >= 0);
+        let listener_fd = unsafe { OwnedFd::from_raw_fd(listener_fd) };
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener_fd.as_raw_fd(),
+                    (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    address_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+        let _listener = unsafe { UnixListener::from_raw_fd(listener_fd.into_raw_fd()) };
+
+        let mut queued_connections = Vec::new();
+        let mut backlog_saturated = false;
+        for _ in 0..16 {
+            let client_fd = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(client_fd >= 0);
+            let client_fd = unsafe { OwnedFd::from_raw_fd(client_fd) };
+            let result = unsafe {
+                libc::connect(
+                    client_fd.as_raw_fd(),
+                    (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    address_len,
+                )
+            };
+            if result == 0 {
+                queued_connections.push(client_fd);
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN) {
+                backlog_saturated = true;
+                break;
+            } else {
+                panic!("unexpected backlog saturation setup error: {result}");
+            }
+        }
+        assert!(
+            backlog_saturated,
+            "failed to saturate the Unix listener backlog"
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let error = connect_unix_socket_until(&socket, deadline).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
     }
 }

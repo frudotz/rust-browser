@@ -48,6 +48,15 @@ fn configured_cdp_browser_binary(args: &[String]) -> Result<Option<PathBuf>, Str
     {
         return Err("RB_DAEMON_CDP_BROWSER_BINARY must not be empty".into());
     }
+    // Fail closed on bare/relative names: a bare `chrome` would resolve through PATH at spawn time.
+    if let Some(path) = binary.as_ref()
+        && !path.is_absolute()
+    {
+        return Err(format!(
+            "CDP browser binary must be an absolute path: {}",
+            path.display()
+        ));
+    }
     Ok(binary)
 }
 
@@ -240,19 +249,44 @@ mod tests {
 
     #[test]
     fn cdp_browser_argument_requires_one_path() {
+        let path = if cfg!(windows) {
+            r"C:\opt\chrome.exe"
+        } else {
+            "/opt/chrome"
+        };
         assert_eq!(
             configured_cdp_browser_binary(&[
                 "rb-agent-daemon".into(),
                 "--cdp-browser-binary".into(),
-                "/opt/chrome".into()
+                path.into()
             ])
             .unwrap(),
-            Some(PathBuf::from("/opt/chrome"))
+            Some(PathBuf::from(path))
         );
         assert!(
             configured_cdp_browser_binary(&[
                 "rb-agent-daemon".into(),
                 "--cdp-browser-binary".into()
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cdp_browser_argument_rejects_bare_relative_name() {
+        assert!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into(),
+                "chrome".into()
+            ])
+            .is_err()
+        );
+        assert!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into(),
+                "bin/chrome".into()
             ])
             .is_err()
         );

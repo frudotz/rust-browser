@@ -217,17 +217,25 @@ fn try_acquire_proxy_task() -> Option<ProxyTaskGuard> {
     }
 }
 
-struct DnsLookupGuard;
+struct DnsLookupGuard<'a> {
+    active_count: &'a AtomicUsize,
+}
 
-impl Drop for DnsLookupGuard {
+impl Drop for DnsLookupGuard<'_> {
     fn drop(&mut self) {
-        GLOBAL_ACTIVE_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn try_acquire_dns_lookup() -> Option<DnsLookupGuard> {
-    try_acquire_bounded_slot(&GLOBAL_ACTIVE_DNS_LOOKUPS, MAX_GLOBAL_ACTIVE_DNS_LOOKUPS)
-        .then_some(DnsLookupGuard)
+fn try_acquire_dns_lookup_from(
+    active_count: &AtomicUsize,
+    capacity: usize,
+) -> Option<DnsLookupGuard<'_>> {
+    try_acquire_bounded_slot(active_count, capacity).then(|| DnsLookupGuard { active_count })
+}
+
+fn try_acquire_dns_lookup() -> Option<DnsLookupGuard<'static>> {
+    try_acquire_dns_lookup_from(&GLOBAL_ACTIVE_DNS_LOOKUPS, MAX_GLOBAL_ACTIVE_DNS_LOOKUPS)
 }
 
 fn try_acquire_bounded_slot(active_count: &AtomicUsize, capacity: usize) -> bool {
@@ -416,6 +424,12 @@ fn read_crlf_line_until(
         }
         if line.ends_with(b"\r\n") {
             return Ok(());
+        }
+        if byte[0] == b'\n' || (line.len() >= 2 && line[line.len() - 2] == b'\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy relay line contained a bare LF or CR",
+            ));
         }
     }
 }
@@ -1963,6 +1977,52 @@ mod tests {
         active.fetch_sub(1, Ordering::AcqRel);
         assert!(try_acquire_bounded_slot(&active, 2));
         assert_eq!(active.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn dns_lookup_guard_saturation_never_underflows_active_count() {
+        let active = AtomicUsize::new(0);
+        let mut guards = vec![
+            try_acquire_dns_lookup_from(&active, 2).unwrap(),
+            try_acquire_dns_lookup_from(&active, 2).unwrap(),
+        ];
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        for _ in 0..3 {
+            assert!(try_acquire_dns_lookup_from(&active, 2).is_none());
+            assert_eq!(active.load(Ordering::Acquire), 2);
+        }
+        drop(guards.pop());
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        guards.push(try_acquire_dns_lookup_from(&active, 2).unwrap());
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rejects_bare_lf_in_chunk_trailer() {
+        let source_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut source_writer = TcpStream::connect(source_listener.local_addr().unwrap()).unwrap();
+        let (source, _) = source_listener.accept().unwrap();
+        source_writer
+            .write_all(b"0\r\nX-Test: first\nsecond\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(source.try_clone().unwrap());
+
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sink_writer = TcpStream::connect(sink_listener.local_addr().unwrap()).unwrap();
+        let (_sink_reader, _) = sink_listener.accept().unwrap();
+
+        let error = copy_validated_chunked(
+            &mut reader,
+            &source,
+            &mut sink_writer,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

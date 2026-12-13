@@ -12,7 +12,11 @@
 //!   streaming with SHA-256 digest computation, OS quarantine / provenance marking applied prior to
 //!   atomic no-replace publication.
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod dbus_wire;
 pub mod downloads;
+#[cfg(target_os = "linux")]
+pub mod linux_secret_service;
 pub mod os_key;
 pub mod session;
 pub mod state;

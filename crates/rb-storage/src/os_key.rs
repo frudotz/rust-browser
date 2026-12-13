@@ -3,12 +3,17 @@
 //!   DPAPI (`CryptProtectData` / `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN` and
 //!   per-profile entropy binding), persisted via `PinnedProfileDir::publish_atomic_no_replace`.
 //! - **macOS (`MacOsKeychainKeyProvider`)**: Stores the 256-bit profile master key directly in the
-//!   macOS Keychain via `Security.framework` (`SecItemAdd` / `SecItemCopyMatching` / `SecItemDelete`)
-//!   with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and profile-bound account keys (zero
-//!   CLI subprocesses, zero argv/env secret exposure).
+//!   macOS Data Protection Keychain via `Security.framework` (`SecItemAdd` / `SecItemCopyMatching`
+//!   / `SecItemDelete`) with `kSecUseDataProtectionKeychain` +
+//!   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and profile-bound account keys.
+//! - **Linux (`LinuxSecretServiceKeyProvider`)**: Stores the 256-bit profile master key in the
+//!   Freedesktop Secret Service (`org.freedesktop.secrets`) over a `SO_PEERCRED`-verified local
+//!   Unix-domain D-Bus socket (`EXTERNAL` SASL, zero CLI subprocesses, zero new external crates).
 //! - **Fail-Closed Guarantee**: [`OsProtectedKeyProvider`] NEVER silently falls back to plaintext
 //!   keyfiles if the OS keystore is locked, unavailable, or unimplemented on the target OS.
 
+#[cfg(target_os = "linux")]
+pub use crate::linux_secret_service::LinuxSecretServiceKeyProvider;
 use crate::vault::{MasterKey, MasterKeyProvider, VaultError};
 use rb_core::profile::ProfileHandle;
 #[cfg(any(windows, target_os = "macos"))]
@@ -24,7 +29,11 @@ pub const fn os_key_backend_name() -> &'static str {
     {
         "macos-keychain-this-device-only"
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        "linux-secret-service-dbus"
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         "unsupported-fail-closed"
     }
@@ -39,15 +48,17 @@ pub struct OsProtectedKeyProvider {
     inner: MacOsKeychainKeyProvider,
     #[cfg(windows)]
     inner: WindowsDpapiKeyProvider,
+    #[cfg(target_os = "linux")]
+    inner: LinuxSecretServiceKeyProvider,
 }
 
 impl MasterKeyProvider for OsProtectedKeyProvider {
     fn load_or_create(&self, profile: &ProfileHandle) -> Result<MasterKey, VaultError> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             self.inner.load_or_create(profile)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             let _ = profile;
             Err(VaultError::OsKeychainUnavailable(
@@ -57,11 +68,11 @@ impl MasterKeyProvider for OsProtectedKeyProvider {
     }
 
     fn load_existing(&self, profile: &ProfileHandle) -> Result<Option<MasterKey>, VaultError> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             self.inner.load_existing(profile)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             let _ = profile;
             Err(VaultError::OsKeychainUnavailable(
@@ -605,7 +616,27 @@ mod tests {
     use crate::vault::{CredentialVault, OriginKey, StoredSecret};
     use rb_core::profile::{ProfileKind, ProfileManager};
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_os_protected_provider_reports_backend_and_rejects_agent_profiles() {
+        assert_eq!(os_key_backend_name(), "linux-secret-service-dbus");
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let agent = mgr
+            .open_or_create(ProfileKind::Agent, "linux-oskey-agent")
+            .unwrap();
+        let provider = OsProtectedKeyProvider::default();
+        assert!(matches!(
+            provider.load_or_create(&agent),
+            Err(VaultError::ForbiddenProfileKind(ProfileKind::Agent))
+        ));
+        assert!(matches!(
+            provider.load_existing(&agent),
+            Err(VaultError::ForbiddenProfileKind(ProfileKind::Agent))
+        ));
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     #[test]
     fn os_protected_provider_fails_closed_on_unsupported_platforms() {
         let tmp = tempfile::tempdir().unwrap();

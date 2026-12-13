@@ -472,13 +472,21 @@ fn main() {
         }
         Some("storage-status") => {
             let (Some(profiles_root), Some(profile_name)) = (args.get(2), args.get(3)) else {
-                eprintln!("Usage: rb-cli storage-status <profiles_root> <human_profile_name>");
+                eprintln!(
+                    "Usage: rb-cli storage-status <profiles_root> <human_profile_name> [--os-key]"
+                );
                 std::process::exit(2);
             };
-            if args.len() > 4 {
-                eprintln!("error: unexpected extra arguments for storage-status");
-                std::process::exit(2);
-            }
+            let use_os_key = match args.get(4).map(String::as_str) {
+                None => false,
+                Some("--os-key") if args.len() == 5 => true,
+                _ => {
+                    eprintln!(
+                        "error: unexpected arguments for storage-status (only optional --os-key is accepted)"
+                    );
+                    std::process::exit(2);
+                }
+            };
             // Genuinely read-only inspection: never creates directories, keys, or lockfiles,
             // and only prints stable redacted error categories on failure (M8, m6).
             let res: Result<serde_json::Value, &'static str> = (|| {
@@ -492,6 +500,7 @@ fn main() {
                     return Ok(serde_json::json!({
                         "ok": true,
                         "profile_exists": false,
+                        "key_provider": if use_os_key { os_key_backend_name() } else { "profile-keyfile" },
                         "credential_count": 0,
                         "bookmark_count": 0,
                         "history_count": 0,
@@ -499,18 +508,33 @@ fn main() {
                         "safe_mode_active": false,
                     }));
                 };
-                let cred_count =
-                    CredentialVault::inspect_readonly_count(&profile, &ProfileKeyFileProvider)
+                let (cred_count, bm_count, hist_count, session) = if use_os_key {
+                    let provider = rb_storage::os_key::OsProtectedKeyProvider::default();
+                    let cc = CredentialVault::inspect_readonly_count(&profile, &provider)
                         .map_err(|e| e.redacted_category())?;
-                let (bm_count, hist_count) =
-                    BrowsingStateStore::inspect_readonly_counts(&profile, &ProfileKeyFileProvider)
+                    let (bc, hc) = BrowsingStateStore::inspect_readonly_counts(&profile, &provider)
                         .map_err(|e| e.redacted_category())?;
-                let session =
-                    SessionStore::inspect_readonly_summary(&profile, &ProfileKeyFileProvider)
+                    let sess = SessionStore::inspect_readonly_summary(&profile, &provider)
                         .map_err(|e| e.redacted_category())?;
+                    (cc, bc, hc, sess)
+                } else {
+                    let cc =
+                        CredentialVault::inspect_readonly_count(&profile, &ProfileKeyFileProvider)
+                            .map_err(|e| e.redacted_category())?;
+                    let (bc, hc) = BrowsingStateStore::inspect_readonly_counts(
+                        &profile,
+                        &ProfileKeyFileProvider,
+                    )
+                    .map_err(|e| e.redacted_category())?;
+                    let sess =
+                        SessionStore::inspect_readonly_summary(&profile, &ProfileKeyFileProvider)
+                            .map_err(|e| e.redacted_category())?;
+                    (cc, bc, hc, sess)
+                };
                 Ok(serde_json::json!({
                     "ok": true,
                     "profile_exists": true,
+                    "key_provider": if use_os_key { os_key_backend_name() } else { "profile-keyfile" },
                     "credential_count": cred_count,
                     "bookmark_count": bm_count,
                     "history_count": hist_count,
@@ -848,8 +872,8 @@ fn main() {
             }
             // Evidence-backed, platform-scoped security gates:
             // `seatbelt_sandbox_100pct` remains FALSE because active Chromium renderer sandbox
-            // across all platforms and Windows AppContainer parser sandbox proofs remain open
-            // (macOS Seatbelt + Linux Landlock/seccomp-bpf parser worker proofs are now closed!).
+            // proofs on Linux and Windows remain open (3/3 OS parser worker kernel sandboxes and
+            // 3/3 OS-protected keystores are verified, plus macOS ARM64 CEF 158 renderer Seatbelt).
             let security = SecurityGateStatus {
                 seatbelt_sandbox_100pct: false,
                 b1_network_ssrf_closed: true,
@@ -863,7 +887,7 @@ fn main() {
                 core_browser_20: 18.0,
                 extensions_15: 13.0,
                 media_comms_10: 7.5,
-                auth_credentials_10: 9.0,
+                auth_credentials_10: 9.5,
                 ux_accessibility_10: 7.0,
                 platform_updates_10: 8.5,
                 p0_min_workflow_score: 2,
@@ -872,7 +896,7 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage H (3/3 OS parser kernel sandboxes & live macOS CEF 158 renderer proof)",
+                    "stage": "Stage I (3/3 Tier-1 OS parser sandboxes & 3/3 Tier-1 OS-protected keystores)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
@@ -885,7 +909,7 @@ fn main() {
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
                         "zero_gpl_in_permissive_core": "VERIFIED: 179 workspace+external crates audited, 0 GPL/AGPL-only",
-                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor, Windows handle & OS-protected key binding checks (PR #1/#5/#7)"
+                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor, Windows handle & 3/3 OS-protected keystore bindings (Windows DPAPI, macOS Data Protection Keychain, Linux Secret Service D-Bus)"
                     },
                     "scores": scores,
                     "report": report,
@@ -997,7 +1021,7 @@ fn main() {
                 "  sanitize-download <filename>              Sanitize download filename against RTLO/traversal"
             );
             eprintln!(
-                "  storage-status <root> <human_profile>     Inspect authenticated storage & session counts (read-only)"
+                "  storage-status <root> <profile> [--os-key] Inspect authenticated storage & session counts (read-only)"
             );
             eprintln!(
                 "  verify-update <manifest.json> [...]       Verify M-of-N P-256 signed update manifest"
@@ -1006,7 +1030,7 @@ fn main() {
                 "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
             );
             eprintln!(
-                "  cri-report                                Print current Stage G CRI & security gate report"
+                "  cri-report                                Print current Stage I CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

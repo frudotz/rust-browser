@@ -399,15 +399,15 @@ pub(crate) mod native {
             if unsafe { rb_terminating() } != 0 {
                 return Vec::new();
             }
-            fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
-                let count = unsafe { rb_list_open_tabs(std::ptr::null_mut(), 0) };
-                let mut ids = vec![0; count];
-                let written = unsafe { rb_list_open_tabs(ids.as_mut_ptr(), ids.len()) };
-                ids.truncate(written);
-                Ok(ids)
-            }
             let overflowed = EVENT_OVERFLOW.replace(false);
             EVENTS.with_borrow_mut(|events| drain_events(events, overflowed))
+        }
+        fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
+            let count = unsafe { rb_list_open_tabs(std::ptr::null_mut(), 0) };
+            let mut ids = vec![0; count];
+            let written = unsafe { rb_list_open_tabs(ids.as_mut_ptr(), ids.len()) };
+            ids.truncate(written);
+            Ok(ids)
         }
         fn shutdown(&mut self) -> io::Result<()> {
             success(unsafe { rb_shutdown() })?;

@@ -7,6 +7,7 @@ members = [
     "crates/rb-storage",
     "crates/rb-updater",
     "crates/rb-desktop",
+    "crates/rb-desktop-app",
     "crates/rb-governor",
     "crates/rb-net-proxy",
     "crates/rb-parser-worker",

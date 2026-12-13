@@ -42,8 +42,8 @@ const SECRET_SERVICE_LOCK_NAME: &str = ".storage.masterkey.secretservice.lock";
 const DBUS_OPERATION_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_SKIPPED_SIGNALS: usize = 64;
 
-/// Lossless, versioned, domain-separated SHA-256 binding over raw canonical Unix path bytes,
-/// profile kind, and profile name so distinct non-UTF-8 profile roots never collide (MAJOR #1).
+/// Lossless, versioned, domain-separated SHA-256 binding over profile kind and raw canonical Unix
+/// path bytes (`OsStrExt::as_bytes()`) so distinct non-UTF-8 profile roots never collide (MAJOR #1).
 fn lossless_linux_profile_binding(profile: &ProfileHandle) -> String {
     let mut h = Sha256::new();
     h.update(b"rust-browser-linux-ss-profile-binding-v1\0");
@@ -52,9 +52,6 @@ fn lossless_linux_profile_binding(profile: &ProfileHandle) -> String {
         ProfileKind::Agent => b"agent\0".as_slice(),
         ProfileKind::Ephemeral => b"ephemeral\0".as_slice(),
     });
-    let name_bytes = profile.name().as_bytes();
-    h.update((name_bytes.len() as u64).to_le_bytes());
-    h.update(name_bytes);
     let path_bytes = profile.data_dir().as_os_str().as_bytes();
     h.update((path_bytes.len() as u64).to_le_bytes());
     h.update(path_bytes);

@@ -19,7 +19,7 @@ Stage I closes **3/3 Tier-1 OS-protected master key backend parity** in `crates/
 2. **Kernel Peer Credential Pinning (`SO_PEERCRED`), Bounded Connect & Lossless Profile Binding**:
    - Opens the session bus socket atomically via `socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)`, bounds `connect()` via `poll(POLLOUT)` under a unified 5-second operation deadline, and verifies `getsockopt(..., SO_PEERCRED)` reports `ucred.uid == geteuid()` before sending any SASL or D-Bus bytes.
    - Validates the D-Bus SASL `OK <guid>` 32-hex-digit server GUID.
-   - Binds keyring items to a lossless, versioned SHA-256 digest (`v1:sha256:...`) over raw canonical Unix path bytes (`OsStrExt::as_bytes()`), profile kind, and profile name so distinct non-UTF-8 profile roots cannot collide.
+   - Binds keyring items to a lossless, versioned SHA-256 digest (`v1:sha256:...`) over profile kind and raw canonical Unix path bytes (`OsStrExt::as_bytes()`) so distinct non-UTF-8 profile roots cannot collide.
 3. **Bounds-Checked D-Bus Wire Codec, Strict Reply Verification & Memory Zeroization**:
    - Caps header fields (`64 KiB`) and message bodies (`256 KiB`), supports both little-endian (`'l'`) and big-endian (`'B'`) replies, rejects incorrectly typed or repeated known headers, rejects duplicate `GetSecrets` keys and trailing payload bytes, and verifies exact expected D-Bus reply signatures on every RPC.
    - Pre-reserves `DbusEncoder` capacity before writing the 32-byte key so `Zeroizing<Vec<u8>>` never reallocates secret-bearing buffers.

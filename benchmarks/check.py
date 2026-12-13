@@ -5,14 +5,21 @@ root=Path('docs/research')
 assert hashlib.sha256(Path('MASTER_BRIEF.md').read_bytes()).hexdigest()=='3e6d22fa8b4a5c678f41de796bacd066ad9960e746beda17d25960970f375b57'
 assert all(len(list(root.glob(f'{i:02}-*.md')))==1 for i in range(16))
 assert len(list((root/'adr').glob('*.md')))==5
+# Only these three links predate clean checkouts without the private vault.
+home = '../../knowledge/00%20-%20Home/Home.md'
+private_links = {
+    (root/'00-executive-summary.md', home),
+    (root/'evidence-index.md', home),
+    (root/'evidence-index.md', '../../knowledge/08%20-%20Task%20Management/Tasks.md'),
+} if not Path('knowledge').exists() else set()
 vault={p.stem for p in Path('knowledge').rglob('*.md')}
 for p in [*root.rglob('*.md'),*Path('knowledge').rglob('*.md'),Path('poc/api/README.md')]:
     text=p.read_text()
     for url in re.findall(r'\]\(([^)]+)\)',text):
         if not url.startswith(('http:', 'https:', '#')):
             target = p.parent / unquote(url.split('#')[0])
-            # Clean checkouts omit the gitignored local Obsidian vault.
-            if not Path('knowledge').exists() and target.resolve().is_relative_to(Path('knowledge').resolve()):
+            if (p, url) in private_links:
+                private_links.remove((p, url))
                 continue
             assert target.exists(),(p,url)
     if p.stem in vault:

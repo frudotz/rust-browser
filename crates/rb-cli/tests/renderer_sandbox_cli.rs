@@ -46,6 +46,14 @@ fn live_kernel_pair_does_not_attest_cef() {
     assert!(mismatch["error"].is_string());
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#[test]
+fn changed_process_identity_fails_closed() {
+    let pid = std::process::id().to_string();
+    let mismatch = run(&["--pid", &pid, "--start-time", "0"], 2);
+    assert_eq!(mismatch["error"], "process identity changed");
+}
+
 #[test]
 fn cri_requires_live_linux_and_windows_pairs() {
     let out = Command::new(env!("CARGO_BIN_EXE_rb-cli"))
@@ -55,8 +63,9 @@ fn cri_requires_live_linux_and_windows_pairs() {
     assert!(out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let matrix = &report["renderer_sandbox_matrix"];
-    assert_eq!(matrix["macos"]["scope"], "LiveCefRenderer");
-    assert_eq!(matrix["macos"]["negative_control_detected"], true);
+    assert_eq!(matrix["macos"]["scope"], "KernelHarnessOnly");
+    assert_eq!(matrix["macos"]["sandbox_verified"], false);
+    assert_eq!(matrix["macos"]["negative_control_detected"], false);
     for os in ["linux", "windows"] {
         assert_eq!(matrix[os]["scope"], "KernelHarnessOnly");
     }

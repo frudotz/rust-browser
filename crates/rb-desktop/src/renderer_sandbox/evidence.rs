@@ -5,6 +5,9 @@ use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MacosKernelProof {
+    // Legacy captures parse, but verification rejects a missing identity token.
+    #[serde(default)]
+    pub start_time: u64,
     pub pid: u32,
     pub seatbelt_profile_applied: bool,
     pub network_outbound_denied: bool,
@@ -14,6 +17,9 @@ pub struct MacosKernelProof {
 
 impl MacosKernelProof {
     pub fn verify(&self) -> Result<(), &'static str> {
+        if self.start_time == 0 {
+            return Err("process identity unavailable");
+        }
         if !self.seatbelt_profile_applied {
             return Err("Seatbelt profile inactive");
         }
@@ -30,7 +36,10 @@ impl MacosKernelProof {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WindowsRendererSandboxProof {
     pub pid: u32,
+    pub start_time: u64,
     pub integrity_rid: u32,
+    pub integrity_restricted: bool,
+    pub token_restricted_or_app_container: bool,
     pub app_container: bool,
     pub restricted_token: bool,
     pub dep_enabled: Option<bool>,
@@ -41,15 +50,29 @@ pub struct WindowsRendererSandboxProof {
 
 impl WindowsRendererSandboxProof {
     pub fn verify(&self) -> Result<(), &'static str> {
-        // An AppContainer or restricted SID list never overrides elevated integrity.
-        if !matches!(self.integrity_rid, 0 | 0x1000) {
+        if self.start_time == 0 {
+            return Err("process identity unavailable");
+        }
+        if !self.consistent() {
+            return Err("inconsistent Windows token evidence");
+        }
+        if !self.integrity_restricted {
             return Err("token integrity must be Untrusted or Low");
+        }
+        if !self.token_restricted_or_app_container {
+            return Err("AppContainer or restricted token required");
         }
         Ok(())
     }
+
+    fn consistent(&self) -> bool {
+        self.integrity_restricted == (self.integrity_rid <= 0x1000)
+            && self.token_restricted_or_app_container
+                == (self.app_container || self.restricted_token)
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceDifferences {
     pub pid: bool,
     pub net: bool,
@@ -59,15 +82,51 @@ pub struct NamespaceDifferences {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LinuxRendererSandboxProof {
+    pub start_time: u64,
+    pub threads: Vec<LinuxThreadObservation>,
     pub pid: u32,
     pub parent_pid: u32,
     pub status: ProcStatusSandboxFields,
     pub different_namespaces: NamespaceDifferences,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxThreadObservation {
+    pub tid: u32,
+    pub start_time: u64,
+    pub status: ProcStatusSandboxFields,
+}
+
 impl LinuxRendererSandboxProof {
+    fn consistent_threads(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.threads
+            .iter()
+            .all(|t| t.tid != 0 && t.start_time != 0 && seen.insert(t.tid))
+            && self.threads.iter().any(|t| {
+                t.tid == self.pid && t.start_time == self.start_time && t.status == self.status
+            })
+    }
+
+    pub(super) fn verify_threads(&self) -> Result<(), &'static str> {
+        if !self.consistent_threads() {
+            return Err("missing or inconsistent task observations");
+        }
+        for thread in &self.threads {
+            thread.status.verify()?;
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<(), &'static str> {
-        self.status.verify()
+        if self.start_time == 0 {
+            return Err("process identity unavailable");
+        }
+        self.verify_threads()?;
+        if !self.different_namespaces.pid || !self.different_namespaces.net {
+            return Err("separate PID and network namespaces required");
+        }
+        Ok(())
     }
 }
 
@@ -88,11 +147,28 @@ impl PlatformSandboxEvidence {
     }
 }
 
+/// Structural validation for tools does not confer release credit.
+///
+/// ```compile_fail
+/// use rb_desktop::renderer_sandbox::{verify_linux_renderer_proof, PlatformSandboxEvidence};
+/// let slot: PlatformSandboxEvidence = verify_linux_renderer_proof("{}").unwrap();
+/// ```
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct ValidatedSandboxCapture(PlatformSandboxEvidence);
+
+/// Only checked-in evidence selected in `reviewed` may populate these slots.
+///
+/// ```compile_fail
+/// use rb_desktop::renderer_sandbox::CrossPlatformRendererSandboxMatrix;
+/// let mut matrix = CrossPlatformRendererSandboxMatrix::reviewed();
+/// matrix.linux = *matrix.macos();
+/// ```
 #[derive(Debug, Serialize)]
 pub struct CrossPlatformRendererSandboxMatrix {
-    pub macos: PlatformSandboxEvidence,
-    pub linux: PlatformSandboxEvidence,
-    pub windows: PlatformSandboxEvidence,
+    macos: PlatformSandboxEvidence,
+    linux: PlatformSandboxEvidence,
+    windows: PlatformSandboxEvidence,
 }
 
 const MACOS_CAPTURE: &str =
@@ -104,10 +180,12 @@ impl CrossPlatformRendererSandboxMatrix {
     pub fn reviewed() -> Self {
         // Never accept untrusted CLI input or the current host's self-test as release evidence.
         Self {
-            macos: verify_macos_renderer_proof(MACOS_CAPTURE).unwrap_or(PlatformSandboxEvidence {
-                platform: "macos",
-                ..Default::default()
-            }),
+            macos: verify_macos_renderer_proof(MACOS_CAPTURE)
+                .map(|capture| capture.0)
+                .unwrap_or(PlatformSandboxEvidence {
+                    platform: "macos",
+                    ..Default::default()
+                }),
             linux: PlatformSandboxEvidence {
                 platform: "linux",
                 ..Default::default()
@@ -117,6 +195,16 @@ impl CrossPlatformRendererSandboxMatrix {
                 ..Default::default()
             },
         }
+    }
+
+    pub fn macos(&self) -> &PlatformSandboxEvidence {
+        &self.macos
+    }
+    pub fn linux(&self) -> &PlatformSandboxEvidence {
+        &self.linux
+    }
+    pub fn windows(&self) -> &PlatformSandboxEvidence {
+        &self.windows
     }
 
     pub fn all_tier1_verified(&self) -> bool {
@@ -156,7 +244,7 @@ impl<T> LiveCefRendererProof<T> {
         &self,
         platform: &'static str,
         check: impl Fn(&T, u32, bool) -> (u32, bool),
-    ) -> Result<PlatformSandboxEvidence, &'static str> {
+    ) -> Result<ValidatedSandboxCapture, &'static str> {
         #[derive(Deserialize)]
         struct Pins {
             cef_version: String,
@@ -196,18 +284,18 @@ impl<T> LiveCefRendererProof<T> {
                 return Err("renderer PID not in positive run");
             }
         }
-        Ok(PlatformSandboxEvidence {
+        Ok(ValidatedSandboxCapture(PlatformSandboxEvidence {
             platform,
             scope: self.scope,
             sandbox_verified: self.sandbox_verified,
             negative_control_detected: self.negative_control_detected,
-        })
+        }))
     }
 }
 
 /// Stage H stripped PIDs and recorded only a positive run. Require its original
 /// runtime and Seatbelt summary plus the PID-bearing paired Stage L3 capture.
-pub fn verify_macos_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence, &'static str> {
+pub fn verify_macos_renderer_proof(json: &str) -> Result<ValidatedSandboxCapture, &'static str> {
     let pair: MacosRendererSandboxProof =
         serde_json::from_str(json).map_err(|_| "invalid macOS proof")?;
     let legacy: serde_json::Value =
@@ -231,7 +319,7 @@ pub fn verify_macos_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence
         (
             r.pid,
             if negative {
-                !r.seatbelt_profile_applied
+                r.start_time != 0 && !r.seatbelt_profile_applied
             } else {
                 r.verify().is_ok()
             },
@@ -239,31 +327,34 @@ pub fn verify_macos_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence
     })
 }
 
-pub fn verify_linux_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence, &'static str> {
+pub fn verify_linux_renderer_proof(json: &str) -> Result<ValidatedSandboxCapture, &'static str> {
     let pair: LiveCefRendererProof<LinuxRendererSandboxProof> =
         serde_json::from_str(json).map_err(|_| "invalid Linux proof")?;
     pair.validate("linux", |r, browser, negative| {
-        let ns = &r.different_namespaces;
         let valid = if negative {
             r.status.seccomp < 2 || (r.status.seccomp == 2 && !r.status.no_new_privs)
         } else {
-            r.verify().is_ok() && ns.pid && ns.net
+            r.verify().is_ok()
         };
-        (r.pid, r.parent_pid == browser && valid)
+        (
+            r.pid,
+            r.start_time != 0 && r.parent_pid == browser && r.consistent_threads() && valid,
+        )
     })
 }
 
-pub fn verify_windows_renderer_proof(json: &str) -> Result<PlatformSandboxEvidence, &'static str> {
+pub fn verify_windows_renderer_proof(json: &str) -> Result<ValidatedSandboxCapture, &'static str> {
     let pair: LiveCefRendererProof<WindowsRendererSandboxProof> =
         serde_json::from_str(json).map_err(|_| "invalid Windows proof")?;
     pair.validate("windows", |r, _, negative| {
         (
             r.pid,
-            if negative {
-                r.integrity_rid >= 0x2000
-            } else {
-                r.verify().is_ok() && (r.app_container || r.restricted_token)
-            },
+            r.start_time != 0
+                && if negative {
+                    r.consistent() && r.integrity_rid >= 0x2000
+                } else {
+                    r.verify().is_ok()
+                },
         )
     })
 }
@@ -275,9 +366,10 @@ mod tests {
     #[test]
     fn checked_in_pair_requires_real_renderer_observations_on_both_runs() {
         assert!(verify_macos_renderer_proof(STAGE_H).is_err());
+        assert!(verify_macos_renderer_proof(MACOS_CAPTURE).is_err());
         assert!(
-            verify_macos_renderer_proof(MACOS_CAPTURE)
-                .unwrap()
+            !CrossPlatformRendererSandboxMatrix::reviewed()
+                .macos()
                 .verified("macos")
         );
         for (pointer, replacement) in [
@@ -306,7 +398,10 @@ mod tests {
     fn windows_integrity_cannot_be_overridden_by_flags() {
         let mut proof = WindowsRendererSandboxProof {
             pid: 1,
+            start_time: 1,
             integrity_rid: 0,
+            integrity_restricted: true,
+            token_restricted_or_app_container: true,
             app_container: true,
             restricted_token: true,
             dep_enabled: None,
@@ -318,10 +413,60 @@ mod tests {
             proof.integrity_rid = rid;
             proof.verify().unwrap();
         }
+        proof.app_container = false;
+        proof.restricted_token = false;
+        assert!(proof.verify().is_err()); // inconsistent summary
+        proof.token_restricted_or_app_container = false;
+        assert!(proof.verify().is_err()); // bare Low
+        proof.restricted_token = true;
+        proof.token_restricted_or_app_container = true;
+        proof.verify().unwrap();
+        proof.integrity_restricted = false;
         for rid in [0x1001, 0x2000, 0x3000, 0x4000] {
             proof.integrity_rid = rid;
             assert!(proof.verify().is_err());
         }
+    }
+
+    #[test]
+    fn linux_requires_both_namespaces_and_every_thread() {
+        let status = ProcStatusSandboxFields {
+            seccomp: 2,
+            no_new_privs: true,
+            cap_eff: 0,
+            uid: [1; 4],
+            gid: [1; 4],
+        };
+        let mut proof = LinuxRendererSandboxProof {
+            pid: 2,
+            parent_pid: 1,
+            start_time: 10,
+            status: status.clone(),
+            different_namespaces: NamespaceDifferences {
+                pid: true,
+                net: true,
+                mnt: false,
+                user: false,
+            },
+            threads: vec![],
+        };
+        assert!(proof.verify().is_err());
+        for tid in [2, 3] {
+            proof.threads.push(LinuxThreadObservation {
+                tid,
+                start_time: 10,
+                status: status.clone(),
+            });
+        }
+        proof.verify().unwrap();
+        proof.threads[1].status.seccomp = 0;
+        assert!(proof.verify().is_err());
+        proof.threads[1].status = status;
+        proof.different_namespaces.pid = false;
+        assert!(proof.verify().is_err());
+        proof.different_namespaces.pid = true;
+        proof.different_namespaces.net = false;
+        assert!(proof.verify().is_err());
     }
 
     #[test]
@@ -343,6 +488,12 @@ mod tests {
     fn every_platform_requires_both_live_controls() {
         let mut m = CrossPlatformRendererSandboxMatrix::reviewed();
         assert!(!m.all_tier1_verified());
+        m.macos = PlatformSandboxEvidence {
+            platform: "macos",
+            scope: ProofScope::LiveCefRenderer,
+            sandbox_verified: true,
+            negative_control_detected: true,
+        };
         m.linux = m.macos;
         m.windows = m.macos;
         assert!(!m.all_tier1_verified());

@@ -24,8 +24,8 @@ pub struct ProcStatusSandboxFields {
 
 impl ProcStatusSandboxFields {
     pub fn verify(&self) -> Result<(), &'static str> {
-        if self.seccomp != 2 {
-            return Err("Seccomp filter mode (2) required");
+        if !matches!(self.seccomp, 1 | 2) {
+            return Err("Seccomp mode (1 or 2) required");
         }
         if !self.no_new_privs {
             return Err("NoNewPrivs must be 1");
@@ -37,6 +37,17 @@ impl ProcStatusSandboxFields {
             return Err("root Uid or Gid");
         }
         Ok(())
+    }
+}
+
+pub fn ensure_process_identity(
+    expected_start_time: u64,
+    observed_start_time: u64,
+) -> Result<(), &'static str> {
+    if expected_start_time == observed_start_time {
+        Ok(())
+    } else {
+        Err("process identity changed")
     }
 }
 
@@ -97,7 +108,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "linux")]
-pub type NativeProof = LinuxRendererSandboxProof;
+pub type NativeProof = LinuxKernelControl;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -176,7 +187,6 @@ mod tests {
         }
         for (old, new) in [
             ("Seccomp:\t2", "Seccomp: 0"),
-            ("Seccomp:\t2", "Seccomp: 1"),
             ("NoNewPrivs:\t1", "NoNewPrivs: 0"),
             ("0000", "0001"),
             ("3 4", "0 4"),
@@ -189,5 +199,18 @@ mod tests {
                     .is_err()
             );
         }
+        parse_proc_status_sandbox_fields(&STATUS.replace("Seccomp:\t2", "Seccomp: 1"))
+            .unwrap()
+            .verify()
+            .unwrap();
+    }
+
+    #[test]
+    fn process_identity_changes_fail_closed() {
+        assert!(ensure_process_identity(10, 10).is_ok());
+        assert_eq!(
+            ensure_process_identity(10, 11),
+            Err("process identity changed")
+        );
     }
 }

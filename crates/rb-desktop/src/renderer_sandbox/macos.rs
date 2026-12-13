@@ -10,6 +10,35 @@ unsafe extern "C" {
     fn proc_pidpath(pid: c_int, path: *mut c_void, size: u32) -> c_int;
 }
 
+pub fn process_start_time(pid: u32) -> Result<u64, &'static str> {
+    let target = i32::try_from(pid).map_err(|_| "invalid PID")?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: the flavor matches the writable buffer. Require an entire record.
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            target,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return Err("cannot inspect process identity");
+        }
+        info.assume_init()
+    };
+    const SZOMB: u32 = 5;
+    if info.pbi_pid != pid || info.pbi_status == SZOMB || info.pbi_start_tvusec >= 1_000_000 {
+        return Err("invalid or exited process");
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)
+        .and_then(|s| s.checked_add(info.pbi_start_tvusec))
+        .filter(|t| *t != 0)
+        .ok_or("invalid start time")
+}
+
 fn image(pid: i32) -> Result<Vec<u8>, &'static str> {
     let mut buffer = vec![0u8; 4096];
     // SAFETY: writable buffer of the documented PROC_PIDPATHINFO_MAXSIZE.
@@ -27,6 +56,7 @@ pub fn inspect_pid(
     expected: Option<&Path>,
 ) -> Result<MacosKernelProof, &'static str> {
     let target = i32::try_from(pid).map_err(|_| "invalid PID")?;
+    let start_time = process_start_time(pid)?;
     let exe = image(target)?;
     if let Some(path) = expected
         && path
@@ -48,13 +78,14 @@ pub fn inspect_pid(
     };
     const NO_REPORT: i32 = 0x40000000;
     let proof = MacosKernelProof {
+        start_time,
         pid,
         seatbelt_profile_applied: query(std::ptr::null(), 0)?,
         network_outbound_denied: query(c"network-outbound".as_ptr(), NO_REPORT)?,
         file_write_data_denied: query(c"file-write-data".as_ptr(), NO_REPORT)?,
         process_fork_denied: query(c"process-fork".as_ptr(), NO_REPORT)?,
     };
-    if image(target)? != exe {
+    if image(target)? != exe || process_start_time(pid)? != start_time {
         return Err("process changed during inspection");
     }
     Ok(proof)

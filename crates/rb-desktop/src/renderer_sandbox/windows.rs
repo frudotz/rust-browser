@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x00100000;
+const WAIT_TIMEOUT: u32 = 258;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 const TOKEN_QUERY: u32 = 8;
 const TOKEN_INTEGRITY_LEVEL: u32 = 25;
@@ -27,7 +29,14 @@ unsafe extern "system" {
         buf: *mut c_void,
         size: usize,
     ) -> i32;
-    fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
+    fn GetProcessTimes(
+        process: RawHandle,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -52,6 +61,28 @@ fn open_process(pid: u32, access: u32) -> Result<OwnedHandle, &'static str> {
         }
         Ok(OwnedHandle::from_raw_handle(process))
     }
+}
+
+fn creation_time(process: &OwnedHandle) -> Result<u64, &'static str> {
+    let handle = process.as_raw_handle();
+    let (mut creation, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: each u64 holds one little-endian FILETIME. The handle has SYNCHRONIZE.
+    unsafe {
+        if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) == 0
+            || creation == 0
+            || WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
+        {
+            return Err("cannot confirm live process identity");
+        }
+    }
+    Ok(creation)
+}
+
+pub fn process_start_time(pid: u32) -> Result<u64, &'static str> {
+    creation_time(&open_process(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+    )?)
 }
 
 fn token_fields(process: &OwnedHandle) -> Result<(u32, bool, bool), &'static str> {
@@ -111,7 +142,8 @@ pub fn inspect_pid(
     _browser: Option<u32>,
     expected: Option<&Path>,
 ) -> Result<WindowsRendererSandboxProof, &'static str> {
-    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)?;
+    let start_time = creation_time(&process)?;
     if let Some(path) = expected {
         let mut name = vec![0u16; 32768];
         let mut len = name.len() as u32;
@@ -135,7 +167,12 @@ pub fn inspect_pid(
     }
     let (integrity_rid, app_container, restricted_token) = token_fields(&process)?;
     // Mitigations require the stronger query right. Unsupported queries are unknown.
-    let full = open_process(pid, PROCESS_QUERY_INFORMATION).ok();
+    let full = open_process(pid, PROCESS_QUERY_INFORMATION | SYNCHRONIZE).ok();
+    if let Some(handle) = &full
+        && creation_time(handle)? != start_time
+    {
+        return Err("mitigation query process changed");
+    }
     let policy = |class| {
         let handle = full.as_ref()?.as_raw_handle();
         let mut data = [0u32; 2];
@@ -147,6 +184,9 @@ pub fn inspect_pid(
     };
     let enabled = |flags| flags & 1u32 != 0;
     let proof = WindowsRendererSandboxProof {
+        start_time,
+        integrity_restricted: integrity_rid <= 0x1000,
+        token_restricted_or_app_container: app_container || restricted_token,
         pid,
         integrity_rid,
         app_container,
@@ -156,10 +196,8 @@ pub fn inspect_pid(
         prohibit_dynamic_code: policy(2).map(enabled),
         disable_win32k_system_calls: policy(4).map(enabled),
     };
-    let mut code = 0;
-    // SAFETY: handle remains owned and code is a writable DWORD.
-    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 || code != 259 {
-        return Err("process is no longer active");
+    if creation_time(&process)? != start_time {
+        return Err("process changed during inspection");
     }
     Ok(proof)
 }

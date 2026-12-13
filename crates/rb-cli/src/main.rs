@@ -204,7 +204,11 @@ fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn renderer_probe(args: &[String]) -> Result<serde_json::Value, &'static str> {
-    use rb_desktop::renderer_sandbox::{ProofScope, inspect_pid, kernel_self_test};
+    use rb_desktop::renderer_sandbox::{
+        ProofScope, ensure_process_identity, inspect_pid, kernel_self_test, process_start_time,
+    };
+    let mut identity_only = false;
+    let mut expected_start = None;
     let mut pid = None;
     let mut parent = None;
     let mut image = None;
@@ -219,6 +223,14 @@ fn renderer_probe(args: &[String]) -> Result<serde_json::Value, &'static str> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--self-test" if !self_test => self_test = true,
+            "--identity-only" if !identity_only => identity_only = true,
+            "--start-time" if expected_start.is_none() => {
+                expected_start = Some(
+                    iter.next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or("invalid start time")?,
+                );
+            }
             "--json" if !json => json = true,
             "--pid" if pid.is_none() => pid = Some(parse_pid(iter.next())?),
             "--parent-pid" if parent.is_none() && cfg!(target_os = "linux") => {
@@ -232,13 +244,28 @@ fn renderer_probe(args: &[String]) -> Result<serde_json::Value, &'static str> {
             _ => return Err("unexpected or duplicate option"),
         }
     }
-    if self_test && pid.is_none() && parent.is_none() && image.is_none() {
+    if self_test
+        && pid.is_none()
+        && parent.is_none()
+        && image.is_none()
+        && !identity_only
+        && expected_start.is_none()
+    {
         return Ok(serde_json::json!(kernel_self_test()?));
     }
     let pid = pid
         .filter(|_| !self_test)
         .ok_or("specify either --pid PID or --self-test")?;
+    if identity_only {
+        if parent.is_some() || image.is_some() || expected_start.is_some() {
+            return Err("identity query only accepts a PID");
+        }
+        return Ok(serde_json::json!({"pid": pid, "start_time": process_start_time(pid)?}));
+    }
     let observation = inspect_pid(pid, parent, image)?;
+    if let Some(expected_start) = expected_start {
+        ensure_process_identity(expected_start, observation.start_time)?;
+    }
     let reason = observation.verify().err();
     Ok(serde_json::json!({
         "scope": ProofScope::KernelHarnessOnly,
@@ -260,7 +287,7 @@ fn main() {
         Some("verify-renderer-sandbox") => {
             let (mut out, code) = match renderer_probe(&args[2..]) {
                 Ok(out) => {
-                    let code = i32::from(out["sandbox_verified"] != true);
+                    let code = i32::from(out["sandbox_verified"] == false);
                     (out, code)
                 }
                 Err(error) => (

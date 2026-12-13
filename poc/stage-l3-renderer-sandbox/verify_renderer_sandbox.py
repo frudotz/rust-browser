@@ -38,11 +38,22 @@ def cli(*args):
         capture_output=True, timeout=30, check=False,
     )
     data = json.loads(result.stdout)
+    if "--identity-only" in args:
+        pid_index = args.index("--pid") + 1
+        pid = int(args[pid_index])
+        require(result.returncode == 0 and data.get("platform") == HOST
+                and data.get("pid") == pid and type(data.get("start_time")) is int
+                and data["start_time"] > 0, "process identity unavailable")
+        return data
     require(data.get("platform") == HOST and result.returncode in (0, 1),
             "kernel inspection failed or unsupported")
     require(data.get("sandbox_verified") is (result.returncode == 0),
             "inconsistent verifier result")
     return data
+
+
+def process_identity(pid):
+    return cli("--identity-only", "--pid", str(pid))["start_time"]
 
 
 def output(command):
@@ -73,13 +84,15 @@ def process_tree(root):
                 pid = int(parts[0])
                 commands[pid] = parts[2] if len(parts) == 3 else None
                 children.setdefault(int(parts[1]), []).append(pid)
-    tree, pending = {}, [root]
+    tree, identities, pending = {}, {}, [root]
     while pending:
         pid = pending.pop()
         require(commands.get(pid) and pid not in tree, "incomplete process tree")
         tree[pid] = commands[pid].split()
+        if pid == root or "--type=renderer" in tree[pid]:
+            identities[pid] = process_identity(pid)
         pending.extend(children.get(pid, []))
-    return tree
+    return tree, identities
 
 
 def cef_library(pid):
@@ -132,28 +145,46 @@ def fixture():
             else:
                 self.send_error(404)
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, alive, f"http://127.0.0.1:{server.server_port}/{nonce}"
 
 
+class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass
+
+
 def inspect_tree(browser, binary, negative):
-    tree = process_tree(browser.pid)
+    tree, identities = process_tree(browser.pid)
     pids = sorted(pid for pid, args in tree.items()
                   if pid != browser.pid and "--type=renderer" in args)
     require(pids, "no live renderer descendants")
+    require(set(identities) == {browser.pid, *pids}
+            and process_tree(browser.pid) == (tree, identities),
+            "process tree changed during discovery")
     if not negative:
         require(not any(token.split("=")[0] in {"--no-sandbox", "--disable-gpu-sandbox"}
                         for args in tree.values() for token in args),
                 "sandbox disabled on positive run")
+    require(process_identity(browser.pid) == identities[browser.pid],
+            "browser process identity changed")
     library = cef_library(browser.pid)
+    require(process_identity(browser.pid) == identities[browser.pid],
+            "browser process identity changed during module inspection")
     require(library.is_relative_to(binary.parent.parent if HOST == "macos" else binary.parent),
             "CEF library outside supplied distribution")
     verify_version(library)
+    require(process_identity(browser.pid) == identities[browser.pid],
+            "browser process identity changed during module verification")
     renderers = []
     for pid in pids:
+        start_time = identities[pid]
+        require(process_identity(pid) == start_time, "renderer process identity changed")
         require(("--no-sandbox" in tree[pid]) == negative, "unexpected renderer flags")
         require(cef_library(pid) == library, "renderer library mismatch")
+        require(process_identity(pid) == start_time,
+                "renderer process identity changed during module inspection")
         image = binary
         if HOST == "macos":
             name = binary.name + " Helper (Renderer)"
@@ -161,9 +192,12 @@ def inspect_tree(browser, binary, negative):
         args = ["--pid", str(pid), "--executable", str(image)]
         if HOST == "linux":
             args.extend(["--parent-pid", str(browser.pid)])
+        args.extend(["--start-time", str(start_time)])
         data = cli(*args)
         obs = data["observation"]
-        require(obs["pid"] == pid, "PID mismatch")
+        require(obs["pid"] == pid and obs["start_time"] == start_time, "process identity mismatch")
+        require(process_identity(pid) == start_time,
+                "renderer process identity changed during kernel inspection")
         if negative:
             require(data["sandbox_verified"] is False and data.get("rejection_reason"),
                     "unsandboxed renderer passed verification")
@@ -188,9 +222,11 @@ def inspect_tree(browser, binary, negative):
                 require(any(t.startswith("--seatbelt-client=") for t in tree[pid]),
                         "missing Seatbelt client")
         renderers.append(obs)
-    after = process_tree(browser.pid)
+    after, after_identities = process_tree(browser.pid)
     require(pids == sorted(pid for pid, args in after.items() if "--type=renderer" in args)
-            and all(tree[pid] == after[pid] for pid in pids) and browser.poll() is None,
+            and all(tree[pid] == after[pid] for pid in pids)
+            and after_identities == identities
+            and browser.poll() is None,
             "renderer tree changed during sampling")
     return {"browser_pid": browser.pid, "no_sandbox": negative, "renderers": renderers,
             "cef_module_verified": True, "fixture_js_executed": True}
@@ -252,7 +288,7 @@ def verify(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = RedactedArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["auto", "linux", "windows", "macos"], default="auto")
     parser.add_argument("--mode", choices=["cef", "kernel-self-test"], default="cef")
     parser.add_argument("--cef-binary", type=Path)
@@ -272,6 +308,12 @@ def main():
             return 1
     print(payload, end="")
     return int("error" in result)
+
+
+class RedactedArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        print("error: invalid command line arguments", file=sys.stderr)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

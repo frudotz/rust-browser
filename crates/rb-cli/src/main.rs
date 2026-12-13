@@ -83,21 +83,24 @@ fn read_verified_private_token(path: &str) -> Result<SecretToken, String> {
         rb_core::win_ipc::verify_private_file_handle(file.as_raw_handle())
             .map_err(|e| format!("token_file_acl_check_failed: {e}"))?;
     }
-    let mut buf = Vec::new();
+    struct ZeroizeBuf(Vec<u8>);
+    impl Drop for ZeroizeBuf {
+        fn drop(&mut self) {
+            zeroize_bytes(&mut self.0);
+        }
+    }
+    let mut buf = ZeroizeBuf(Vec::new());
     file.take(257)
-        .read_to_end(&mut buf)
+        .read_to_end(&mut buf.0)
         .map_err(|e| format!("read_failed: {e}"))?;
-    if buf.len() > 256 {
-        zeroize_bytes(&mut buf);
+    if buf.0.len() > 256 {
         return Err("token_file_too_large".into());
     }
-    let parsed = match std::str::from_utf8(&buf) {
+    match std::str::from_utf8(&buf.0) {
         Ok(s) => SecretToken::from_hex_str(s.trim())
             .map_err(|_| "token_must_be_64_char_lowercase_hex".to_string()),
         Err(_) => Err("token_file_not_valid_utf8".into()),
-    };
-    zeroize_bytes(&mut buf);
-    parsed
+    }
 }
 
 fn read_bounded_regular_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, &'static str> {

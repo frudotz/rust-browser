@@ -8,23 +8,26 @@
 //! 1. Strict local namespace allowlist (`\\.\pipe\rust-browser-<suffix>`), rejecting remote pipes,
 //!    leading/trailing dots, traversal, and control bytes.
 //! 2. `FILE_FLAG_FIRST_PIPE_INSTANCE` on initial server bind (blocks pipe-squatting / MitM) and
-//!    continuous >= 1 server handle ownership across early disconnects and accept cycles.
+//!    continuous >= 1 server handle ownership across early disconnects and accept cycles (or
+//!    permanent listener invalidation on unrecoverable OS failure).
 //! 3. `PIPE_REJECT_REMOTE_CLIENTS` on every instance (kernel blocks all SMB/remote network clients).
 //! 4. Atomic `SE_DACL_PROTECTED` `SECURITY_DESCRIPTOR` with explicit `Owner = TokenUser` and a
 //!    single `NO_INHERITANCE` `GRANT_ACCESS` ACE granting `FILE_ALL_ACCESS` solely to `TokenUser`
 //!    (zero inherited ACEs, zero shared `BUILTIN\Administrators` owner fallback).
-//! 5. Pinned non-deletable runtime directory (`BoundPrivateRuntimeDir`: `FILE_LIST_DIRECTORY`
-//!    without `FILE_SHARE_DELETE`), reparse-free ancestor check, exclusive `daemon.lock` lease
-//!    preventing multi-daemon token overwrite across distinct pipe names, and `NtCreateFile`
-//!    directory-relative token creation verified before writing secret bytes.
+//! 5. Atomic handle-relative directory traversal (`NtCreateFile` with `OBJ_DONT_REPARSE` from the
+//!    volume root through every ancestor to the leaf `BoundPrivateRuntimeDir`, pinned without
+//!    `FILE_SHARE_DELETE`), exclusive `daemon.lock` lease preventing multi-daemon token overwrite
+//!    across distinct pipe names, and `NtCreateFile` directory-relative token creation verified
+//!    before writing secret bytes.
 //! 6. Client opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` (preventing server
 //!    impersonation) and verifies server owner `TokenUser` SID, `SE_DACL_PROTECTED`, non-null
 //!    single-ACE DACL, `NO_INHERITANCE`, and exact `FILE_ALL_ACCESS` mask BEFORE sending bytes.
 //! 7. Server verifies connected client's exact kernel `TokenUser` SID via `ImpersonateNamedPipeClient`
-//!    + `OpenThreadToken` + fail-abort `RevertToSelf` AND authoritatively verifies `TokenIsAppContainer == 0`
-//!    on the client's primary process token (`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+//!    + `OpenThreadToken` + fail-abort `RevertToSelf` (handle-bound, no PID lookup) AND verifies
+//!    `TokenIsAppContainer == 0` on the live client's `TokenPrimary` process token
+//!    (`GetNamedPipeClientProcessId` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
 //!    `OpenProcessToken` + `TokenUser` SID match, avoiding Microsoft's `SecurityIdentification`
-//!    impersonation caveat).
+//!    impersonation caveat while the client awaits the RPC reply).
 //! 8. Overlapped bounded I/O (`ReadFile`/`WriteFile` with NULL count parameter + `GetOverlappedResult`)
 //!    with centralized `CancelIoEx` + mandatory completion drain on EVERY failure/timeout path
 //!    (aborting if completion cannot be established so stack `OVERLAPPED`/buffers never dangle).
@@ -32,12 +35,11 @@
 use crate::ipc::{IpcError, validate_windows_pipe_name};
 use crate::profile::win_dir::ByHandleFileInformation;
 use std::ffi::c_void;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -73,6 +75,7 @@ const FILE_WRITE_DATA: Dword = 0x0000_0002;
 const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+const FILE_SHARE_DELETE: Dword = 0x0000_0004;
 const OPEN_EXISTING: Dword = 3;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
 const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x0000_0010;
@@ -104,9 +107,11 @@ const TOKEN_TYPE_IMPERSONATION: Dword = 2;
 const SECURITY_IMPERSONATION_LEVEL_IMPERSONATION: Dword = 2;
 
 const OBJ_CASE_INSENSITIVE: Dword = 0x0000_0040;
+const OBJ_DONT_REPARSE: Dword = 0x0000_1000;
 const FILE_OPEN: Dword = 1;
 const FILE_CREATE: Dword = 2;
 const FILE_OPEN_IF: Dword = 3;
+const FILE_DIRECTORY_FILE: Dword = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: Dword = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: Dword = 0x0000_0040;
 const FILE_DELETE_ON_CLOSE: Dword = 0x0000_1000;
@@ -115,11 +120,11 @@ const FILE_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as NtStatus;
 const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as NtStatus;
 const STATUS_DELETE_PENDING: NtStatus = 0xC000_0056u32 as NtStatus;
+const STATUS_REPARSE_POINT_ENCOUNTERED: NtStatus = 0xC000_0275u32 as NtStatus;
 
 const ERROR_ACCESS_DENIED: Dword = 5;
 const ERROR_HANDLE_EOF: Dword = 38;
 const ERROR_BROKEN_PIPE: Dword = 109;
-const ERROR_ALREADY_EXISTS: Dword = 183;
 const ERROR_PIPE_BUSY: Dword = 231;
 const ERROR_NO_DATA: Dword = 232;
 const ERROR_PIPE_CONNECTED: Dword = 535;
@@ -312,10 +317,6 @@ unsafe extern "system" {
     ) -> Handle;
     fn CloseHandle(h_object: Handle) -> Bool;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-    fn CreateDirectoryW(
-        lp_path_name: *const u16,
-        lp_security_attributes: *const SecurityAttributes,
-    ) -> Bool;
     fn GetFileInformationByHandle(
         h_file: Handle,
         lp_file_information: *mut ByHandleFileInformation,
@@ -502,84 +503,60 @@ fn to_wide_null(s: &str) -> Result<Vec<u16>, IpcError> {
     Ok(v)
 }
 
-fn path_to_wide_null(p: &Path) -> Result<Vec<u16>, IpcError> {
-    let mut v: Vec<u16> = p.as_os_str().encode_wide().collect();
-    if v.contains(&0) {
+fn validate_single_child_wide(name: &std::ffi::OsStr) -> Result<Vec<u16>, IpcError> {
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    if wide.is_empty() || wide.len() > 255 || wide.contains(&0) {
         return Err(IpcError::UnsafeSocketPath(
-            "NUL byte in Windows IPC path".into(),
+            "invalid path component in Windows runtime directory".into(),
         ));
     }
-    v.push(0);
-    Ok(v)
-}
-
-fn validate_single_child_filename(name: &str) -> Result<Vec<u16>, IpcError> {
-    if name.is_empty()
-        || name.len() > 128
-        || name == "."
-        || name == ".."
-        || name.contains('\\')
-        || name.contains('/')
-        || name.contains(':')
-        || name.contains('\0')
+    if wide
+        .iter()
+        .any(|&c| c == b'\\' as u16 || c == b'/' as u16 || c == b':' as u16)
+        || wide == [b'.' as u16]
+        || wide == [b'.' as u16, b'.' as u16]
     {
         return Err(IpcError::UnsafeSocketPath(
-            "invalid relative filename in Windows runtime directory".into(),
+            "invalid path separator or traversal component in Windows runtime directory".into(),
         ));
     }
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
     wide.push(0);
     Ok(wide)
 }
 
-fn reject_reparse_ancestors(dir: &Path) -> Result<(), IpcError> {
-    let abs = std::path::absolute(dir)?;
-    let mut cur = PathBuf::new();
-    for comp in abs.components() {
-        cur.push(comp.as_os_str());
-        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
-            continue;
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return Err(IpcError::UnsafeSocketPath(format!(
-                        "reparse point or symlink detected in runtime directory path: {}",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(IpcError::Io(e)),
-        }
+fn validate_single_child_filename(name: &str) -> Result<Vec<u16>, IpcError> {
+    if name.len() > 128 {
+        return Err(IpcError::UnsafeSocketPath(
+            "invalid relative filename in Windows runtime directory".into(),
+        ));
     }
-    Ok(())
+    validate_single_child_wide(std::ffi::OsStr::new(name))
 }
 
-fn nt_create_file_relative(
+#[allow(clippy::too_many_arguments)]
+fn nt_create_entry_relative_wide(
     root_dir: Handle,
-    child_name: &str,
+    child_wide_null: &mut [u16],
     desired_access: Dword,
+    file_attributes: Dword,
     share_access: Dword,
     create_disposition: Dword,
     create_options: Dword,
     sd_ptr: *mut c_void,
 ) -> Result<OwnedHandle, NtStatus> {
-    let mut wide = validate_single_child_filename(child_name).map_err(|_| -1i32)?;
-    let byte_len = (wide.len() - 1) * std::mem::size_of::<u16>();
-    let max_byte_len = wide.len() * std::mem::size_of::<u16>();
+    let byte_len = (child_wide_null.len() - 1) * std::mem::size_of::<u16>();
+    let max_byte_len = child_wide_null.len() * std::mem::size_of::<u16>();
     let mut ustr = UnicodeString {
         length: byte_len as u16,
         maximum_length: max_byte_len as u16,
-        buffer: wide.as_mut_ptr(),
+        buffer: child_wide_null.as_mut_ptr(),
     };
     let mut oa = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as Dword,
         root_directory: root_dir,
         object_name: &mut ustr,
-        attributes: OBJ_CASE_INSENSITIVE,
+        // Enforce kernel-level `OBJ_DONT_REPARSE` on every handle-relative lookup/creation!
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         security_descriptor: sd_ptr,
         security_quality_of_service: ptr::null_mut(),
     };
@@ -595,7 +572,7 @@ fn nt_create_file_relative(
             &mut oa,
             &mut iosb,
             ptr::null_mut(),
-            FILE_ATTRIBUTE_NORMAL,
+            file_attributes,
             share_access,
             create_disposition,
             create_options,
@@ -607,6 +584,169 @@ fn nt_create_file_relative(
         return Err(status);
     }
     OwnedHandle::new(raw).map_err(|_| -1i32)
+}
+
+fn nt_create_file_relative(
+    root_dir: Handle,
+    child_name: &str,
+    desired_access: Dword,
+    share_access: Dword,
+    create_disposition: Dword,
+    create_options: Dword,
+    sd_ptr: *mut c_void,
+) -> Result<OwnedHandle, NtStatus> {
+    let mut wide = validate_single_child_filename(child_name).map_err(|_| -1i32)?;
+    nt_create_entry_relative_wide(
+        root_dir,
+        &mut wide,
+        desired_access,
+        FILE_ATTRIBUTE_NORMAL,
+        share_access,
+        create_disposition,
+        create_options,
+        sd_ptr,
+    )
+}
+
+/// Atomically traverse from the local drive root down to `dir` using strictly handle-relative
+/// `NtCreateFile(RootDirectory, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)` (zero full-pathname
+/// re-resolution) and open/create the leaf directory with `ProtectedSecurityDescriptor` and
+/// without `FILE_SHARE_DELETE`.
+fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHandle), IpcError> {
+    let abs = std::path::absolute(dir)?;
+    let mut drive_letter: Option<char> = None;
+    let mut segments: Vec<Vec<u16>> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    drive_letter = Some(d as char);
+                }
+                _ => {
+                    return Err(IpcError::UnsafeSocketPath(
+                        "Windows runtime directory must reside on a local drive".into(),
+                    ));
+                }
+            },
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                segments.push(validate_single_child_wide(seg)?);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(IpcError::UnsafeSocketPath(
+                    "parent traversal component in Windows runtime directory path".into(),
+                ));
+            }
+        }
+    }
+    let Some(drive) = drive_letter else {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows runtime directory requires an explicit local drive root".into(),
+        ));
+    };
+    if segments.is_empty() {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows runtime directory cannot be a bare drive root".into(),
+        ));
+    }
+
+    let root_str = format!("{drive}:\\");
+    let root_w = to_wide_null(&root_str)?;
+    let root_raw = unsafe {
+        CreateFileW(
+            root_w.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    let mut cur_dir = OwnedHandle::new(root_raw)?;
+
+    let last_idx = segments.len() - 1;
+    for seg in &mut segments[..last_idx] {
+        let next = nt_create_entry_relative_wide(
+            cur_dir.raw(),
+            seg,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null_mut(),
+        )
+        .map_err(|status| {
+            if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+                IpcError::UnsafeSocketPath(
+                    "reparse point encountered during atomic Windows ancestor traversal".into(),
+                )
+            } else {
+                IpcError::UnsafeSocketPath(format!(
+                    "failed to traverse Windows runtime directory ancestor (NTSTATUS=0x{:08x})",
+                    status as u32
+                ))
+            }
+        })?;
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(next.raw(), &mut info) } == 0 {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(IpcError::UnsafeSocketPath(
+                "ancestor component is a reparse point or not a directory".into(),
+            ));
+        }
+        cur_dir = next;
+    }
+
+    // Create or open the leaf runtime directory atomically relative to the verified parent handle
+    // with `OBJ_DONT_REPARSE`, `ProtectedSecurityDescriptor`, and WITHOUT `FILE_SHARE_DELETE`!
+    let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
+    let pinned_dir = nt_create_entry_relative_wide(
+        cur_dir.raw(),
+        &mut segments[last_idx],
+        FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN_IF,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        sd.as_sd_ptr(),
+    )
+    .map_err(|status| {
+        if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+            IpcError::UnsafeSocketPath(
+                "reparse point encountered at Windows runtime directory leaf".into(),
+            )
+        } else {
+            IpcError::UnsafeSocketPath(format!(
+                "failed to open or create pinned Windows runtime directory (NTSTATUS=0x{:08x})",
+                status as u32
+            ))
+        }
+    })?;
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(pinned_dir.raw(), &mut info) } == 0 {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        return Err(IpcError::UnsafeSocketPath(
+            "runtime directory is not a real non-reparse directory".into(),
+        ));
+    }
+    verify_object_owner_and_dacl(
+        pinned_dir.raw(),
+        SE_FILE_OBJECT,
+        FILE_ALL_ACCESS,
+        "runtime directory",
+    )?;
+    Ok((abs, pinned_dir))
 }
 
 fn token_info_from_handle(tok: Handle, info_class: Dword) -> Result<Vec<usize>, IpcError> {
@@ -763,11 +903,13 @@ fn create_pipe_instance(pipe_w: &[u16], first_instance: bool) -> Result<OwnedHan
 
 /// Bound private Windows Named Pipe server enforcing `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 /// `PIPE_REJECT_REMOTE_CLIENTS`, atomic `SE_DACL_PROTECTED` `TokenUser`-only DACL, and
-/// continuous >= 1 server-handle ownership across early disconnects and accept cycles.
+/// continuous >= 1 server-handle ownership across every return path (or permanent invalidation
+/// on unrecoverable OS failure).
 pub struct BoundPrivateNamedPipe {
     pipe_name: String,
     pipe_w: Vec<u16>,
     pending: Option<OwnedHandle>,
+    invalidated: bool,
 }
 
 impl BoundPrivateNamedPipe {
@@ -775,26 +917,27 @@ impl BoundPrivateNamedPipe {
         &self.pipe_name
     }
 
-    /// Accept the next local client connection while maintaining continuous ownership of the pipe
-    /// name (reusing the listening instance on early client disconnect and arming the next
-    /// instance BEFORE handing off the connected stream).
+    /// Accept the next local client connection while guaranteeing that `self.pending` ALWAYS
+    /// retains a valid server-owned handle on every non-invalidated return path (reusing the
+    /// listening instance on early client disconnect, arming the replacement BEFORE handing off
+    /// the connected stream, and permanently invalidating the listener on unrecoverable failure).
     pub fn accept(&mut self) -> Result<WindowsNamedPipeStream, IpcError> {
+        if self.invalidated {
+            return Err(IpcError::UnsafeSocketPath(
+                "named pipe listener permanently invalidated after unrecoverable OS error".into(),
+            ));
+        }
         loop {
-            let listening = match self.pending.take() {
-                Some(h) => h,
-                None => match create_pipe_instance(&self.pipe_w, false) {
-                    Ok(h) => h,
-                    Err(IpcError::Io(ref e))
-                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                },
+            // Allocate the overlapped event BEFORE taking `self.pending` so a `CreateEventW`
+            // failure can never drop the server's listening handle!
+            let event = OwnedHandle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
+            let Some(listening) = self.pending.take() else {
+                self.invalidated = true;
+                return Err(IpcError::UnsafeSocketPath(
+                    "named pipe listener lost pending instance and was invalidated".into(),
+                ));
             };
 
-            let event = OwnedHandle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
             let mut ov = Overlapped {
                 internal: 0,
                 internal_high: 0,
@@ -837,34 +980,68 @@ impl BoundPrivateNamedPipe {
                 // Reuse the exact same server instance via `DisconnectNamedPipe` so we NEVER close
                 // the last server handle or relinquish ownership of the pipe name!
                 if unsafe { DisconnectNamedPipe(listening.raw()) } == 0 {
-                    let err = io::Error::last_os_error();
+                    let disc_err = io::Error::last_os_error();
                     // Arm replacement BEFORE dropping the failed handle so pipe ownership holds.
-                    if let Ok(next) = create_pipe_instance(&self.pipe_w, false) {
-                        self.pending = Some(next);
+                    match create_pipe_instance(&self.pipe_w, false) {
+                        Ok(next) => {
+                            self.pending = Some(next);
+                            drop(listening);
+                            return Err(IpcError::Io(disc_err));
+                        }
+                        Err(repl_err) => {
+                            // Unrecoverable: permanently invalidate listener and report both errors!
+                            self.invalidated = true;
+                            drop(listening);
+                            return Err(IpcError::UnsafeSocketPath(format!(
+                                "DisconnectNamedPipe failed ({disc_err}) and replacement pipe creation failed ({repl_err}); listener invalidated"
+                            )));
+                        }
                     }
-                    drop(listening);
-                    return Err(IpcError::Io(err));
                 }
                 self.pending = Some(listening);
                 continue;
             }
 
-            // Arm the next listening instance BEFORE returning `listening` so server handle count
-            // never drops to 0. Propagate all unexpected errors instead of swallowing them.
-            match create_pipe_instance(&self.pipe_w, false) {
-                Ok(next) => self.pending = Some(next),
-                Err(IpcError::Io(ref e)) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                    // Capacity saturated (all worker instances busy; >= 16 handles still open).
-                    self.pending = None;
-                }
-                Err(e) => {
-                    unsafe {
-                        let _ = DisconnectNamedPipe(listening.raw());
+            // Arm the next listening instance BEFORE returning `listening` so `self.pending` is
+            // NEVER `None` when returning a stream. Retry transiently on `ERROR_PIPE_BUSY`; if
+            // capacity remains exhausted, disconnect and restore `listening` instead of returning
+            // without an armed replacement handle!
+            let mut next_inst = None;
+            for attempt in 0..20 {
+                match create_pipe_instance(&self.pipe_w, false) {
+                    Ok(next) => {
+                        next_inst = Some(next);
+                        break;
                     }
-                    self.pending = Some(listening);
-                    return Err(e);
+                    Err(IpcError::Io(ref e))
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempt < 19 =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => {
+                        if unsafe { DisconnectNamedPipe(listening.raw()) } == 0 {
+                            self.invalidated = true;
+                            drop(listening);
+                        } else {
+                            self.pending = Some(listening);
+                        }
+                        return Err(e);
+                    }
                 }
             }
+            let Some(next) = next_inst else {
+                if unsafe { DisconnectNamedPipe(listening.raw()) } == 0 {
+                    self.invalidated = true;
+                    drop(listening);
+                } else {
+                    self.pending = Some(listening);
+                }
+                return Err(IpcError::Io(io::Error::from_raw_os_error(
+                    ERROR_PIPE_BUSY as i32,
+                )));
+            };
+            self.pending = Some(next);
 
             return Ok(WindowsNamedPipeStream {
                 handle: listening,
@@ -887,6 +1064,7 @@ pub fn bind_private_named_pipe(pipe_name: &str) -> Result<BoundPrivateNamedPipe,
         pipe_name: pipe_name.to_string(),
         pipe_w,
         pending: Some(first),
+        invalidated: false,
     })
 }
 
@@ -900,53 +1078,12 @@ pub struct BoundPrivateRuntimeDir {
 }
 
 impl BoundPrivateRuntimeDir {
-    /// Atomically create or verify a dedicated `SE_DACL_PROTECTED` (`TokenUser`-only) Windows
-    /// runtime directory, pin it without `FILE_SHARE_DELETE` (MS-FSA §2.1.5.1.2.2), and acquire an
-    /// exclusive directory-relative `daemon.lock` lease (`IpcError::AlreadyRunning` if held).
+    /// Atomically traverse from the local drive root with kernel `OBJ_DONT_REPARSE`, create or
+    /// verify the dedicated `SE_DACL_PROTECTED` (`TokenUser`-only) Windows runtime directory
+    /// without `FILE_SHARE_DELETE` (MS-FSA §2.1.5.1.2.2), and acquire an exclusive
+    /// directory-relative `daemon.lock` lease (`IpcError::AlreadyRunning` if held).
     pub fn open_or_create(dir: &Path) -> Result<Self, IpcError> {
-        reject_reparse_ancestors(dir)?;
-        let abs = std::path::absolute(dir)?;
-        let dir_w = path_to_wide_null(&abs)?;
-        let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
-        let sa = sd.as_security_attributes();
-        let created = unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) };
-        if created == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_ALREADY_EXISTS {
-                return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
-            }
-        }
-        // Open with `FILE_LIST_DIRECTORY` and WITHOUT `FILE_SHARE_DELETE` so Windows prevents
-        // renaming or replacing the verified runtime directory while this handle is held!
-        let raw = unsafe {
-            CreateFileW(
-                dir_w.as_ptr(),
-                FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        let pinned_dir = OwnedHandle::new(raw)?;
-        let mut info = ByHandleFileInformation::default();
-        if unsafe { GetFileInformationByHandle(pinned_dir.raw(), &mut info) } == 0 {
-            return Err(IpcError::Io(io::Error::last_os_error()));
-        }
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-        {
-            return Err(IpcError::UnsafeSocketPath(
-                "runtime directory is not a real non-reparse directory".into(),
-            ));
-        }
-        verify_object_owner_and_dacl(
-            pinned_dir.raw(),
-            SE_FILE_OBJECT,
-            FILE_ALL_ACCESS,
-            "runtime directory",
-        )?;
+        let (abs, pinned_dir) = open_or_create_pinned_dir_no_reparse(dir)?;
 
         // Acquire exclusive directory-relative `daemon.lock` lease via `NtCreateFile(RootDirectory)`.
         let mut lock_sd = ProtectedSecurityDescriptor::current_user_only()?;
@@ -1213,12 +1350,13 @@ impl WindowsNamedPipeStream {
     /// Server-side kernel peer verification AFTER reading the minimal 4-byte frame length header
     /// (BEFORE allocating or parsing the request body):
     /// 1. Uses `ImpersonateNamedPipeClient` + `OpenThreadToken` + fail-abort `RevertToSelf` to
-    ///    verify the connected client's exact `TokenUser` SID matches our process `TokenUser` SID.
+    ///    verify the connected client's exact `TokenUser` SID directly from the pipe handle.
     /// 2. Opens the live client process via `GetNamedPipeClientProcessId` +
     ///    `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `OpenProcessToken(TOKEN_QUERY)`,
-    ///    re-verifies `TokenUser` SID (closing PID-reuse), and authoritatively verifies
-    ///    `TokenIsAppContainer == 0` on the client's PRIMARY process token (reconciling client
-    ///    `SECURITY_IDENTIFICATION` with Microsoft's `GetTokenInformation` AppContainer contract).
+    ///    re-verifies `TokenUser` SID, and verifies `TokenIsAppContainer == 0` on the client's
+    ///    `TokenPrimary` process token (reconciling client `SECURITY_IDENTIFICATION` with
+    ///    Microsoft's `GetTokenInformation` AppContainer contract while the client awaits the RPC
+    ///    reply; PID validity is scoped to the live client process lifetime).
     pub fn verify_connected_client_identity(&self) -> Result<u32, IpcError> {
         let my_user_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_USER)?;
         let my_user_sid = unsafe { (&*(my_user_buf.as_ptr().cast::<TokenUser>())).user.sid };
@@ -1526,6 +1664,7 @@ impl Write for WindowsNamedPipeStream {
 mod tests {
     use super::*;
     use crate::crypto::SecretToken;
+    use std::fs;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
@@ -1702,6 +1841,21 @@ mod tests {
         drop(bound_rt);
         let rebound = BoundPrivateRuntimeDir::open_or_create(&runtime_path).unwrap();
         drop(rebound);
+
+        // Atomic `OBJ_DONT_REPARSE` traversal MUST reject a symlink/reparse ancestor!
+        let real_target = tmp.path().join("real-target");
+        fs::create_dir(&real_target).unwrap();
+        let sym_ancestor = tmp.path().join("sym-ancestor");
+        if std::os::windows::fs::symlink_dir(&real_target, &sym_ancestor).is_ok() {
+            let via_symlink = sym_ancestor.join("rt-via-symlink");
+            assert!(
+                matches!(
+                    BoundPrivateRuntimeDir::open_or_create(&via_symlink),
+                    Err(IpcError::UnsafeSocketPath(_))
+                ),
+                "OBJ_DONT_REPARSE traversal must reject runtime directory behind a symlink ancestor"
+            );
+        }
     }
 
     #[test]

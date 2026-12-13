@@ -507,13 +507,14 @@ pub fn serve_unix_socket(
     bind_and_serve_unix_socket(bound, state, max_connections)
 }
 
-/// Serve a single authenticated Windows Named Pipe connection with bounded overlapped I/O timeouts
-/// and post-read kernel token SID verification (zero PID-reuse race).
+/// Serve a single authenticated Windows Named Pipe connection with bounded overlapped I/O timeouts,
+/// handle-bound `TokenUser` SID verification, and live primary-token AppContainer verification.
 #[cfg(windows)]
 pub fn handle_windows_pipe_connection(
     state: Arc<DaemonState>,
     mut stream: WindowsNamedPipeStream,
 ) -> Result<(), IpcError> {
+    use std::io::Read as _;
     stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
     let mut verified_peer_pid: Option<u32> = None;
@@ -572,7 +573,12 @@ pub fn handle_windows_pipe_connection(
         write_frame(&mut stream, &resp)?;
         stream.set_write_deadline(None);
         if reason == AuditReason::AuthFailed {
-            // Close immediately after failed bearer auth so unauthenticated clients cannot hold slots.
+            // Give a normal client a brief bounded window (<= 250ms) to read the rejection frame
+            // before `DisconnectNamedPipe` discards unread pipe buffer bytes, while ensuring a
+            // stalled unauthenticated client cannot retain worker capacity!
+            let mut drain = [0u8; 1];
+            stream.set_read_deadline(Some(Instant::now() + Duration::from_millis(250)));
+            let _ = stream.read(&mut drain);
             return Ok(());
         }
     }
@@ -590,7 +596,16 @@ pub fn bind_and_serve_windows_pipe(
     let mut test_joins = Vec::new();
 
     loop {
-        let stream = bound.accept()?;
+        let stream = match bound.accept() {
+            Ok(s) => s,
+            Err(IpcError::Io(ref e)) if e.raw_os_error() == Some(231) => {
+                // Transient ERROR_PIPE_BUSY while all worker slots are saturated; listener still
+                // retains its pending handle continuously.
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let Some(guard) = try_acquire_conn_slot(&active) else {
             drop(stream);
             continue;

@@ -93,7 +93,7 @@ pub struct CdpPipeClient {
     allowed_local_fixture_port: Option<u16>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn set_cloexec_checked(fd: libc::c_int) -> Result<(), std::io::Error> {
     // SAFETY: valid owned file descriptor.
     unsafe {

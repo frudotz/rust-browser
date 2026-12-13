@@ -1,24 +1,30 @@
-//! `HMAC-SHA256`-authenticated, descriptor/handle-pinned, `File::lock()`-serialized per-profile
+//! `HMAC-SHA256`-authenticated, descriptor/handle-pinned, exclusive-lease-owned per-profile
 //! session restore & crash-loop safe-mode circuit breaker (`ProfileKind::Human` only).
 //!
-//! ## Crash-Loop Safe Mode
-//! - On startup, [`SessionStore::begin_session`] marks `startup_in_progress = true`. If the
-//!   previous run exited uncleanly (`startup_in_progress` was already `true`),
-//!   `consecutive_unclean_exits` increments.
+//! ## Exclusive Session Ownership & Crash-Loop Safe Mode
+//! - [`SessionStore::begin_session`] acquires a non-blocking exclusive lifetime OS lock
+//!   (`.session_instance.lock`) returned inside [`ActiveSessionLease`] alongside a monotonic
+//!   `session_generation`. A second concurrent browser instance on the same profile fails closed
+//!   with [`VaultError::SessionAlreadyActive`] instead of falsely counting a live session as a
+//!   crash or overwriting its dirty-exit marker.
+//! - If a prior owner crashed (releasing `.session_instance.lock` without calling
+//!   [`SessionStore::mark_clean_shutdown`]), `startup_in_progress` remains `true` and the next
+//!   [`SessionStore::begin_session`] increments `consecutive_unclean_exits`.
 //! - Once `consecutive_unclean_exits >= SAFE_MODE_CRASH_THRESHOLD` (3), [`SessionStore::begin_session`]
-//!   returns [`RecoveryMode::SafeModeLazyRestore`], signaling the shell to disable extensions for
-//!   the recovery session and restore tabs lazily (suspended) so crashing pages do not loop.
-//! - On clean exit, [`SessionStore::mark_clean_shutdown`] clears `startup_in_progress` and resets
-//!   `consecutive_unclean_exits = 0`.
+//!   returns [`RecoveryMode::SafeModeLazyRestore`], which [`rb_desktop::launch`] enforces by
+//!   emitting `--disable-extensions` and suppressing extension loading while the shell keeps
+//!   restored tabs explicitly suspended until human selection.
 //!
 //! ## Threat Model & Explicit Limitations
 //! - Per-file `HMAC-SHA256` detects tampering, truncation, and cross-profile substitution.
+//! - Sanitized tab URLs (paths) and page titles are stored in plaintext JSON (authenticated, not
+//!   encrypted) and may contain sensitive page text until cleared.
 //! - Whole-file rollback/replay of an older authenticated snapshot, file deletion, and same-UID
 //!   master-key compromise remain explicit limitations without external OS/TPM monotonic state.
 
 use crate::vault::{
-    MasterKey, MasterKeyProvider, PinnedProfileDir, VaultError, canonicalize_http_or_https_origin,
-    profile_binding_string,
+    MasterKey, MasterKeyProvider, PinnedProfileDir, StorageLockGuard, VaultError,
+    canonicalize_http_or_https_origin, profile_binding_string,
 };
 use rb_core::crypto::{ct_eq, hmac_sha256_hex};
 use rb_core::net_policy::NetworkPolicy;
@@ -28,11 +34,15 @@ use std::io::Read;
 
 pub const SESSION_VERSION: u32 = 1;
 pub const MAX_SESSION_TABS: usize = 256;
+pub const MAX_TAB_URL_BYTES: usize = 4096;
+pub const MAX_TAB_TITLE_BYTES: usize = 512;
+const MAX_RAW_TAB_TITLE_BYTES: usize = MAX_TAB_TITLE_BYTES * 4;
+pub const MAX_SESSION_AGGREGATE_TEXT_BYTES: usize = 512 * 1024; // 512 KiB pre-serialization cap
 pub const MAX_SESSION_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const SAFE_MODE_CRASH_THRESHOLD: u32 = 3;
-const MAX_TAB_TITLE_BYTES: usize = 512;
 const SESSION_FILE_NAME: &str = "session_state.json";
 const SESSION_LOCK_NAME: &str = ".session_state.lock";
+const SESSION_INSTANCE_LOCK_NAME: &str = ".session_instance.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryMode {
@@ -54,14 +64,30 @@ pub struct PersistedTab {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStateData {
+    pub session_generation: u64,
     pub startup_in_progress: bool,
     pub consecutive_unclean_exits: u32,
     pub active_tab_index: Option<usize>,
     pub tabs: Vec<PersistedTab>,
 }
 
+/// Exclusive lifetime lease proving ownership of the active profile session.
+/// Dropping this lease without calling [`SessionStore::mark_clean_shutdown`] simulates an unclean
+/// exit so the next session detects the crash accurately.
+pub struct ActiveSessionLease {
+    _live_lock: StorageLockGuard,
+    generation: u64,
+}
+
+impl ActiveSessionLease {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStartupDecision {
+    pub session_generation: u64,
     pub recovery_mode: RecoveryMode,
     pub consecutive_unclean_exits: u32,
     pub active_tab_index: Option<usize>,
@@ -105,34 +131,65 @@ fn compute_session_hmac(
     hmac_sha256_hex(mac_key, &payload)
 }
 
-fn sanitize_tab_title(raw: &str) -> String {
+fn sanitize_tab_title(raw: &str) -> Result<String, VaultError> {
+    if raw.len() > MAX_RAW_TAB_TITLE_BYTES {
+        return Err(VaultError::QuotaExceeded);
+    }
     let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.len() <= MAX_TAB_TITLE_BYTES {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
     let mut end = MAX_TAB_TITLE_BYTES;
     while !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    trimmed[..end].to_string()
+    Ok(trimmed[..end].to_string())
 }
 
-/// Sanitize a tab for persistence: validates HTTP(S) via shared WHATWG canonicalization (blocking
-/// `blob:`, `javascript:`, `file:`) and strips userinfo/query tokens/fragments via `NetworkPolicy`.
+/// Sanitize a tab for persistence: enforces early raw byte limits BEFORE URL parsing, validates
+/// HTTP(S) via shared WHATWG canonicalization (blocking `blob:`, `javascript:`, `file:`), and
+/// strips userinfo/query tokens/fragments via `NetworkPolicy`.
 pub fn sanitize_persisted_tab(
     url: &str,
     title: &str,
     is_pinned: bool,
 ) -> Result<PersistedTab, VaultError> {
+    if url.len() > MAX_TAB_URL_BYTES {
+        return Err(VaultError::QuotaExceeded);
+    }
     let origin = canonicalize_http_or_https_origin(url, true, false, true)?;
     let sanitized_url = NetworkPolicy::default().sanitize_url_for_log(url.trim());
+    if sanitized_url.len() > MAX_TAB_URL_BYTES {
+        return Err(VaultError::QuotaExceeded);
+    }
+    let clean_title = sanitize_tab_title(title)?;
     Ok(PersistedTab {
         origin,
         url: sanitized_url,
-        title: sanitize_tab_title(title),
+        title: clean_title,
         is_pinned,
     })
+}
+
+fn check_aggregate_session_bounds(tabs: &[PersistedTab]) -> Result<(), VaultError> {
+    if tabs.len() > MAX_SESSION_TABS {
+        return Err(VaultError::QuotaExceeded);
+    }
+    let mut total_bytes: usize = 0;
+    for t in tabs {
+        if t.url.len() > MAX_TAB_URL_BYTES || t.title.len() > MAX_TAB_TITLE_BYTES {
+            return Err(VaultError::QuotaExceeded);
+        }
+        total_bytes = total_bytes
+            .saturating_add(t.origin.len())
+            .saturating_add(t.url.len())
+            .saturating_add(t.title.len());
+        if total_bytes > MAX_SESSION_AGGREGATE_TEXT_BYTES {
+            return Err(VaultError::QuotaExceeded);
+        }
+    }
+    Ok(())
 }
 
 fn load_and_verify_session(
@@ -156,9 +213,7 @@ fn load_and_verify_session(
     if env.version != SESSION_VERSION {
         return Err(VaultError::UnsupportedVersion);
     }
-    if env.data.tabs.len() > MAX_SESSION_TABS {
-        return Err(VaultError::QuotaExceeded);
-    }
+    check_aggregate_session_bounds(&env.data.tabs)?;
     if let Some(idx) = env.data.active_tab_index
         && idx >= env.data.tabs.len()
     {
@@ -243,9 +298,7 @@ impl SessionStore {
         salt: &[u8; 32],
         data: &SessionStateData,
     ) -> Result<(), VaultError> {
-        if data.tabs.len() > MAX_SESSION_TABS {
-            return Err(VaultError::QuotaExceeded);
-        }
+        check_aggregate_session_bounds(&data.tabs)?;
         if let Some(idx) = data.active_tab_index
             && idx >= data.tabs.len()
         {
@@ -273,16 +326,22 @@ impl SessionStore {
         dir.write_atomic_replace(SESSION_FILE_NAME, &bytes)
     }
 
-    /// Record startup, detect unclean prior exit, increment crash-loop counter, and return the
-    /// authenticated recovery decision (`Normal`, `CrashRestore`, or `SafeModeLazyRestore`).
-    pub fn begin_session(&self) -> Result<SessionStartupDecision, VaultError> {
+    /// Acquire exclusive session lifetime ownership (`.session_instance.lock`), detect unclean
+    /// prior exit, advance `session_generation`, and return `(ActiveSessionLease, SessionStartupDecision)`.
+    /// Fails closed with [`VaultError::SessionAlreadyActive`] if another live instance owns this profile.
+    pub fn begin_session(
+        &self,
+    ) -> Result<(ActiveSessionLease, SessionStartupDecision), VaultError> {
         let dir = PinnedProfileDir::open(&self.profile)?;
+        let live_lock = dir.try_acquire_live_lock(SESSION_INSTANCE_LOCK_NAME)?;
         let _lock = dir.acquire_lock(SESSION_LOCK_NAME)?;
         let (salt, mut data) = load_and_verify_session(&dir, &self.profile, &self.master_key)?;
         if data.startup_in_progress {
             data.consecutive_unclean_exits = data.consecutive_unclean_exits.saturating_add(1);
         }
+        data.session_generation = data.session_generation.saturating_add(1);
         data.startup_in_progress = true;
+        let generation = data.session_generation;
         self.persist_locked(&dir, &salt, &data)?;
 
         let recovery_mode = if data.consecutive_unclean_exits >= SAFE_MODE_CRASH_THRESHOLD {
@@ -292,17 +351,25 @@ impl SessionStore {
         } else {
             RecoveryMode::Normal
         };
-        Ok(SessionStartupDecision {
+        let lease = ActiveSessionLease {
+            _live_lock: live_lock,
+            generation,
+        };
+        let decision = SessionStartupDecision {
+            session_generation: generation,
             recovery_mode,
             consecutive_unclean_exits: data.consecutive_unclean_exits,
             active_tab_index: data.active_tab_index,
             tabs: data.tabs,
-        })
+        };
+        Ok((lease, decision))
     }
 
-    /// Save the current open tabs (sanitizing every URL and enforcing `MAX_SESSION_TABS`).
+    /// Save the current open tabs under an active [`ActiveSessionLease`] (verifying generation,
+    /// sanitizing every URL, and enforcing early raw & aggregate bounds).
     pub fn save_tabs(
         &self,
+        lease: &ActiveSessionLease,
         raw_tabs: &[(&str, &str, bool)],
         active_tab_index: Option<usize>,
     ) -> Result<usize, VaultError> {
@@ -313,6 +380,7 @@ impl SessionStore {
         for &(url, title, is_pinned) in raw_tabs {
             tabs.push(sanitize_persisted_tab(url, title, is_pinned)?);
         }
+        check_aggregate_session_bounds(&tabs)?;
         let validated_active = match active_tab_index {
             Some(i) if i < tabs.len() => Some(i),
             Some(_) => return Err(VaultError::IntegrityCheckFailed),
@@ -321,6 +389,9 @@ impl SessionStore {
         let dir = PinnedProfileDir::open(&self.profile)?;
         let _lock = dir.acquire_lock(SESSION_LOCK_NAME)?;
         let (salt, mut data) = load_and_verify_session(&dir, &self.profile, &self.master_key)?;
+        if data.session_generation != lease.generation || !data.startup_in_progress {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         data.tabs = tabs;
         data.active_tab_index = validated_active;
         let saved = data.tabs.len();
@@ -328,14 +399,20 @@ impl SessionStore {
         Ok(saved)
     }
 
-    /// Mark clean shutdown: clears dirty-exit marker and resets crash-loop counter to 0.
-    pub fn mark_clean_shutdown(&self) -> Result<(), VaultError> {
+    /// Mark clean shutdown consuming the active [`ActiveSessionLease`]: clears dirty-exit marker
+    /// and resets crash-loop counter to 0 before releasing exclusive session ownership.
+    pub fn mark_clean_shutdown(&self, lease: ActiveSessionLease) -> Result<(), VaultError> {
         let dir = PinnedProfileDir::open(&self.profile)?;
         let _lock = dir.acquire_lock(SESSION_LOCK_NAME)?;
         let (salt, mut data) = load_and_verify_session(&dir, &self.profile, &self.master_key)?;
+        if data.session_generation != lease.generation || !data.startup_in_progress {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         data.startup_in_progress = false;
         data.consecutive_unclean_exits = 0;
-        self.persist_locked(&dir, &salt, &data)
+        self.persist_locked(&dir, &salt, &data)?;
+        drop(lease);
+        Ok(())
     }
 }
 
@@ -347,7 +424,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn enforces_human_only_url_sanitization_hmac_and_3_crash_safe_mode_circuit_breaker() {
+    fn enforces_human_only_exclusive_lease_bounds_hmac_and_3_crash_safe_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = ProfileManager::new(tmp.path()).unwrap();
 
@@ -366,21 +443,37 @@ mod tests {
         let human = mgr.open_or_create(ProfileKind::Human, "h1").unwrap();
         let store = SessionStore::open(human.clone(), &ProfileKeyFileProvider).unwrap();
 
-        // Reject `blob:` and `javascript:` tabs
+        // 1st startup -> Normal + exclusive ActiveSessionLease!
+        let (lease1, s1) = store.begin_session().unwrap();
+        assert_eq!(s1.recovery_mode, RecoveryMode::Normal);
+
+        // Concurrent 2nd startup while lease1 is live MUST fail closed (MINOR #5)!
         assert!(matches!(
-            store.save_tabs(&[("blob:https://docs.example/id", "Blob", false)], Some(0)),
-            Err(VaultError::InvalidOrigin(_))
-        ));
-        assert!(matches!(
-            store.save_tabs(&[("javascript:alert(1)", "XSS", false)], Some(0)),
-            Err(VaultError::InvalidOrigin(_))
+            store.begin_session(),
+            Err(VaultError::SessionAlreadyActive)
         ));
 
-        // 1st startup -> Normal
-        let s1 = store.begin_session().unwrap();
-        assert_eq!(s1.recovery_mode, RecoveryMode::Normal);
+        // Reject `blob:`, `javascript:`, and oversized raw URL BEFORE parsing (MINOR #6)
+        assert!(matches!(
+            store.save_tabs(
+                &lease1,
+                &[("blob:https://docs.example/id", "Blob", false)],
+                Some(0)
+            ),
+            Err(VaultError::InvalidOrigin(_))
+        ));
+        let huge_url = format!(
+            "https://docs.example/{}",
+            "a".repeat(MAX_TAB_URL_BYTES + 10)
+        );
+        assert!(matches!(
+            store.save_tabs(&lease1, &[(&huge_url, "Huge", false)], Some(0)),
+            Err(VaultError::QuotaExceeded)
+        ));
+
         store
             .save_tabs(
+                &lease1,
                 &[
                     (
                         "https://user:pass@docs.example/page?token=secret99#h",
@@ -393,21 +486,24 @@ mod tests {
             )
             .unwrap();
 
-        // Unclean exit #1 -> CrashRestore (count = 1)
-        let s2 = store.begin_session().unwrap();
+        // Simulate crash #1 by dropping lease1 without calling `mark_clean_shutdown`!
+        drop(lease1);
+        let (lease2, s2) = store.begin_session().unwrap();
         assert_eq!(s2.recovery_mode, RecoveryMode::CrashRestore);
         assert_eq!(s2.consecutive_unclean_exits, 1);
         assert_eq!(s2.tabs.len(), 2);
         assert!(!s2.tabs[0].url.contains("secret99"));
         assert!(!s2.tabs[0].url.contains("pass"));
 
-        // Unclean exit #2 -> CrashRestore (count = 2)
-        let s3 = store.begin_session().unwrap();
+        // Crash #2 -> CrashRestore (count = 2)
+        drop(lease2);
+        let (lease3, s3) = store.begin_session().unwrap();
         assert_eq!(s3.recovery_mode, RecoveryMode::CrashRestore);
         assert_eq!(s3.consecutive_unclean_exits, 2);
 
-        // Unclean exit #3 -> SafeModeLazyRestore (circuit breaker tripped!)
-        let s4 = store.begin_session().unwrap();
+        // Crash #3 -> SafeModeLazyRestore (circuit breaker tripped!)
+        drop(lease3);
+        let (lease4, s4) = store.begin_session().unwrap();
         assert_eq!(s4.recovery_mode, RecoveryMode::SafeModeLazyRestore);
         assert_eq!(s4.consecutive_unclean_exits, 3);
 
@@ -418,10 +514,11 @@ mod tests {
         assert_eq!(summary.tab_count, 2);
 
         // Clean shutdown resets crash-loop counter -> next startup is Normal!
-        store.mark_clean_shutdown().unwrap();
-        let s5 = store.begin_session().unwrap();
+        store.mark_clean_shutdown(lease4).unwrap();
+        let (lease5, s5) = store.begin_session().unwrap();
         assert_eq!(s5.recovery_mode, RecoveryMode::Normal);
         assert_eq!(s5.consecutive_unclean_exits, 0);
+        drop(lease5);
 
         // Tampering with persisted session file fails HMAC!
         let path = human.data_dir().join(SESSION_FILE_NAME);

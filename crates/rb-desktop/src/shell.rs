@@ -3,7 +3,9 @@
 
 use rb_extensions::registry::{ExtensionRegistry, InstallState, InstalledExtension, RegistryError};
 use rb_storage::downloads::{OsDownloadMarking, SavedDownload};
-use rb_storage::session::{RecoveryMode, SessionStartupDecision, SessionStore};
+use rb_storage::session::{
+    ActiveSessionLease, RecoveryMode, SessionStartupDecision, SessionStore, sanitize_persisted_tab,
+};
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::VaultError;
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,8 @@ pub struct TabSummary {
     pub title: String,
     pub url: String,
     pub is_loading: bool,
+    /// Explicitly suspended (gated from navigation) until selected by the user (e.g. Safe Mode).
+    pub is_suspended: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_pinned: bool,
@@ -263,6 +267,7 @@ impl CompanionShellState {
             title: title_s.clone(),
             url: url_s.clone(),
             is_loading: true,
+            is_suspended: false,
             can_go_back: false,
             can_go_forward: false,
             is_pinned: false,
@@ -291,6 +296,20 @@ impl CompanionShellState {
     pub fn active_tab(&self) -> Option<&TabSummary> {
         let id = self.active_tab_id?;
         self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Explicitly select a tab by ID; if the tab was suspended by crash-loop Safe Mode, wakes it
+    /// so navigation begins only after explicit human selection (MAJOR #2).
+    pub fn activate_tab(&mut self, id: u64) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.is_suspended {
+            tab.is_suspended = false;
+            tab.is_loading = true;
+        }
+        self.active_tab_id = Some(id);
+        true
     }
 
     pub fn tabs(&self) -> &[TabSummary] {
@@ -369,7 +388,8 @@ impl CompanionShellState {
     }
 
     /// Restore open tabs from an authenticated `SessionStartupDecision`. In `SafeModeLazyRestore`,
-    /// restored tabs remain suspended (`is_loading = false`) and a localized TR/EN `SafeModeNotice`
+    /// restored tabs remain explicitly suspended (`is_suspended = true`, `is_loading = false`)
+    /// until woken via [`CompanionShellState::activate_tab`], and a localized TR/EN `SafeModeNotice`
     /// is populated so crashing tabs/extensions do not loop automatically.
     pub fn restore_from_session_startup(&mut self, decision: &SessionStartupDecision) {
         self.tabs.clear();
@@ -383,6 +403,7 @@ impl CompanionShellState {
                 title: persisted.title.clone(),
                 url: persisted.url.clone(),
                 is_loading: !lazy,
+                is_suspended: lazy,
                 can_go_back: false,
                 can_go_forward: false,
                 is_pinned: persisted.is_pinned,
@@ -402,12 +423,19 @@ impl CompanionShellState {
         self.safe_mode_notice.as_ref()
     }
 
-    /// Persist open HTTP/HTTPS tabs into an authenticated Human-profile `SessionStore`.
-    pub fn save_to_session_store(&self, store: &SessionStore) -> Result<usize, VaultError> {
+    /// Persist open HTTP/HTTPS tabs into an authenticated Human-profile `SessionStore` under the
+    /// active [`ActiveSessionLease`], deliberately filtering unsupported internal schemes (such as
+    /// `about:blank`, `chrome://`, `file://`) and recomputing `active_tab_index` over persisted tabs.
+    pub fn save_to_session_store(
+        &self,
+        store: &SessionStore,
+        lease: &ActiveSessionLease,
+    ) -> Result<usize, VaultError> {
         let mut persistable: Vec<(&str, &str, bool)> = Vec::new();
         let mut active_idx: Option<usize> = None;
         for tab in &self.tabs {
-            if tab.url == "about:blank" {
+            if sanitize_persisted_tab(tab.url.as_str(), tab.title.as_str(), tab.is_pinned).is_err()
+            {
                 continue;
             }
             if self.active_tab_id == Some(tab.id) {
@@ -415,7 +443,7 @@ impl CompanionShellState {
             }
             persistable.push((tab.url.as_str(), tab.title.as_str(), tab.is_pinned));
         }
-        store.save_tabs(&persistable, active_idx)
+        store.save_tabs(lease, &persistable, active_idx)
     }
 
     /// Synchronize quarantined extension update prompts from a Human profile's `ExtensionRegistry`.
@@ -527,15 +555,19 @@ mod tests {
         assert_eq!(notice.filename, "guide.pdf");
         assert!(notice.localized_status.contains("guide.pdf"));
 
-        // Exercise crash-loop safe mode & TR localized SafeModeNotice via `SessionStore`
+        // Exercise crash-loop safe mode, unsupported-scheme filtering, & TR SafeModeNotice!
         let human3 = mgr.open_or_create(ProfileKind::Human, "shell").unwrap();
         let sstore =
             SessionStore::open(human3, &rb_storage::vault::ProfileKeyFileProvider).unwrap();
-        let _ = sstore.begin_session().unwrap();
-        shell.save_to_session_store(&sstore).unwrap();
-        let _ = sstore.begin_session().unwrap(); // crash 1
-        let _ = sstore.begin_session().unwrap(); // crash 2
-        let safe_startup = sstore.begin_session().unwrap(); // crash 3 -> SafeModeLazyRestore
+        let (lease0, _) = sstore.begin_session().unwrap();
+        let _internal_tab = shell.open_tab("chrome://settings", "Settings");
+        assert_eq!(shell.save_to_session_store(&sstore, &lease0).unwrap(), 1);
+        drop(lease0); // crash 1
+        let (lease1, _) = sstore.begin_session().unwrap();
+        drop(lease1); // crash 2
+        let (lease2, _) = sstore.begin_session().unwrap();
+        drop(lease2); // crash 3
+        let (lease3, safe_startup) = sstore.begin_session().unwrap();
         assert_eq!(
             safe_startup.recovery_mode,
             RecoveryMode::SafeModeLazyRestore
@@ -546,7 +578,15 @@ mod tests {
             .expect("expected TR safe mode notice");
         assert!(sm.extensions_disabled);
         assert!(sm.title.contains("Güvenli Mod"));
+        assert!(shell.tabs()[0].is_suspended);
         assert!(!shell.tabs()[0].is_loading);
+
+        // Explicit user selection wakes the suspended tab!
+        let restored_id = shell.tabs()[0].id;
+        assert!(shell.activate_tab(restored_id));
+        assert!(!shell.tabs()[0].is_suspended);
+        assert!(shell.tabs()[0].is_loading);
+        sstore.mark_clean_shutdown(lease3).unwrap();
     }
 
     #[test]

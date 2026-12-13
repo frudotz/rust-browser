@@ -69,6 +69,8 @@ pub enum VaultError {
     IntegrityCheckFailed,
     #[error("malformed or invalid storage format")]
     MalformedStorageFormat,
+    #[error("profile session is already owned by another active instance")]
+    SessionAlreadyActive,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -87,6 +89,7 @@ impl VaultError {
             Self::UnsupportedVersion => "unsupported_version",
             Self::IntegrityCheckFailed => "integrity_check_failed",
             Self::MalformedStorageFormat => "malformed_storage_format",
+            Self::SessionAlreadyActive => "session_already_active",
             Self::Io(_) => "io_error",
         }
     }
@@ -937,6 +940,48 @@ impl PinnedProfileDir {
         Ok(StorageLockGuard { _file: file })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn try_acquire_live_lock(
+        &self,
+        lock_name: &str,
+    ) -> Result<StorageLockGuard, VaultError> {
+        let cname = c_filename(lock_name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(VaultError::IntegrityCheckFailed);
+            }
+            return Err(VaultError::Io(err));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let euid = unsafe { libc::geteuid() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_uid != euid
+            || st.st_nlink != 1
+        {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(StorageLockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(VaultError::SessionAlreadyActive),
+            Err(std::fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn acquire_lock(&self, lock_name: &str) -> Result<StorageLockGuard, VaultError> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -958,6 +1003,33 @@ impl PinnedProfileDir {
         Ok(StorageLockGuard { _file: file })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn try_acquire_live_lock(
+        &self,
+        lock_name: &str,
+    ) -> Result<StorageLockGuard, VaultError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock_path = self.dir_path.join(lock_name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(win_file::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)?;
+        let info = win_file::query_file_info(&file)?;
+        if (info.dw_file_attributes & win_file::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dw_file_attributes & win_file::FILE_ATTRIBUTE_DIRECTORY) != 0
+            || info.n_number_of_links != 1
+        {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(StorageLockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(VaultError::SessionAlreadyActive),
+            Err(std::fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
+        }
+    }
+
     #[cfg(not(any(unix, windows)))]
     pub(crate) fn acquire_lock(&self, lock_name: &str) -> Result<StorageLockGuard, VaultError> {
         let lock_path = self.dir_path.join(lock_name);
@@ -976,6 +1048,32 @@ impl PinnedProfileDir {
         }
         file.lock()?;
         Ok(StorageLockGuard { _file: file })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn try_acquire_live_lock(
+        &self,
+        lock_name: &str,
+    ) -> Result<StorageLockGuard, VaultError> {
+        let lock_path = self.dir_path.join(lock_name);
+        if let Ok(md) = fs::symlink_metadata(&lock_path)
+            && (md.file_type().is_symlink() || !md.is_file())
+        {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(StorageLockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(VaultError::SessionAlreadyActive),
+            Err(std::fs::TryLockError::Error(e)) => Err(VaultError::Io(e)),
+        }
     }
 
     #[cfg(unix)]

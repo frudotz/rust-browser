@@ -11,6 +11,7 @@ use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_extensions::ExtensionRuntimeMode;
 use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_net_proxy::LocalEnforcementProxy;
+use rb_storage::session::RecoveryMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,12 +70,18 @@ impl BoundEnforcementProxy {
     }
 }
 
+fn default_recovery_mode() -> RecoveryMode {
+    RecoveryMode::Normal
+}
+
 /// Declarative configuration for dry-run launch plan inspection (`build_cef_launch_plan`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CefLaunchConfig {
     pub start_url: String,
     pub proxy_loopback_port: Option<u16>,
     pub lang: Option<String>,
+    #[serde(default = "default_recovery_mode")]
+    pub recovery_mode: RecoveryMode,
 }
 
 impl Default for CefLaunchConfig {
@@ -83,14 +90,17 @@ impl Default for CefLaunchConfig {
             start_url: "about:blank".to_string(),
             proxy_loopback_port: None,
             lang: None,
+            recovery_mode: RecoveryMode::Normal,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CefLaunchPlan {
-    /// `CefChromeStyleNative` for `Human` profiles; `Disabled` for `Agent`/`Ephemeral` (MINOR #6).
+    /// `CefChromeStyleNative` for normal `Human` profiles; `Disabled` for `Agent`/`Ephemeral`
+    /// OR when `recovery_mode == RecoveryMode::SafeModeLazyRestore` (MAJOR #2).
     pub runtime_mode: ExtensionRuntimeMode,
+    pub recovery_mode: RecoveryMode,
     pub profile_kind: ProfileKind,
     pub user_data_dir: PathBuf,
     pub start_url: String,
@@ -204,10 +214,11 @@ fn validate_cli_path(path: &Path, forbid_comma: bool) -> Result<String, DesktopL
 fn build_plan_from_validated(
     profile: &ProfileHandle,
     user_data_str: &str,
-    start_url: String,
+    mut start_url: String,
     safe_lang: Option<String>,
     proxy_port: Option<u16>,
-    verified_extension_dirs: Vec<PathBuf>,
+    mut verified_extension_dirs: Vec<PathBuf>,
+    recovery_mode: RecoveryMode,
 ) -> Result<CefLaunchPlan, DesktopLaunchError> {
     let mut args = vec![
         format!("--user-data-dir={user_data_str}"),
@@ -227,14 +238,23 @@ fn build_plan_from_validated(
                 args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
                 args.push("--proxy-bypass-list=<-loopback>".to_string());
             }
-            if !verified_extension_dirs.is_empty() {
-                let mut joined = Vec::with_capacity(verified_extension_dirs.len());
-                for d in &verified_extension_dirs {
-                    joined.push(validate_cli_path(d, true)?);
+            if recovery_mode == RecoveryMode::SafeModeLazyRestore {
+                // Enforce crash-loop safe mode: suppress extension loading AND prevent auto-loading
+                // crashing startup URLs (tabs remain explicitly suspended until human selection).
+                verified_extension_dirs.clear();
+                start_url = "about:blank".to_string();
+                args.push("--disable-extensions".to_string());
+                ExtensionRuntimeMode::Disabled
+            } else {
+                if !verified_extension_dirs.is_empty() {
+                    let mut joined = Vec::with_capacity(verified_extension_dirs.len());
+                    for d in &verified_extension_dirs {
+                        joined.push(validate_cli_path(d, true)?);
+                    }
+                    args.push(format!("--load-extension={}", joined.join(",")));
                 }
-                args.push(format!("--load-extension={}", joined.join(",")));
+                ExtensionRuntimeMode::CefChromeStyleNative
             }
-            ExtensionRuntimeMode::CefChromeStyleNative
         }
         kind @ (ProfileKind::Agent | ProfileKind::Ephemeral) => {
             let Some(port) = proxy_port.filter(|&p| p != 0) else {
@@ -258,6 +278,7 @@ fn build_plan_from_validated(
 
     Ok(CefLaunchPlan {
         runtime_mode,
+        recovery_mode,
         profile_kind: profile.kind(),
         user_data_dir: profile.data_dir().to_path_buf(),
         start_url,
@@ -286,7 +307,9 @@ pub fn build_cef_launch_plan(
 
     let verified_dirs = match profile.kind() {
         ProfileKind::Human => {
-            if let Some(reg) = registry {
+            if cfg.recovery_mode == RecoveryMode::SafeModeLazyRestore {
+                Vec::new()
+            } else if let Some(reg) = registry {
                 if reg.profile().kind() != ProfileKind::Human
                     || reg.profile().data_dir() != profile.data_dir()
                 {
@@ -314,23 +337,39 @@ pub fn build_cef_launch_plan(
         safe_lang,
         cfg.proxy_loopback_port,
         verified_dirs,
+        cfg.recovery_mode,
     )
 }
 
-/// Prepare a live CEF 158 Chrome Style launch session:
-/// - Validates ALL inputs (`profile`, `start_url`, `lang`, `bound_proxy`, `registry` ownership)
-///   BEFORE materializing any session directories so validation failures leave zero leftovers (MINOR #4).
-/// - Requires a live [`BoundEnforcementProxy`] (constructed from an active `rb_net_proxy::EnforcementProxy`)
-///   for `Agent` / `Ephemeral` profiles (M5).
-/// - On Unix, materializes a descriptor-pinned `0700`-dir / `0400`-file session copy isolating
-///   Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden store;
-///   on non-Unix targets, fails closed (`UnsupportedPlatform` — M4).
+/// Prepare a live CEF 158 Chrome Style launch session under `RecoveryMode::Normal`.
 pub fn prepare_verified_cef_launch(
     profile: &ProfileHandle,
     registry: Option<&ExtensionRegistry>,
     start_url_raw: &str,
     lang: Option<&str>,
     bound_proxy: Option<&BoundEnforcementProxy>,
+) -> Result<PreparedCefLaunch, DesktopLaunchError> {
+    prepare_verified_cef_launch_with_recovery(
+        profile,
+        registry,
+        start_url_raw,
+        lang,
+        bound_proxy,
+        RecoveryMode::Normal,
+    )
+}
+
+/// Prepare a live CEF 158 Chrome Style launch session with explicit [`RecoveryMode`]:
+/// - When `recovery_mode == RecoveryMode::SafeModeLazyRestore`, suppresses extension
+///   materialization and loading (`--disable-extensions`, `ExtensionRuntimeMode::Disabled`) and
+///   forces `start_url = "about:blank"` so crashed tabs/extensions cannot auto-loop.
+pub fn prepare_verified_cef_launch_with_recovery(
+    profile: &ProfileHandle,
+    registry: Option<&ExtensionRegistry>,
+    start_url_raw: &str,
+    lang: Option<&str>,
+    bound_proxy: Option<&BoundEnforcementProxy>,
+    recovery_mode: RecoveryMode,
 ) -> Result<PreparedCefLaunch, DesktopLaunchError> {
     // 1. Validate EVERY input BEFORE creating any session directory (MINOR #4).
     profile.verify_directory_identity()?;
@@ -363,9 +402,11 @@ pub fn prepare_verified_cef_launch(
         }
     }
 
-    // 2. Materialize verified runtime extensions (only after all inputs validated!).
-    let (session_dir, runtime_dirs) = match (profile.kind(), registry) {
-        (ProfileKind::Human, Some(reg)) => reg.materialize_verified_runtime_extensions()?,
+    // 2. Materialize verified runtime extensions (suppressed completely in SafeModeLazyRestore!).
+    let (session_dir, runtime_dirs) = match (profile.kind(), registry, recovery_mode) {
+        (ProfileKind::Human, Some(reg), mode) if mode != RecoveryMode::SafeModeLazyRestore => {
+            reg.materialize_verified_runtime_extensions()?
+        }
         _ => (None, Vec::new()),
     };
 
@@ -377,6 +418,7 @@ pub fn prepare_verified_cef_launch(
         safe_lang,
         proxy_port,
         runtime_dirs,
+        recovery_mode,
     ) {
         Ok(plan) => Ok(PreparedCefLaunch {
             plan,
@@ -388,6 +430,7 @@ pub fn prepare_verified_cef_launch(
                 let dummy = PreparedCefLaunch {
                     plan: CefLaunchPlan {
                         runtime_mode: ExtensionRuntimeMode::Disabled,
+                        recovery_mode,
                         profile_kind: profile.kind(),
                         user_data_dir: profile.data_dir().to_path_buf(),
                         start_url: String::new(),
@@ -445,6 +488,7 @@ mod tests {
                 start_url: "https://example.com".into(),
                 proxy_loopback_port: None,
                 lang: Some("tr".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -577,6 +621,42 @@ mod tests {
             prepared.cleanup().unwrap();
             assert!(!prepared.runtime_session_dir.as_ref().unwrap().exists());
         }
+
+        // 8. SafeModeLazyRestore MUST suppress Human extension loading and force about:blank (MAJOR #2)!
+        let safe_prepared = prepare_verified_cef_launch_with_recovery(
+            &human,
+            Some(&reg),
+            "https://crashing.example/",
+            Some("tr"),
+            None,
+            RecoveryMode::SafeModeLazyRestore,
+        )
+        .unwrap();
+        assert_eq!(
+            safe_prepared.plan.runtime_mode,
+            ExtensionRuntimeMode::Disabled
+        );
+        assert_eq!(
+            safe_prepared.plan.recovery_mode,
+            RecoveryMode::SafeModeLazyRestore
+        );
+        assert_eq!(safe_prepared.plan.start_url, "about:blank");
+        assert!(safe_prepared.plan.verified_extension_dirs.is_empty());
+        assert!(safe_prepared.runtime_session_dir.is_none());
+        assert!(
+            safe_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a == "--disable-extensions")
+        );
+        assert!(
+            !safe_prepared
+                .plan
+                .args
+                .iter()
+                .any(|a| a.starts_with("--load-extension="))
+        );
 
         // On non-Unix, live runtime materialization fails closed explicitly (M4)!
         #[cfg(not(unix))]

@@ -25,8 +25,8 @@ use rb_storage::session::SessionStore;
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::{CredentialVault, ProfileKeyFileProvider};
 use rb_updater::{
-    InstalledReleaseState, ReleaseChannel, SemVerTuple, TargetPlatform, UpdateTrustPolicy,
-    verify_signed_manifest_file,
+    ChromiumVersion, InstalledReleaseState, ReleaseChannel, SemVerTuple, TargetPlatform,
+    UpdateTrustPolicy, parse_canonical_allowlist_host, verify_signed_manifest_file,
 };
 
 fn find_sibling_worker() -> Option<PathBuf> {
@@ -463,126 +463,166 @@ fn main() {
         Some("verify-update") => {
             let Some(manifest_path) = args.get(2) else {
                 eprintln!(
-                    "Usage: rb-cli verify-update <manifest.json> --pubkey-der <key_id>=<file.der> [--pubkey-der ...] [--threshold <N>] [--current-epoch <E>] [--current-cef-major <M>] [--current-cef-build <B>] [--channel <stable|beta|nightly>] [--allow-host <host>] [--now-utc <secs>]"
+                    "Usage: rb-cli verify-update <manifest.json> --pubkey-der <key_id>=<file.der> [--pubkey-der ...] --current-epoch <E> --current-app-version <M.m.p> --current-chromium-version <M.m.b.p> [--threshold <N>] [--channel <stable|beta|nightly>] [--allow-host <host>] [--now-utc <secs>]"
                 );
                 std::process::exit(2);
             };
             let mut pinned_keys = std::collections::BTreeMap::new();
             let mut allowed_hosts = std::collections::BTreeSet::new();
-            let mut threshold: usize = 1;
-            let mut channel = ReleaseChannel::Stable;
-            let mut current = InstalledReleaseState {
-                manifest_epoch: 0,
-                app_version: SemVerTuple {
-                    major: 0,
-                    minor: 1,
-                    patch: 0,
-                },
-                cef_chromium_major: 158,
-                cef_build: 8127,
-            };
-            let mut now_utc = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let mut threshold: Option<usize> = None;
+            let mut channel: Option<ReleaseChannel> = None;
+            let mut current_epoch: Option<u64> = None;
+            let mut current_app_version: Option<SemVerTuple> = None;
+            let mut current_chromium_version: Option<ChromiumVersion> = None;
+            let mut now_utc: Option<u64> = None;
+
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "--pubkey-der" => {
                         let Some(spec) = args.get(i + 1) else {
-                            eprintln!("missing <key_id>=<file.der> for --pubkey-der");
+                            eprintln!("error: missing <key_id>=<file.der> for --pubkey-der");
                             std::process::exit(2);
                         };
                         let Some((kid, path)) = spec.split_once('=') else {
-                            eprintln!("--pubkey-der must use <key_id>=<file.der> format");
+                            eprintln!("error: --pubkey-der must use <key_id>=<file.der> format");
                             std::process::exit(2);
                         };
                         let der = match read_bounded_regular_file(path, 4096) {
                             Ok(b) => b,
                             Err(msg) => {
-                                eprintln!("failed to read SPKI DER key file: {msg}");
+                                eprintln!("error: failed to read SPKI DER key file ({msg})");
                                 std::process::exit(2);
                             }
                         };
                         if pinned_keys.insert(kid.to_string(), der).is_some() {
-                            eprintln!("duplicate --pubkey-der key_id");
+                            eprintln!("error: duplicate --pubkey-der key_id");
                             std::process::exit(2);
                         }
                         i += 2;
                     }
                     "--threshold" => {
+                        if threshold.is_some() {
+                            eprintln!("error: duplicate --threshold flag");
+                            std::process::exit(2);
+                        }
                         let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                            eprintln!("invalid integer for --threshold");
+                            eprintln!("error: invalid integer for --threshold");
                             std::process::exit(2);
                         };
-                        threshold = v;
+                        threshold = Some(v);
                         i += 2;
                     }
                     "--current-epoch" => {
+                        if current_epoch.is_some() {
+                            eprintln!("error: duplicate --current-epoch flag");
+                            std::process::exit(2);
+                        }
                         let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
-                            eprintln!("invalid integer for --current-epoch");
+                            eprintln!("error: invalid integer for --current-epoch");
                             std::process::exit(2);
                         };
-                        current.manifest_epoch = v;
+                        current_epoch = Some(v);
                         i += 2;
                     }
-                    "--current-cef-major" => {
-                        let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) else {
-                            eprintln!("invalid integer for --current-cef-major");
+                    "--current-app-version" => {
+                        if current_app_version.is_some() {
+                            eprintln!("error: duplicate --current-app-version flag");
+                            std::process::exit(2);
+                        }
+                        let Some(v) = args
+                            .get(i + 1)
+                            .and_then(|s| SemVerTuple::parse_dot_triple(s).ok())
+                        else {
+                            eprintln!(
+                                "error: invalid --current-app-version (expected major.minor.patch)"
+                            );
                             std::process::exit(2);
                         };
-                        current.cef_chromium_major = v;
+                        current_app_version = Some(v);
                         i += 2;
                     }
-                    "--current-cef-build" => {
-                        let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) else {
-                            eprintln!("invalid integer for --current-cef-build");
+                    "--current-chromium-version" => {
+                        if current_chromium_version.is_some() {
+                            eprintln!("error: duplicate --current-chromium-version flag");
+                            std::process::exit(2);
+                        }
+                        let Some(v) = args
+                            .get(i + 1)
+                            .and_then(|s| ChromiumVersion::parse_quad(s).ok())
+                        else {
+                            eprintln!(
+                                "error: invalid --current-chromium-version (expected major.minor.build.patch)"
+                            );
                             std::process::exit(2);
                         };
-                        current.cef_build = v;
+                        current_chromium_version = Some(v);
                         i += 2;
                     }
                     "--channel" => {
-                        channel = match args.get(i + 1).map(String::as_str) {
+                        if channel.is_some() {
+                            eprintln!("error: duplicate --channel flag");
+                            std::process::exit(2);
+                        }
+                        channel = Some(match args.get(i + 1).map(String::as_str) {
                             Some("stable") => ReleaseChannel::Stable,
                             Some("beta") => ReleaseChannel::Beta,
                             Some("nightly") => ReleaseChannel::Nightly,
                             _ => {
-                                eprintln!("invalid --channel (expected stable|beta|nightly)");
+                                eprintln!(
+                                    "error: invalid --channel (expected stable|beta|nightly)"
+                                );
                                 std::process::exit(2);
                             }
-                        };
+                        });
                         i += 2;
                     }
                     "--allow-host" => {
                         let Some(h) = args.get(i + 1) else {
-                            eprintln!("missing host for --allow-host");
+                            eprintln!("error: missing host for --allow-host");
                             std::process::exit(2);
                         };
-                        if h.is_empty()
-                            || h != h.trim()
-                            || h.bytes().any(|b| b <= 0x20 || b == 0x7f)
-                        {
-                            eprintln!("invalid host for --allow-host");
+                        let Ok(canon) = parse_canonical_allowlist_host(h) else {
+                            eprintln!("error: invalid DNS hostname for --allow-host");
                             std::process::exit(2);
-                        }
-                        allowed_hosts.insert(h.to_ascii_lowercase());
+                        };
+                        allowed_hosts.insert(canon);
                         i += 2;
                     }
                     "--now-utc" => {
+                        if now_utc.is_some() {
+                            eprintln!("error: duplicate --now-utc flag");
+                            std::process::exit(2);
+                        }
                         let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
-                            eprintln!("invalid integer for --now-utc");
+                            eprintln!("error: invalid integer for --now-utc");
                             std::process::exit(2);
                         };
-                        now_utc = v;
+                        now_utc = Some(v);
                         i += 2;
                     }
-                    other => {
-                        eprintln!("unknown option `{other}`");
+                    _ => {
+                        // Fixed redacted diagnostic (never echoes untrusted option strings verbatim).
+                        eprintln!("error: unknown option in verify-update");
                         std::process::exit(2);
                     }
                 }
             }
+
+            // Require explicit caller-supplied baseline (no synthetic zero-epoch defaults — MAJOR #3).
+            let (Some(epoch), Some(app_ver), Some(chrom_ver)) =
+                (current_epoch, current_app_version, current_chromium_version)
+            else {
+                eprintln!(
+                    "error: --current-epoch, --current-app-version, and --current-chromium-version are required"
+                );
+                std::process::exit(2);
+            };
+            if pinned_keys.is_empty() {
+                eprintln!("error: at least one --pubkey-der is required");
+                std::process::exit(2);
+            }
+
             let Some(platform) = TargetPlatform::current() else {
                 println!(
                     "{}",
@@ -590,10 +630,21 @@ fn main() {
                 );
                 std::process::exit(1);
             };
+            let now_secs = now_utc.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            let current = InstalledReleaseState {
+                manifest_epoch: epoch,
+                app_version: app_ver,
+                chromium_version: chrom_ver,
+            };
             let policy = UpdateTrustPolicy {
-                expected_channel: channel,
+                expected_channel: channel.unwrap_or(ReleaseChannel::Stable),
                 pinned_keys_spki_der: pinned_keys,
-                threshold,
+                threshold: threshold.unwrap_or(1),
                 allowed_download_hosts: allowed_hosts,
                 allow_same_epoch: false,
             };
@@ -602,13 +653,14 @@ fn main() {
                 &policy,
                 &current,
                 platform,
-                now_utc,
+                now_secs,
             ) {
                 Ok(plan) => {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
+                            "verification_mode": "offline_policy_simulation",
                             "verified_plan": plan,
                         }))
                         .unwrap()
@@ -628,10 +680,13 @@ fn main() {
                 eprintln!("error: unexpected extra arguments for cri-report");
                 std::process::exit(2);
             }
-            // Honest Stage F engineering CRI snapshot: reflects verified workspace capabilities
-            // while transparently marking unshipped full-GUI/WebRTC/DRM areas below GA release floor.
+            // Evidence-backed, platform-scoped security gates (MAJOR #6):
+            // `seatbelt_sandbox_100pct` remains FALSE because Stage D proved macOS ARM64 helper
+            // Seatbelt (8/8) only; active Chromium renderer sandbox and Linux/Windows OS sandbox
+            // verification remain open. Numeric CRI scores are explicitly labeled as engineering
+            // estimates until full GA workflow benchmarks are executed.
             let security = SecurityGateStatus {
-                seatbelt_sandbox_100pct: true,
+                seatbelt_sandbox_100pct: false,
                 b1_network_ssrf_closed: true,
                 b1_eviction_signals_closed: true,
                 zero_alloy_permission_broadening: true,
@@ -639,21 +694,30 @@ fn main() {
                 profile_isolation_verified: true,
             };
             let scores = CriScores {
-                web_standards_25: 23.5,   // Stock CEF 158.0.7 Blink/V8 verified
-                core_browser_20: 17.5, // Storage/downloads/session-recovery done; full GUI pending
-                extensions_15: 13.0,   // Chrome Style MV3 + CRX3 + manifest.key ID binding verified
-                media_comms_10: 7.5,   // Stock CEF codecs; Widevine/WebRTC GUI validation pending
-                auth_credentials_10: 8.5, // XChaCha20-Poly1305 vault + WHATWG origins; OS Keychain backend pending
-                ux_accessibility_10: 6.5, // Bilingual TR/EN CompanionShellState; full GPUI window chrome pending
-                platform_updates_10: 8.5, // Signed M-of-N P-256 updater + OS quarantine; notarized installer pending
-                p0_min_workflow_score: 2, // End-to-end daily-driver GUI workflows not yet at GA 3/4 floor
+                web_standards_25: 23.5,
+                core_browser_20: 17.5,
+                extensions_15: 13.0,
+                media_comms_10: 7.5,
+                auth_credentials_10: 8.5,
+                ux_accessibility_10: 6.5,
+                platform_updates_10: 8.5,
+                p0_min_workflow_score: 2,
             };
             let report = scores.evaluate(security);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "stage": "Stage F (pre-GUI core)",
+                    "scores_classification": "engineering_estimate_not_ga_audit",
                     "security_gates": security,
+                    "gate_evidence": {
+                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) verified in Stage D; active renderer sandbox & Linux/Windows OS sandbox proofs pending",
+                        "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
+                        "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
+                        "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
+                        "zero_gpl_in_permissive_core": "VERIFIED: 179 workspace+external crates audited, 0 GPL/AGPL-only",
+                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor & Windows handle identity checks (PR #1/#5)"
+                    },
                     "scores": scores,
                     "report": report,
                 }))

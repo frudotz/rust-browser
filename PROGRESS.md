@@ -12,7 +12,7 @@ blockers, provider routing and the next ready backlog.
 
 ## 1. Last Updated
 
-**2026-12-13** (UTC)
+**2026-12-14** (UTC)
 
 ---
 
@@ -32,28 +32,30 @@ All three sub-stages are in flight concurrently.
 
 ## 3. Latest Checkpoint & Base Commit
 
-- **Checkpoint:** `C20` — public-repository readiness audit complete
-- **Base:** `develop` @ `dad3f2d` (merge of PR #17)
-- **Audit branch:** `docs/public-repo-readiness-audit`
+- **Checkpoint:** `C21` — public-repository hygiene & licence remediation
+- **Base:** `develop` @ `4c7c105` (merge of PR #18)
+- **Remediation branch:** `docs/license-and-public-hygiene`
 - **Dependency audit:** 179 audited crates, with **zero** GPL/AGPL-only transitive
   dependencies in the permissive core (`cargo metadata` not executed here; see audit
   limitation A3).
 - **Public-readiness verdict:** **`CONDITIONAL PUBLIC READY`** — see
   [public-repository-readiness.md](docs/security/public-repository-readiness.md).
   The GitHub API reports the repository as **already public**; no credential leak or
-  licence contamination was found, but three blockers remain: no root `LICENSE`,
-  no branch protection/rulesets, and a deterministic `benchmarks/check.py` failure.
+  licence contamination was found. Root `LICENSE-MIT`/`LICENSE-APACHE`, the finalised
+  `NOTICE` and the machine-path redactions are resolved on the remediation branch;
+  **B1** (branch protection/rulesets) is an owner-only GitHub Settings action and
+  **B3** (contract gate) is fixed in **PR #15**.
 
 ### Resumable checkpoint
 
-- **Branch:** `docs/public-repo-readiness-audit` (from `develop@dad3f2d`).
-- **Done this cycle:** full-history secret/path/licence audit over 389 commits and
-  779 blobs; API survey of rulesets, releases, artefacts, PRs, issues and CI runs;
-  rewrite of [public-repository-readiness.md](docs/security/public-repository-readiness.md);
-  this tracker update.
-- **Next action:** push the audit branch and open a **Draft** PR against `develop`,
-  then work through blockers **B1–B3** in the remediation checklist. No Rust toolchain
-  or authenticated GitHub access is available in the audit environment (A3/A6).
+- **Branch:** `docs/license-and-public-hygiene` (from `develop@4c7c105`).
+- **Done this cycle:** added root `LICENSE-MIT` and `LICENSE-APACHE`, finalised
+  `NOTICE`, redacted `/Users/<user>` placeholders in the two tracked benchmark
+  artefacts, and refreshed the audit document plus this tracker.
+- **Next action:** push the remediation branch and open a non-draft PR against
+  `develop`; land **B1** via GitHub Settings and confirm **PR #15** clears **B3**.
+  No Rust toolchain or authenticated GitHub access is available in this environment
+  (A3/A6).
 
 ---
 
@@ -72,6 +74,8 @@ All three sub-stages are in flight concurrently.
 | #9 | `37e04a8` | I | Linux Secret Service D-Bus keystore (3/3 Tier-1 OS keystores) |
 | #10 | `ad4f7d0` | J | Windows Protected Named Pipe daemon IPC (3/3 Tier-1 authenticated daemon IPC) |
 | #11 | `75751e9` | K | B4 Tier-1 OS-sandboxed offline HTML5 reader sanitizer, `rb_sanitize_reader` MCP tool, `rb-cli reader-sanitize` & `desktop-session` |
+| #17 | `dad3f2d` | — | Centralized public-safe `PROGRESS.md` status tracker |
+| #18 | `4c7c105` | — | Deterministic public-repository readiness audit & checkpoint (`CONDITIONAL PUBLIC READY`) |
 
 ---
 
@@ -89,9 +93,9 @@ Status enum: `BACKLOG`, `READY`, `IN PROGRESS`, `REVIEW`, `BLOCKED`, `DONE`.
 
 | PR | Stage | State | Notes |
 | --- | --- | --- | --- |
-| **#15** | L3 | **Open, ready for review** | Cross-platform CEF sandbox proof; follow-up fixes in flight. |
-| **#16** | L1 | **Draft** | Desktop app shell; awaiting Codex independent review. CI is red on this branch (run `49149165390`, head `d2ac477`). |
-| — | L2 | **In flight** | Agent orchestration workflow being developed on EVREN; no PR yet. |
+| **#15** | L3 | **Open, checks passing** | Cross-platform CEF sandbox proof; also carries the **B3** `benchmarks/check.py` fix. |
+| **#16** | L1 | **Open, checks passing** | Interactive GPUI + CEF Chrome Style shell, now ready for review (no longer a draft). |
+| **#19** | L2 | **Open, checks failing** | Bounded sandboxed agent orchestration on `feat/stage-l2-agent-orchestration-workflow-2`; CI needs attention before review. |
 
 ---
 
@@ -106,18 +110,20 @@ Last green matrix on `develop@75751e9`:
 - `windows-latest`
 - `Lint, Contract, License & Secret Scan`
 
-> **Caveat (2026-12-13):** `python3 benchmarks/check.py` now fails deterministically
-> on a `knowledge/` link target, so "contract gate green from a clean clone" cannot
-> currently be asserted. Tracked as blocker **B3** in the public-readiness audit.
+> **Caveat (2026-12-14):** `python3 benchmarks/check.py` still fails deterministically
+> on a `knowledge/` link target, so "contract gate green from a clean clone" cannot be
+> asserted until **PR #15** lands its **B3** fix. No other failure is introduced by the
+> licence and redaction changes on `docs/license-and-public-hygiene`.
 
 ### Public Repository Readiness
 
 | Item | Status | Notes |
 | --- | --- | --- |
 | Full-history secret scan | **PASS** | 779 blobs, 0 credentials |
-| Permissive licensing | **BLOCKED** | `MIT OR Apache-2.0` declared, no root `LICENSE` |
-| Branch protection / rulesets | **BLOCKED** | Public repo, `rulesets: []` |
-| Repository contract check | **BLOCKED** | `benchmarks/check.py` exits non-zero |
+| Machine-path hygiene | **PASS** | 0 real `/Users/<user>` paths at `HEAD`; artefacts use the placeholder |
+| Permissive licensing | **PASS** | Root `LICENSE-MIT` + `LICENSE-APACHE`; `NOTICE` finalised (on `docs/license-and-public-hygiene`) |
+| Branch protection / rulesets | **BLOCKED (B1)** | Public repo, `rulesets: []`; owner action in GitHub Settings |
+| Repository contract check | **ADDRESSED (B3)** | `benchmarks/check.py` fix in **PR #15**; single known `knowledge/` link failure until it lands |
 
 ### Security Gates
 
@@ -145,23 +151,27 @@ Last green matrix on `develop@75751e9`:
 - **GitHub Actions billing/quota** — Actions cannot be relied on for required checks;
   the audit could not read `actions/permissions` unauthenticated (`401`). Resolve
   billing/plan state in GitHub Settings before enforcing required status checks.
-- **Public-readiness blockers** — no root `LICENSE`, no branch protection/rulesets
-  on a public repository, and a deterministic `benchmarks/check.py` failure. Details
-  and remediation checklist:
+- **Public-readiness blockers** — **B1** branch protection/rulesets is still absent on
+  a public repository (owner-only GitHub Settings action); **B3** is addressed by
+  **PR #15**. Licences and machine-path redactions are resolved on
+  `docs/license-and-public-hygiene`. Details and remediation checklist:
   [public-repository-readiness.md](docs/security/public-repository-readiness.md).
 
 ---
 
 ## 8. Quota-Aware Provider Routing
 
-_Last verified: 2026-12-13_
+_Last verified: 2026-12-14_
 
 | Provider / Models | Role | Quota (baseline) |
 | --- | --- | --- |
-| **Antigravity Claude** (`claude-opus-5-5`, `claude-sonnet-5-5`) | Primary development | **0% session / 50% weekly** |
+| **Antigravity Claude** (`claude-opus-5-5`, `claude-sonnet-5-5`) | Primary development — Stage L1 shell & L3 sandbox proof | **0% session / 50% weekly** |
 | **Codex** (`gpt-6.3-astra`) | Critical engineering, security, independent reviews | **0% session / 37% weekly** |
 | **Antigravity Gemini** (`gemini-4-neon`) | Selective architecture & lightweight coordination | **8% weekly, reserved** (conserved) |
-| **EVREN** (`evren/deepseek-v4.1-flash`) | Docs, GitHub progress tracking, Obsidian sync | — |
+| **EVREN** (`evren/deepseek-v4.1-flash`) | Stage L2 agent orchestration, docs, GitHub progress tracking, public-repo hygiene | — |
+
+**Current assignment:** L1 (PR #16) and L3 (PR #15) were delivered on Antigravity
+Claude; L2 (PR #19) runs on EVREN; independent review stays with Codex.
 
 **Disabled:** Claude Code CLI, GitHub Copilot, local models.
 

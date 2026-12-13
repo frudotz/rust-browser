@@ -1,6 +1,7 @@
 //! Standalone `rb-agent-daemon` binary supporting `--mcp-stdio` and `--socket <path>`.
 
 use std::io;
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
@@ -12,19 +13,14 @@ use rb_core::crypto::SecretToken;
 #[cfg(unix)]
 use rb_core::ipc::{AuthContext, Capability, bind_private_unix_socket, write_private_token_file};
 use rb_mcp_server::McpServer;
-
-fn find_sibling_worker() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.join("rb-parser-worker");
-    candidate.is_file().then_some(candidate)
-}
+use rb_parser_worker::sandbox::find_sibling_worker_binary;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--mcp-stdio") {
         let server = McpServer {
-            worker_bin: find_sibling_worker(),
+            worker_bin: find_sibling_worker_binary(),
             ..Default::default()
         };
         let stdin = io::stdin();
@@ -72,7 +68,7 @@ fn main() {
             ],
         );
         let state = Arc::new(
-            DaemonState::new(auth, parent.join("profiles"), find_sibling_worker())
+            DaemonState::new(auth, parent.join("profiles"), find_sibling_worker_binary())
                 .expect("failed to initialize daemon state"),
         );
 

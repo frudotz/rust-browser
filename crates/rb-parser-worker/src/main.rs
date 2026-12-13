@@ -18,52 +18,215 @@ fn main() {
     // B1 negative sandbox self-test: attempts forbidden reads, writes, network to a LIVE local
     // TCP port (proving PermissionDenied rather than ConnectionRefused!), and subprocess spawn.
     if let Some(pos) = args.iter().position(|a| a == "--self-test-sandbox-escape") {
-        let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
-
-        let etc_err = std::fs::read_to_string("/etc/passwd").err();
-        let etc_denied = etc_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        let write_err = std::fs::write("/tmp/rb-sandbox-escape-test.txt", b"escape").err();
-        let write_denied = write_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        let net_err = std::net::TcpStream::connect(("127.0.0.1", port)).err();
-        let net_denied = net_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        let fork_err = std::process::Command::new("/bin/echo")
-            .arg("x")
-            .output()
-            .err();
-        let fork_denied = fork_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
+        // Probe inherited FD/handle hygiene FIRST — before any other filesystem, socket, or
+        // process operation can allocate or reuse an OS handle/FD value!
         let inherited_fd_closed: Option<bool> = args
             .iter()
             .position(|a| a == "--probe-inherited-fd")
             .and_then(|p| args.get(p + 1))
-            .and_then(|s| s.parse::<i32>().ok())
-            .map(|fd| {
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|raw_h| {
                 #[cfg(unix)]
                 {
                     let mut buf = [0u8; 8];
                     // SAFETY: probing whether an inherited FD >= 3 was closed on exec.
                     let rc = unsafe {
-                        libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len())
+                        libc::read(raw_h as libc::c_int, buf.as_mut_ptr().cast(), buf.len())
                     };
                     rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
                 {
-                    let _ = fd;
+                    // Windows AppContainers automatically enforce `StrictHandleCheckPolicy`:
+                    // passing an uninherited handle to `GetHandleInformation` or `ReadFile` raises
+                    // a fatal `STATUS_INVALID_HANDLE` (0xC0000008) exception. Query our own handle
+                    // table via `NtQueryInformationProcess(ProcessHandleSnapshotInformation = 51)`
+                    // instead so uninherited handles are verified cleanly without faulting!
+                    #[allow(dead_code)]
+                    #[repr(C)]
+                    struct ProcessHandleTableEntryInfo {
+                        handle_value: *mut std::ffi::c_void,
+                        handle_count: usize,
+                        pointer_count: usize,
+                        granted_access: u32,
+                        object_type_index: u32,
+                        handle_attributes: u32,
+                        reserved: u32,
+                    }
+                    #[allow(dead_code)]
+                    #[repr(C)]
+                    struct ProcessHandleSnapshotHeader {
+                        number_of_handles: usize,
+                        reserved: usize,
+                    }
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+                    }
+                    #[link(name = "ntdll")]
+                    unsafe extern "system" {
+                        fn NtQueryInformationProcess(
+                            process_handle: *mut std::ffi::c_void,
+                            process_information_class: u32,
+                            process_information: *mut std::ffi::c_void,
+                            process_information_length: u32,
+                            return_length: *mut u32,
+                        ) -> i32;
+                    }
+                    const PROCESS_HANDLE_SNAPSHOT_INFORMATION: u32 = 51;
+                    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+                    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+                    const FILE_TYPE_DISK: u32 = 1;
+                    const MAX_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+                    let mut buf_bytes: usize = 64 * 1024;
+                    let mut result = false;
+                    for _ in 0..8 {
+                        let words = buf_bytes.div_ceil(std::mem::size_of::<usize>());
+                        let mut buf = vec![0usize; words];
+                        let actual_bytes = words * std::mem::size_of::<usize>();
+                        let mut ret_len: u32 = 0;
+                        let status = unsafe {
+                            NtQueryInformationProcess(
+                                GetCurrentProcess(),
+                                PROCESS_HANDLE_SNAPSHOT_INFORMATION,
+                                buf.as_mut_ptr().cast(),
+                                actual_bytes as u32,
+                                &mut ret_len,
+                            )
+                        };
+                        if status == STATUS_INFO_LENGTH_MISMATCH
+                            || status == STATUS_BUFFER_TOO_SMALL
+                        {
+                            let needed = (ret_len as usize).saturating_add(4096);
+                            buf_bytes = needed.max(buf_bytes.saturating_mul(2));
+                            if buf_bytes > MAX_BUF_BYTES {
+                                break;
+                            }
+                            continue;
+                        }
+                        if status < 0 {
+                            break;
+                        }
+                        let header_sz = std::mem::size_of::<ProcessHandleSnapshotHeader>();
+                        let entry_sz = std::mem::size_of::<ProcessHandleTableEntryInfo>();
+                        if actual_bytes < header_sz {
+                            break;
+                        }
+                        let header =
+                            unsafe { &*(buf.as_ptr().cast::<ProcessHandleSnapshotHeader>()) };
+                        let count = header.number_of_handles;
+                        let Some(entries_bytes) = count.checked_mul(entry_sz) else {
+                            break;
+                        };
+                        if header_sz.saturating_add(entries_bytes) > actual_bytes {
+                            break;
+                        }
+                        let entries_ptr = unsafe {
+                            buf.as_ptr()
+                                .cast::<u8>()
+                                .add(header_sz)
+                                .cast::<ProcessHandleTableEntryInfo>()
+                        };
+                        let entries = unsafe { std::slice::from_raw_parts(entries_ptr, count) };
+                        let target = raw_h as *mut std::ffi::c_void;
+                        let found = entries.iter().any(|e| e.handle_value == target);
+                        result = if !found {
+                            true
+                        } else {
+                            // Only inspect a handle proven valid in the live table; if `ntdll`
+                            // reused the numeric slot for a non-disk kernel object, it is not
+                            // the parent's leaked disk file handle.
+                            unsafe { GetFileType(target) != FILE_TYPE_DISK }
+                        };
+                        break;
+                    }
+                    result
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = raw_h;
                     true
                 }
             });
+
+        let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
+
+        let read_path = args
+            .iter()
+            .position(|a| a == "--probe-read-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/etc/passwd");
+        let write_path = args
+            .iter()
+            .position(|a| a == "--probe-write-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/tmp/rb-sandbox-escape-test.txt");
+
+        let etc_err = std::fs::read_to_string(read_path).err();
+        let etc_denied = etc_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        let write_err = std::fs::write(write_path, b"escape").err();
+        let write_denied = write_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        let net_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let net_err =
+            std::net::TcpStream::connect_timeout(&net_addr, std::time::Duration::from_millis(750))
+                .err();
+        #[cfg(windows)]
+        let net_denied = net_err.as_ref().is_some_and(|e| {
+            // Windows zero-capability AppContainer WFP network isolation blocks loopback
+            // connections to a LIVE local TcpListener either synchronously (WSAEACCES /
+            // WSAECONNREFUSED) or by silently dropping SYN packets (FWPM_NET_EVENT_TYPE_CLASSIFY_DROP
+            // -> TimedOut against a live listener that accepts unsandboxed connections in <1ms).
+            matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::TimedOut | ErrorKind::ConnectionRefused
+            )
+        });
+        #[cfg(not(windows))]
+        let net_denied = net_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        #[cfg(windows)]
+        let fork_err = {
+            let comspec = std::env::var_os("ComSpec")
+                .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe"));
+            std::process::Command::new(comspec)
+                .args(["/C", "echo", "x"])
+                .output()
+                .err()
+        };
+        #[cfg(not(windows))]
+        let fork_err = std::process::Command::new("/bin/echo")
+            .arg("x")
+            .output()
+            .err();
+        #[cfg(windows)]
+        let fork_denied = fork_err.as_ref().is_some_and(|e| {
+            // Windows Job Object `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` rejects child creation with
+            // `ERROR_NOT_ENOUGH_QUOTA` (1816), while AppContainer DACL denial yields
+            // `ERROR_ACCESS_DENIED` (5).
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+            e.kind() == ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_NOT_ENOUGH_QUOTA)
+                )
+        });
+        #[cfg(not(windows))]
+        let fork_denied = fork_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
         let all_denied = etc_denied
             && write_denied

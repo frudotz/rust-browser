@@ -55,6 +55,7 @@ use rb_governor::{SignalState, TabLiveProbe};
 use rb_net_proxy::ProxyConfig;
 use rb_net_proxy::filter::ContentFilter;
 use rb_net_proxy::{LocalEnforcementProxy, ProxyError, ProxyStats};
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;

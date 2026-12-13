@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(unix)]
 use rb_cdp::CdpPipeTransport;
 use rb_core::crypto::SecretToken;
 use rb_core::net_policy::NetworkPolicy;
@@ -249,8 +250,7 @@ impl AgentWorkflowOrchestrator {
             .handle()
             .verify_directory_identity()
             .map_err(|_| AgentWorkflowError::ProfileFailed)?;
-        let mut cdp_mode = CdpMode::Tier0Only;
-        if let Some(cdp) = cdp_pipe.as_ref() {
+        let cdp_mode = if let Some(cdp) = cdp_pipe.as_ref() {
             #[cfg(unix)]
             {
                 let mut transport = CdpPipeTransport::connect_ipc(&cdp.endpoint)
@@ -258,14 +258,16 @@ impl AgentWorkflowOrchestrator {
                 transport
                     .inspect_and_navigate(&fetch_url)
                     .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
-                cdp_mode = CdpMode::Pipe;
+                CdpMode::Pipe
             }
             #[cfg(not(unix))]
             {
                 let _ = cdp;
                 return Err(AgentWorkflowError::CdpPipeFailed);
             }
-        }
+        } else {
+            CdpMode::Tier0Only
+        };
         audit_events.push(WorkflowAuditEvent {
             stage: WorkflowAuditStage::ProfileCreated,
             allowed: true,

@@ -37,20 +37,112 @@ fn main() {
                 }
                 #[cfg(windows)]
                 {
+                    // Windows AppContainers automatically enforce `StrictHandleCheckPolicy`:
+                    // passing an uninherited handle to `GetHandleInformation` or `ReadFile` raises
+                    // a fatal `STATUS_INVALID_HANDLE` (0xC0000008) exception. Query our own handle
+                    // table via `NtQueryInformationProcess(ProcessHandleSnapshotInformation = 51)`
+                    // instead so uninherited handles are verified cleanly without faulting!
+                    #[allow(dead_code)]
+                    #[repr(C)]
+                    struct ProcessHandleTableEntryInfo {
+                        handle_value: *mut std::ffi::c_void,
+                        handle_count: usize,
+                        pointer_count: usize,
+                        granted_access: u32,
+                        object_type_index: u32,
+                        handle_attributes: u32,
+                        reserved: u32,
+                    }
+                    #[allow(dead_code)]
+                    #[repr(C)]
+                    struct ProcessHandleSnapshotHeader {
+                        number_of_handles: usize,
+                        reserved: usize,
+                    }
                     #[link(name = "kernel32")]
                     unsafe extern "system" {
-                        fn GetHandleInformation(
-                            h_object: *mut std::ffi::c_void,
-                            lpdw_flags: *mut u32,
-                        ) -> i32;
-                        fn GetLastError() -> u32;
+                        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
                     }
-                    const ERROR_INVALID_HANDLE: u32 = 6;
-                    let mut flags: u32 = 0;
-                    // SAFETY: querying whether a parent handle was blocked by HANDLE_LIST.
-                    let ok =
-                        unsafe { GetHandleInformation(raw_h as *mut std::ffi::c_void, &mut flags) };
-                    ok == 0 && unsafe { GetLastError() } == ERROR_INVALID_HANDLE
+                    #[link(name = "ntdll")]
+                    unsafe extern "system" {
+                        fn NtQueryInformationProcess(
+                            process_handle: *mut std::ffi::c_void,
+                            process_information_class: u32,
+                            process_information: *mut std::ffi::c_void,
+                            process_information_length: u32,
+                            return_length: *mut u32,
+                        ) -> i32;
+                    }
+                    const PROCESS_HANDLE_SNAPSHOT_INFORMATION: u32 = 51;
+                    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+                    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+                    const FILE_TYPE_DISK: u32 = 1;
+                    const MAX_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+                    let mut buf_bytes: usize = 64 * 1024;
+                    let mut result = false;
+                    for _ in 0..8 {
+                        let words = buf_bytes.div_ceil(std::mem::size_of::<usize>());
+                        let mut buf = vec![0usize; words];
+                        let actual_bytes = words * std::mem::size_of::<usize>();
+                        let mut ret_len: u32 = 0;
+                        let status = unsafe {
+                            NtQueryInformationProcess(
+                                GetCurrentProcess(),
+                                PROCESS_HANDLE_SNAPSHOT_INFORMATION,
+                                buf.as_mut_ptr().cast(),
+                                actual_bytes as u32,
+                                &mut ret_len,
+                            )
+                        };
+                        if status == STATUS_INFO_LENGTH_MISMATCH
+                            || status == STATUS_BUFFER_TOO_SMALL
+                        {
+                            let needed = (ret_len as usize).saturating_add(4096);
+                            buf_bytes = needed.max(buf_bytes.saturating_mul(2));
+                            if buf_bytes > MAX_BUF_BYTES {
+                                break;
+                            }
+                            continue;
+                        }
+                        if status < 0 {
+                            break;
+                        }
+                        let header_sz = std::mem::size_of::<ProcessHandleSnapshotHeader>();
+                        let entry_sz = std::mem::size_of::<ProcessHandleTableEntryInfo>();
+                        if actual_bytes < header_sz {
+                            break;
+                        }
+                        let header =
+                            unsafe { &*(buf.as_ptr().cast::<ProcessHandleSnapshotHeader>()) };
+                        let count = header.number_of_handles;
+                        let Some(entries_bytes) = count.checked_mul(entry_sz) else {
+                            break;
+                        };
+                        if header_sz.saturating_add(entries_bytes) > actual_bytes {
+                            break;
+                        }
+                        let entries_ptr = unsafe {
+                            buf.as_ptr()
+                                .cast::<u8>()
+                                .add(header_sz)
+                                .cast::<ProcessHandleTableEntryInfo>()
+                        };
+                        let entries = unsafe { std::slice::from_raw_parts(entries_ptr, count) };
+                        let target = raw_h as *mut std::ffi::c_void;
+                        let found = entries.iter().any(|e| e.handle_value == target);
+                        result = if !found {
+                            true
+                        } else {
+                            // Only inspect a handle proven valid in the live table; if `ntdll`
+                            // reused the numeric slot for a non-disk kernel object, it is not
+                            // the parent's leaked disk file handle.
+                            unsafe { GetFileType(target) != FILE_TYPE_DISK }
+                        };
+                        break;
+                    }
+                    result
                 }
                 #[cfg(not(any(unix, windows)))]
                 {

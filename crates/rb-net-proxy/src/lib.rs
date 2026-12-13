@@ -20,6 +20,7 @@
 //!   special-purpose ranges + `allowed_loopback_ports`) and dials strictly pre-validated pinned IPs.
 //! - Applies Class K-Filter content blocking (`adblock-rust`, MPL-2.0) before outbound dial.
 
+pub mod fetch;
 pub mod filter;
 
 use base64::Engine as _;

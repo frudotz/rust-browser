@@ -57,6 +57,13 @@ pub struct SemanticDocument {
     pub markdown: String,
     pub refs: Vec<InteractiveRef>,
     pub stats: ParseStats,
+    #[serde(default)]
+    pub policy_proof: ParsePolicyProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ParsePolicyProof {
+    pub os_sandbox: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +408,7 @@ pub fn parse_semantic(req: &ParseRequest) -> Result<SemanticDocument, ParseError
             elements_seen: st.elements_seen,
             redacted_sensitive_inputs: st.redacted_sensitive_inputs,
         },
+        policy_proof: ParsePolicyProof::default(),
     })
 }
 

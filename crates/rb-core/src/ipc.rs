@@ -54,6 +54,8 @@ pub fn validate_windows_pipe_name(pipe_name: &str) -> Result<(), IpcError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
     ParseSemantic,
+    ReaderSanitize,
+    WorkflowRun,
     GovernorRead,
     GovernorEvict,
     SessionManage,

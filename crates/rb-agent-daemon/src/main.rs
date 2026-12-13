@@ -73,6 +73,8 @@ fn main() {
             [
                 Capability::GovernorRead,
                 Capability::ParseSemantic,
+                Capability::ReaderSanitize,
+                Capability::WorkflowRun,
                 Capability::SessionManage,
             ],
         );
@@ -139,6 +141,8 @@ fn main() {
             [
                 Capability::GovernorRead,
                 Capability::ParseSemantic,
+                Capability::ReaderSanitize,
+                Capability::WorkflowRun,
                 Capability::SessionManage,
             ],
         );

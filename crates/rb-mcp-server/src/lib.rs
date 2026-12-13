@@ -9,9 +9,13 @@ use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
 use rb_core::SecurityInvariants;
+use rb_core::crypto::SecretToken;
 use rb_core::net_policy::{NetworkPolicy, canonical_host};
 use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
+use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
+use rb_net_proxy::fetch::{FetchError, MAX_AGENT_FETCH_TIMEOUT, fetch_html_via_proxy};
+use rb_parser_worker::MAX_INPUT_BYTES;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::reader::ReaderSanitizeRequest;
 use rb_parser_worker::sandbox::{run_sandboxed_parse, run_sandboxed_reader_sanitize};
@@ -64,6 +68,21 @@ impl McpServer {
                         "html": { "type": "string" }
                     },
                     "required": ["url", "html"]
+                }
+            },
+            {
+                "name": "rb_workflow_run",
+                "description": "Run bounded semantic extraction and B4 reader sanitization in mandatory OS-sandboxed workers using an isolated ephemeral profile.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target_url": { "type": "string" },
+                        "html": { "type": "string" },
+                        "profile_kind": { "type": "string", "enum": ["Ephemeral"] },
+                        "profile_path": { "type": "string" },
+                        "previous_hash": { "type": "string" }
+                    },
+                    "required": ["target_url"]
                 }
             },
             {
@@ -239,6 +258,7 @@ impl McpServer {
                     Err(e) => (true, json!({ "error": e.to_string() })),
                 }
             }
+            "rb_workflow_run" => self.dispatch_workflow(args),
             "rb_governor_evaluate" => {
                 let pressure = match args.get("pressure").and_then(Value::as_str) {
                     Some("Warn") => MemoryPressure::Warn,
@@ -256,7 +276,159 @@ impl McpServer {
                 let plan = self.governor.evaluate(&tabs, pressure);
                 (false, serde_json::to_value(plan).unwrap())
             }
+
             _ => (true, json!({ "error": format!("unknown tool `{name}`") })),
+        }
+    }
+
+    fn dispatch_workflow(&self, args: &Value) -> (bool, Value) {
+        let Some(url) = args.get("target_url").and_then(Value::as_str) else {
+            return (true, json!({ "error": "invalid_request" }));
+        };
+        let supplied_html = args.get("html").and_then(Value::as_str);
+        if args
+            .get("profile_kind")
+            .is_some_and(|kind| kind != "Ephemeral")
+            || args.get("profile_path").is_some()
+            || args.get("html").is_some_and(|html| !html.is_string())
+            || supplied_html.is_some_and(|html| html.len() > MAX_INPUT_BYTES)
+        {
+            return (true, json!({ "error": "invalid_request" }));
+        }
+        let Ok(parsed_url) = self.net_policy.validate_url_syntax(url) else {
+            return (true, json!({ "error": "policy_rejected" }));
+        };
+        let Some(worker_bin) = self.worker_bin.as_ref() else {
+            return (true, json!({ "error": "sandbox_unavailable" }));
+        };
+        let Ok(token) = SecretToken::generate() else {
+            return (true, json!({ "error": "profile_failed" }));
+        };
+        let root = std::env::temp_dir().join(format!("rb-mcp-workflow-{}", &token.as_str()[..24]));
+        let manager = match ProfileManager::new(&root) {
+            Ok(manager) => manager,
+            Err(_) => return (true, json!({ "error": "profile_failed" })),
+        };
+        let profile_token = match SecretToken::generate() {
+            Ok(token) => token,
+            Err(_) => {
+                let _ = std::fs::remove_dir(&root);
+                return (true, json!({ "error": "profile_failed" }));
+            }
+        };
+        let handle = match manager.open_or_create(
+            ProfileKind::Ephemeral,
+            &format!("wf-{}", &profile_token.as_str()[..24]),
+        ) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = std::fs::remove_dir(&root);
+                return (true, json!({ "error": "profile_failed" }));
+            }
+        };
+        if handle.verify_directory_identity().is_err() {
+            let _ = manager.destroy_ephemeral(&handle);
+            let _ = std::fs::remove_dir(&root);
+            return (true, json!({ "error": "profile_failed" }));
+        }
+
+        let source_url = self.net_policy.sanitize_url_for_log(parsed_url.as_str());
+        let result = (|| -> Result<Value, &'static str> {
+            let (html, fetched) = match supplied_html {
+                Some(html) => (html.to_string(), false),
+                None => (
+                    fetch_html_via_proxy(
+                        parsed_url.as_str(),
+                        &self.net_policy,
+                        MAX_INPUT_BYTES,
+                        MAX_AGENT_FETCH_TIMEOUT,
+                    )
+                    .map_err(|error| match error {
+                        FetchError::PolicyRejected => "policy_rejected",
+                        FetchError::TooLarge => "response_too_large",
+                        _ => "fetch_failed",
+                    })?,
+                    true,
+                ),
+            };
+            if html.len() > MAX_INPUT_BYTES {
+                return Err("response_too_large");
+            }
+            let parse_req = ParseRequest {
+                url: source_url.clone(),
+                html: html.clone(),
+                previous_hash: args
+                    .get("previous_hash")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            let reader_req = ReaderSanitizeRequest {
+                url: source_url,
+                html: html.clone(),
+            };
+            let semantic = run_sandboxed_parse(worker_bin, &parse_req)
+                .map_err(|_| "sandbox_execution_failed")?;
+            if semantic.policy_proof.os_sandbox.is_none() {
+                return Err("sandbox_execution_failed");
+            }
+            let reader = run_sandboxed_reader_sanitize(worker_bin, &reader_req)
+                .map_err(|_| "sandbox_execution_failed")?;
+            if reader.policy_proof.os_sandbox.is_none() {
+                return Err("sandbox_execution_failed");
+            }
+            let semantic_json_bytes = serde_json::to_vec(&semantic)
+                .map_err(|_| "sandbox_execution_failed")?
+                .len();
+            let sanitized_reader_bytes = reader.sanitized_html.len();
+            let raw_html_bytes = html.len();
+            let compression_ratio = if raw_html_bytes == 0 {
+                0.0
+            } else {
+                semantic_json_bytes.saturating_add(sanitized_reader_bytes) as f64
+                    / raw_html_bytes as f64
+            };
+            let mut audit_events = vec![
+                json!({ "stage": "request_validated", "allowed": true, "category": "ok" }),
+                json!({ "stage": "profile_created", "allowed": true, "category": "ok" }),
+            ];
+            if fetched {
+                audit_events
+                    .push(json!({ "stage": "fetch_completed", "allowed": true, "category": "ok" }));
+            }
+            audit_events
+                .push(json!({ "stage": "semantic_extraction", "allowed": true, "category": "ok" }));
+            audit_events
+                .push(json!({ "stage": "reader_sanitization", "allowed": true, "category": "ok" }));
+            Ok(json!({
+                "semantic": semantic,
+                "reader": reader,
+                "cdp_mode": "tier0_only",
+                "metrics": {
+                    "raw_html_bytes": raw_html_bytes,
+                    "semantic_json_bytes": semantic_json_bytes,
+                    "sanitized_reader_bytes": sanitized_reader_bytes,
+                    "compression_ratio": compression_ratio
+                },
+                "audit_events": audit_events
+            }))
+        })();
+        let profile_cleanup = manager.destroy_ephemeral(&handle);
+        let root_cleanup = std::fs::remove_dir(&root);
+        match (result, profile_cleanup, root_cleanup) {
+            (Ok(mut output), Ok(()), Ok(())) => {
+                output["profile_cleanup_completed"] = Value::Bool(true);
+                output["audit_events"]
+                    .as_array_mut()
+                    .expect("audit events are an array")
+                    .push(json!({
+                        "stage": "profile_cleanup",
+                        "allowed": true,
+                        "category": "ok"
+                    }));
+                (false, output)
+            }
+            (_, Err(_), _) | (_, _, Err(_)) => (true, json!({ "error": "cleanup_failed" })),
+            (Err(category), Ok(()), Ok(())) => (true, json!({ "error": category })),
         }
     }
 
@@ -353,5 +525,57 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(no_reader_worker["result"]["isError"], true);
+    }
+
+    #[test]
+    fn workflow_tool_is_listed_and_round_trips_stable_fail_closed_categories() {
+        let server = McpServer::default();
+        let tools = McpServer::tool_definitions();
+        assert!(
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "rb_workflow_run")
+        );
+
+        let missing_worker = server
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{
+                    "name":"rb_workflow_run",
+                    "arguments":{
+                        "target_url":"https://example.com/",
+                        "html":"<p>hello</p>",
+                        "profile_kind":"Ephemeral"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(missing_worker["result"]["isError"], true);
+        let body: Value = serde_json::from_str(
+            missing_worker["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "sandbox_unavailable");
+
+        let rejected = server
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{
+                    "name":"rb_workflow_run",
+                    "arguments":{
+                        "target_url":"file:///etc/passwd",
+                        "html":"<p>blocked</p>"
+                    }
+                }
+            }))
+            .unwrap();
+        let body: Value =
+            serde_json::from_str(rejected["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["error"], "policy_rejected");
     }
 }

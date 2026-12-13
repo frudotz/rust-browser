@@ -39,9 +39,12 @@ use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
 use rb_core::win_ipc::{BoundPrivateNamedPipe, WindowsNamedPipeStream, bind_private_named_pipe};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_parser_worker::ParseRequest;
-use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_parser_worker::reader::ReaderSanitizeRequest;
+use rb_parser_worker::sandbox::{run_sandboxed_parse, run_sandboxed_reader_sanitize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub mod workflow;
 
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -53,6 +56,8 @@ pub enum AuditMethod {
     GovernorEvaluate,
     GovernorApplyBackpressure,
     ParseSemantic,
+    ReaderSanitize,
+    WorkflowRun,
     SessionCreate,
     SessionClose,
     Unknown,
@@ -95,6 +100,7 @@ pub struct DaemonState {
     pub net_policy: NetworkPolicy,
     pub auth_policy: ExternalAuthPolicy,
     pub worker_bin: Option<PathBuf>,
+    pub workflow: workflow::AgentWorkflowOrchestrator,
     pub admission_backpressure: AtomicBool,
     pub active_sessions: Mutex<BTreeMap<String, ProfileHandle>>,
     pub audit_log: Mutex<VecDeque<AuditEntry>>,
@@ -118,9 +124,14 @@ impl DaemonState {
         profile_root: impl AsRef<Path>,
         worker_bin: Option<PathBuf>,
     ) -> Result<Self, rb_core::profile::ProfileError> {
+        let profile_root = profile_root.as_ref();
         Ok(Self {
             auth,
             profiles: ProfileManager::new(profile_root)?,
+            workflow: workflow::AgentWorkflowOrchestrator::new(
+                profile_root.parent().unwrap_or(profile_root),
+                worker_bin.clone(),
+            )?,
             governor: ResourceGovernor::new(GovernorConfig::default()),
             net_policy: NetworkPolicy::default(),
             auth_policy: ExternalAuthPolicy::default(),
@@ -147,6 +158,11 @@ impl DaemonState {
                 Some(Capability::GovernorEvict),
             ),
             "parse.semantic" => (AuditMethod::ParseSemantic, Some(Capability::ParseSemantic)),
+            "reader.sanitize" => (
+                AuditMethod::ReaderSanitize,
+                Some(Capability::ReaderSanitize),
+            ),
+            "workflow.run" => (AuditMethod::WorkflowRun, Some(Capability::WorkflowRun)),
             "session.create" => (AuditMethod::SessionCreate, Some(Capability::SessionManage)),
             "session.close" => (AuditMethod::SessionClose, Some(Capability::SessionManage)),
             _ => (AuditMethod::Unknown, None),
@@ -297,6 +313,65 @@ impl DaemonState {
                     let doc = run_sandboxed_parse(bin, &req)
                         .map_err(|e| (AuditReason::ExecutionError, e.to_string()))?;
                     Ok(serde_json::to_value(doc).unwrap())
+                }
+                AuditMethod::ReaderSanitize => {
+                    let Some(ref bin) = self.worker_bin else {
+                        return Err((
+                            AuditReason::SandboxUnavailable,
+                            "sandboxed reader worker unavailable".into(),
+                        ));
+                    };
+                    let req: ReaderSanitizeRequest = serde_json::from_value(env.params.clone())
+                        .map_err(|_| {
+                            (AuditReason::InvalidRequest, "invalid reader request".into())
+                        })?;
+                    if req.html.len() > rb_parser_worker::MAX_INPUT_BYTES {
+                        return Err((
+                            AuditReason::InvalidRequest,
+                            "reader input exceeds allowed size".into(),
+                        ));
+                    }
+                    self.net_policy
+                        .validate_url_syntax(&req.url)
+                        .map_err(|_| (AuditReason::PolicyRejected, "reader URL rejected".into()))?;
+                    let doc = run_sandboxed_reader_sanitize(bin, &req).map_err(|_| {
+                        (
+                            AuditReason::ExecutionError,
+                            "sandboxed reader execution failed".into(),
+                        )
+                    })?;
+                    if doc.policy_proof.os_sandbox.is_none() {
+                        return Err((
+                            AuditReason::ExecutionError,
+                            "reader worker sandbox proof missing".into(),
+                        ));
+                    }
+                    Ok(serde_json::to_value(doc).unwrap())
+                }
+                AuditMethod::WorkflowRun => {
+                    let req: workflow::AgentWorkflowRequest =
+                        serde_json::from_value(env.params.clone()).map_err(|_| {
+                            (
+                                AuditReason::InvalidRequest,
+                                "invalid workflow request".into(),
+                            )
+                        })?;
+                    let result = self.workflow.run(req).map_err(|e| {
+                        let reason = match e {
+                            workflow::AgentWorkflowError::InvalidRequest => {
+                                AuditReason::InvalidRequest
+                            }
+                            workflow::AgentWorkflowError::PolicyRejected => {
+                                AuditReason::PolicyRejected
+                            }
+                            workflow::AgentWorkflowError::SandboxUnavailable => {
+                                AuditReason::SandboxUnavailable
+                            }
+                            _ => AuditReason::ExecutionError,
+                        };
+                        (reason, e.category().to_string())
+                    })?;
+                    Ok(serde_json::to_value(result).unwrap())
                 }
                 AuditMethod::SessionCreate => {
                     if self.admission_backpressure.load(Ordering::Relaxed) {

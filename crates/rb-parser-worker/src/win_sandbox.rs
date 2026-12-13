@@ -210,6 +210,20 @@ struct SidAndAttributes {
 }
 
 #[repr(C)]
+struct ByHandleFileInformation {
+    dw_file_attributes: Dword,
+    ft_creation_time: [Dword; 2],
+    ft_last_access_time: [Dword; 2],
+    ft_last_write_time: [Dword; 2],
+    dw_volume_serial_number: Dword,
+    n_file_size_high: Dword,
+    n_file_size_low: Dword,
+    n_number_of_links: Dword,
+    n_file_index_high: Dword,
+    n_file_index_low: Dword,
+}
+
+#[repr(C)]
 struct TokenUser {
     user: SidAndAttributes,
 }
@@ -333,6 +347,10 @@ unsafe extern "system" {
     fn ResumeThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+    fn GetFileInformationByHandle(
+        h_file: Handle,
+        lp_file_information: *mut ByHandleFileInformation,
+    ) -> Bool;
     fn CancelSynchronousIo(h_thread: Handle) -> Bool;
     fn ReadFile(
         h_file: Handle,
@@ -797,9 +815,30 @@ fn stage_protected_appcontainer_image(
     ];
     apply_protected_dacl(dst.as_raw_handle(), &file_eas)?;
 
-    // Open a read-only pinning handle BEFORE closing `dst` (with share_mode = FILE_SHARE_READ,
-    // denying FILE_SHARE_WRITE and FILE_SHARE_DELETE) so no concurrent process can overwrite,
-    // rename, or delete `staged_exe` between ACL application and `CreateProcessW`!
+    // Capture exact NTFS file identity `(volume, file_index, size)` BEFORE closing the write
+    // handle, then reopen a read-only pinning handle (`share_mode = FILE_SHARE_READ`, denying
+    // concurrent writes and deletion) and verify identical volume/index/size + single link!
+    let query_file_id =
+        |h: Handle| -> Result<(Dword, Dword, Dword, Dword, Dword, Dword), SandboxError> {
+            let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+                return Err(SandboxError::Launch(format!(
+                    "GetFileInformationByHandle on staged worker failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok((
+                info.dw_volume_serial_number,
+                info.n_file_index_high,
+                info.n_file_index_low,
+                info.n_file_size_high,
+                info.n_file_size_low,
+                info.n_number_of_links,
+            ))
+        };
+    let expected_id = query_file_id(dst.as_raw_handle())?;
+    drop(dst);
+
     let pin_handle = OpenOptions::new()
         .read(true)
         .access_mode(GENERIC_READ)
@@ -807,9 +846,12 @@ fn stage_protected_appcontainer_image(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&staged_exe)
         .map_err(|e| SandboxError::Launch(e.to_string()))?;
-    // Drop write handle now that `pin_handle` holds the exclusive non-write/non-delete lock;
-    // `CreateProcessW` maps the image with read+execute sharing.
-    drop(dst);
+    let pinned_id = query_file_id(pin_handle.as_raw_handle())?;
+    if pinned_id != expected_id || pinned_id.5 != 1 {
+        return Err(SandboxError::Launch(
+            "staged worker file identity changed before launch".into(),
+        ));
+    }
 
     Ok((dir_guard, staged_exe, pin_handle))
 }

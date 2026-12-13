@@ -1,34 +1,42 @@
-//! Windows OS kernel sandbox for `rb-parser-worker` (`AppContainer` + `Job Object` +
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+//! Windows OS kernel sandbox for `rb-parser-worker` (ephemeral zero-capability `AppContainer` +
+//! hardened `Job Object` + strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
 //!
 //! Guarantees:
-//! - **Zero-Capability AppContainer** (`CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`
-//!   with `CapabilityCount = 0`): kernel denies outbound/inbound TCP/UDP sockets (`WSAEACCES`),
-//!   arbitrary host filesystem reads, and filesystem writes (`ERROR_ACCESS_DENIED`).
-//! - **Strict Handle Hygiene** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): kernel duplicates ONLY the
-//!   explicit child `[stdin, stdout, stderr]` handles; any leaked parent inheritable handle is
-//!   strictly blocked from crossing into the worker.
-//! - **Job Object Containment** (assigned while `CREATE_SUSPENDED` prior to `ResumeThread`):
-//!   `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` (forbids subprocess spawning),
-//!   `JOB_OBJECT_LIMIT_PROCESS_MEMORY = 512 MiB`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
-//!   `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`, and `JOB_OBJECT_UILIMIT_ALL`.
-//! - **Empty Environment & Read-Only Staged Image**: clears environment (`\0\0`) and grants
-//!   `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` ONLY to the exact AppContainer SID on an ephemeral
-//!   staged copy of the canonical worker binary (never mutates the original binary's ACL).
-//! - **Unified Wall-Clock Deadline & Output Cap**: non-blocking `PeekNamedPipe` + `ReadFile` +
-//!   `WaitForSingleObject` loop kills the entire job tree via `TerminateJobObject` on timeout or
-//!   output overflow.
+//! - **Ephemeral Zero-Capability AppContainer** (`CreateAppContainerProfile` with unique per-run
+//!   profile name and `CapabilityCount = 0`, deleted on exit via `DeleteAppContainerProfile`):
+//!   kernel blocks outbound/inbound TCP/UDP sockets (`WSAEACCES`), host filesystem reads/writes
+//!   outside the isolated ephemeral AppContainer package state (`ERROR_ACCESS_DENIED`), and leaves
+//!   zero cross-invocation persistent state.
+//! - **Protected Staging & Pinned Image Identity**: creates a per-run staging directory with a
+//!   protected DACL (`PROTECTED_DACL_SECURITY_INFORMATION`, zero inherited ACEs from `%TEMP%`),
+//!   stages the worker executable with `FILE_SHARE_READ`-only sharing and a protected DACL granting
+//!   `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` solely to the ephemeral AppContainer SID (and
+//!   `GENERIC_ALL` solely to the current user SID), and holds a read-only pinning handle (`share_mode
+//!   = FILE_SHARE_READ`, no write/delete) across `CreateProcessW`.
+//! - **Strict Handle Hygiene (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`)**: entire lifetime of child-side
+//!   inheritable pipe handles is guarded by `rb_core::acquire_spawn_fd_lock()`, and the kernel
+//!   duplicates ONLY `[child_stdin, child_stdout, child_stderr]` into the worker.
+//! - **Nested-Safe Job Object Containment** (assigned while `CREATE_SUSPENDED` prior to `ResumeThread`):
+//!   mandatory `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1`, `JOB_OBJECT_LIMIT_PROCESS_MEMORY = 512 MiB`,
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`
+//!   (compatible with both standalone and nested job hosts such as Cargo); additionally enforces
+//!   `JOB_OBJECT_UILIMIT_ALL` whenever not already nested inside a parent job (AppContainer itself
+//!   enforces UIPI/desktop isolation in all cases).
+//! - **Unified Wall-Clock Deadline & Cancellable I/O**: `WaitForSingleObject` + `mpsc::recv_timeout`
+//!   govern both execution and pipe I/O; on timeout or output overflow, `TerminateJobObject` +
+//!   `CancelSynchronousIo` immediately abort blocked pipe operations and cleanly join both I/O threads.
 
 use crate::sandbox::SandboxError;
 use rb_core::crypto::SecretToken;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,11 +54,13 @@ const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
 const CREATE_NO_WINDOW: Dword = 0x0800_0000;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
-const HRESULT_ERROR_ALREADY_EXISTS: Hresult = 0x8007_00B7u32 as Hresult;
 const ERROR_BROKEN_PIPE: Dword = 109;
 const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+const ERROR_ACCESS_DENIED: Dword = 5;
 const WAIT_OBJECT_0: Dword = 0;
 
+const GENERIC_ALL: Dword = 0x1000_0000;
+const GENERIC_READ: Dword = 0x8000_0000;
 const GENERIC_WRITE: Dword = 0x4000_0000;
 const READ_CONTROL: Dword = 0x0002_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
@@ -58,15 +68,21 @@ const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
 const OPEN_EXISTING: Dword = 3;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 
 const SE_FILE_OBJECT: Dword = 1;
 const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const FILE_GENERIC_READ_EXECUTE: Dword = 0x0012_00A9; // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
 const GRANT_ACCESS: Dword = 1;
 const NO_INHERITANCE: Dword = 0;
 const NO_MULTIPLE_TRUSTEE: Dword = 0;
 const TRUSTEE_IS_SID: Dword = 0;
 const TRUSTEE_IS_UNKNOWN: Dword = 0;
+
+const TOKEN_QUERY: Dword = 0x0008;
+const TOKEN_INFORMATION_CLASS_USER: Dword = 1;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: Dword = 4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: Dword = 9;
@@ -77,10 +93,9 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
 const JOB_OBJECT_UILIMIT_ALL: Dword = 0x0000_00FF;
 const WORKER_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 
-const APPCONTAINER_NAME: &str = "RustBrowser.ParserWorker.Sandbox.v1";
 const APPCONTAINER_DISPLAY_NAME: &str = "RustBrowser Parser Worker Sandbox";
 const APPCONTAINER_DESCRIPTION: &str =
-    "Zero-capability AppContainer isolating rb-parser-worker HTML5 parsing";
+    "Ephemeral zero-capability AppContainer isolating rb-parser-worker HTML5 parsing";
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -188,6 +203,17 @@ struct ExplicitAccessW {
     trustee: TrusteeW,
 }
 
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: Dword,
+}
+
+#[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
+}
+
 #[link(name = "userenv")]
 unsafe extern "system" {
     fn CreateAppContainerProfile(
@@ -199,26 +225,26 @@ unsafe extern "system" {
         pp_sid_app_container_sid: *mut *mut c_void,
     ) -> Hresult;
 
-    fn DeriveAppContainerSidFromAppContainerName(
-        psz_app_container_name: *const u16,
-        ppsid_app_container_sid: *mut *mut c_void,
-    ) -> Hresult;
+    fn DeleteAppContainerProfile(psz_app_container_name: *const u16) -> Hresult;
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
 
-    fn GetSecurityInfo(
-        handle: Handle,
-        object_type: Dword,
-        security_info: Dword,
-        ppsid_owner: *mut *mut c_void,
-        ppsid_group: *mut *mut c_void,
-        pp_dacl: *mut *mut c_void,
-        pp_sacl: *mut *mut c_void,
-        pp_security_descriptor: *mut *mut c_void,
-    ) -> Dword;
+    fn OpenProcessToken(
+        process_handle: Handle,
+        desired_access: Dword,
+        token_handle: *mut Handle,
+    ) -> Bool;
+
+    fn GetTokenInformation(
+        token_handle: Handle,
+        token_information_class: Dword,
+        token_information: *mut c_void,
+        token_information_length: Dword,
+        return_length: *mut Dword,
+    ) -> Bool;
 
     fn SetEntriesInAclW(
         c_count_of_explicit_entries: Dword,
@@ -241,8 +267,12 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> Dword;
+    fn GetCurrentProcess() -> Handle;
     fn CloseHandle(h_object: Handle) -> Bool;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: Dword) -> Dword;
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: Dword) -> Dword;
+    fn IsProcessInJob(process_handle: Handle, job_handle: Handle, result: *mut Bool) -> Bool;
     fn CreatePipe(
         h_read_pipe: *mut Handle,
         h_write_pipe: *mut Handle,
@@ -303,14 +333,7 @@ unsafe extern "system" {
     fn ResumeThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
-    fn PeekNamedPipe(
-        h_named_pipe: Handle,
-        lp_buffer: *mut c_void,
-        n_buffer_size: Dword,
-        lp_bytes_read: *mut Dword,
-        lp_total_bytes_avail: *mut Dword,
-        lp_bytes_left_this_message: *mut Dword,
-    ) -> Bool;
+    fn CancelSynchronousIo(h_thread: Handle) -> Bool;
     fn ReadFile(
         h_file: Handle,
         lp_buffer: *mut c_void,
@@ -318,14 +341,29 @@ unsafe extern "system" {
         lp_number_of_bytes_read: *mut Dword,
         lp_overlapped: *mut c_void,
     ) -> Bool;
+    fn WriteFile(
+        h_file: Handle,
+        lp_buffer: *const c_void,
+        n_number_of_bytes_to_write: Dword,
+        lp_number_of_bytes_written: *mut Dword,
+        lp_overlapped: *mut c_void,
+    ) -> Bool;
 }
 
-struct OwnedSid(*mut c_void);
-impl Drop for OwnedSid {
+struct OwnedAppContainerProfile {
+    name_w: Vec<u16>,
+    sid: *mut c_void,
+}
+
+impl Drop for OwnedAppContainerProfile {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `OwnedSid` exclusively owns the SID allocated by userenv.
-            unsafe { FreeSid(self.0) };
+        // Delete ephemeral AppContainer profile folder & registry state so zero cross-invocation
+        // persistent state remains (M3), then free the userenv SID via FreeSid.
+        unsafe {
+            let _ = DeleteAppContainerProfile(self.name_w.as_ptr());
+            if !self.sid.is_null() {
+                FreeSid(self.sid);
+            }
         }
     }
 }
@@ -334,13 +372,15 @@ struct OwnedLocalAlloc(*mut c_void);
 impl Drop for OwnedLocalAlloc {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `OwnedLocalAlloc` exclusively owns a LocalAlloc buffer (SD or ACL).
             unsafe { LocalFree(self.0) };
         }
     }
 }
 
 struct OwnedWinHandle(Handle);
+// SAFETY: Win32 kernel pipe/file/job/process handles are safe to transfer across threads.
+unsafe impl Send for OwnedWinHandle {}
+
 impl OwnedWinHandle {
     fn new(h: Handle) -> Result<Self, SandboxError> {
         if h.is_null() || h == INVALID_HANDLE_VALUE {
@@ -353,6 +393,7 @@ impl OwnedWinHandle {
         self.0
     }
 }
+
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -361,8 +402,9 @@ impl Drop for OwnedWinHandle {
     }
 }
 
+/// Pointer-aligned (`Vec<usize>`) storage for `PROC_THREAD_ATTRIBUTE_LIST` (M4).
 struct ProcThreadAttrList {
-    buf: Vec<u8>,
+    words: Vec<usize>,
 }
 
 impl ProcThreadAttrList {
@@ -378,9 +420,16 @@ impl ProcThreadAttrList {
                 )));
             }
         }
-        let mut buf = vec![0u8; size];
+        let word_count = size.div_ceil(std::mem::size_of::<usize>());
+        let mut words = vec![0usize; word_count];
+        let mut actual_size = word_count * std::mem::size_of::<usize>();
         let ok = unsafe {
-            InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), attr_count, 0, &mut size)
+            InitializeProcThreadAttributeList(
+                words.as_mut_ptr().cast(),
+                attr_count,
+                0,
+                &mut actual_size,
+            )
         };
         if ok == 0 {
             return Err(SandboxError::Launch(format!(
@@ -388,17 +437,17 @@ impl ProcThreadAttrList {
                 io::Error::last_os_error()
             )));
         }
-        Ok(Self { buf })
+        Ok(Self { words })
     }
 
     fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.buf.as_mut_ptr().cast()
+        self.words.as_mut_ptr().cast()
     }
 }
 
 impl Drop for ProcThreadAttrList {
     fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.buf.as_mut_ptr().cast()) };
+        unsafe { DeleteProcThreadAttributeList(self.words.as_mut_ptr().cast()) };
     }
 }
 
@@ -414,12 +463,18 @@ struct WinJobGuard {
     process: OwnedWinHandle,
 }
 
+impl WinJobGuard {
+    fn terminate_and_wait(&self) {
+        unsafe {
+            let _ = TerminateJobObject(self.job.raw(), 1);
+            let _ = WaitForSingleObject(self.process.raw(), 2000);
+        }
+    }
+}
+
 impl Drop for WinJobGuard {
     fn drop(&mut self) {
-        unsafe {
-            TerminateJobObject(self.job.raw(), 1);
-            WaitForSingleObject(self.process.raw(), 2000);
-        }
+        self.terminate_and_wait();
     }
 }
 
@@ -442,6 +497,58 @@ fn path_to_wide_null(p: &Path) -> Result<Vec<u16>, SandboxError> {
     let mut out = v;
     out.push(0);
     Ok(out)
+}
+
+/// Resolve the real OS Windows and System32 directories via Win32 APIs (never hardcoding C:\Windows).
+fn query_windows_system_dirs() -> Result<(String, String), SandboxError> {
+    let mut win_buf = vec![0u16; 32768];
+    let n_win = unsafe { GetSystemWindowsDirectoryW(win_buf.as_mut_ptr(), win_buf.len() as Dword) };
+    if n_win == 0 || (n_win as usize) >= win_buf.len() {
+        return Err(SandboxError::Launch(format!(
+            "GetSystemWindowsDirectoryW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let win_dir = String::from_utf16(&win_buf[..n_win as usize])
+        .map_err(|_| SandboxError::Launch("non-UTF16 Windows directory".into()))?;
+
+    let mut sys_buf = vec![0u16; 32768];
+    let n_sys = unsafe { GetSystemDirectoryW(sys_buf.as_mut_ptr(), sys_buf.len() as Dword) };
+    if n_sys == 0 || (n_sys as usize) >= sys_buf.len() {
+        return Err(SandboxError::Launch(format!(
+            "GetSystemDirectoryW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let sys_dir = String::from_utf16(&sys_buf[..n_sys as usize])
+        .map_err(|_| SandboxError::Launch("non-UTF16 System32 directory".into()))?;
+
+    Ok((win_dir, sys_dir))
+}
+
+/// Build a minimal, deterministic, zero-secret Unicode environment block containing ONLY
+/// OS-required system variables (`SystemDrive`, `SystemRoot`, `WINDIR`, `PATH=<System32>`)
+/// so `CreateProcessW(AppContainer)` succeeds without inheriting any user/secret variables (C1).
+fn build_minimal_appcontainer_env(win_dir: &str, sys_dir: &str) -> Result<Vec<u16>, SandboxError> {
+    let sys_drive = win_dir.get(..2).unwrap_or("C:");
+    let entries = [
+        format!("PATH={sys_dir}"),
+        format!("SystemDrive={sys_drive}"),
+        format!("SystemRoot={win_dir}"),
+        format!("WINDIR={win_dir}"),
+    ];
+    let mut block = Vec::new();
+    for entry in entries {
+        if entry.contains('\0') {
+            return Err(SandboxError::Launch(
+                "NUL byte in Windows environment entry".into(),
+            ));
+        }
+        block.extend(std::ffi::OsStr::new(&entry).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
 }
 
 /// Microsoft C/C++ command-line argument quoting for `CreateProcessW`.
@@ -485,8 +592,59 @@ fn quote_windows_arg(arg: &str) -> Result<String, SandboxError> {
     Ok(out)
 }
 
-fn ensure_appcontainer_sid() -> Result<OwnedSid, SandboxError> {
-    let name_w = to_wide_null(APPCONTAINER_NAME)?;
+/// Query the current process user SID (`TokenUser`) for protected DACL construction.
+fn current_user_token_buffer() -> Result<Vec<usize>, SandboxError> {
+    let mut raw_tok: Handle = ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_tok) };
+    if ok == 0 {
+        return Err(SandboxError::Launch(format!(
+            "OpenProcessToken failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let tok = OwnedWinHandle::new(raw_tok)?;
+    let mut needed: Dword = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            tok.raw(),
+            TOKEN_INFORMATION_CLASS_USER,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed == 0 {
+        return Err(SandboxError::Launch(format!(
+            "GetTokenInformation(TokenUser) size query failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let mut actual: Dword = 0;
+    let ok2 = unsafe {
+        GetTokenInformation(
+            tok.raw(),
+            TOKEN_INFORMATION_CLASS_USER,
+            buf.as_mut_ptr().cast(),
+            (words * std::mem::size_of::<usize>()) as Dword,
+            &mut actual,
+        )
+    };
+    if ok2 == 0 {
+        return Err(SandboxError::Launch(format!(
+            "GetTokenInformation(TokenUser) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(buf)
+}
+
+fn create_ephemeral_appcontainer_profile() -> Result<OwnedAppContainerProfile, SandboxError> {
+    let token = SecretToken::generate().map_err(|e| SandboxError::Launch(e.to_string()))?;
+    // Max AppContainer profile name length is 64 chars; 25 + 16 = 41 chars.
+    let name = format!("RustBrowser.ParserWorker.{}", &token.as_str()[..16]);
+    let name_w = to_wide_null(&name)?;
     let display_w = to_wide_null(APPCONTAINER_DISPLAY_NAME)?;
     let desc_w = to_wide_null(APPCONTAINER_DESCRIPTION)?;
     let mut sid: *mut c_void = ptr::null_mut();
@@ -501,73 +659,87 @@ fn ensure_appcontainer_sid() -> Result<OwnedSid, SandboxError> {
             &mut sid,
         )
     };
-    if hr == 0 && !sid.is_null() {
-        return Ok(OwnedSid(sid));
-    }
-    if hr == HRESULT_ERROR_ALREADY_EXISTS {
-        let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid) };
-        if hr2 == 0 && !sid.is_null() {
-            return Ok(OwnedSid(sid));
-        }
+    if hr != 0 || sid.is_null() {
         return Err(SandboxError::Launch(format!(
-            "DeriveAppContainerSidFromAppContainerName failed (hr=0x{:08x})",
-            hr2 as u32
+            "CreateAppContainerProfile failed (hr=0x{:08x})",
+            hr as u32
         )));
     }
-    Err(SandboxError::Launch(format!(
-        "CreateAppContainerProfile failed (hr=0x{:08x})",
-        hr as u32
-    )))
+    Ok(OwnedAppContainerProfile { name_w, sid })
 }
 
-/// Copy the canonical worker binary into an ephemeral directory and grant `FILE_GENERIC_READ |
-/// FILE_GENERIC_EXECUTE` ONLY to `app_container_sid` on that staged handle (never mutating the
-/// original executable's ACL and granting ZERO write rights to the AppContainer).
-fn stage_readonly_appcontainer_image(
+/// Apply a protected (non-inheriting) DACL granting ONLY explicit entries to `handle`.
+fn apply_protected_dacl(handle: Handle, entries: &[ExplicitAccessW]) -> Result<(), SandboxError> {
+    let mut new_dacl: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        SetEntriesInAclW(
+            entries.len() as Dword,
+            entries.as_ptr(),
+            ptr::null_mut(), // NULL old_acl -> zero inherited/residual ACEs!
+            &mut new_dacl,
+        )
+    };
+    let _acl_guard = OwnedLocalAlloc(new_dacl);
+    if rc != 0 || new_dacl.is_null() {
+        return Err(SandboxError::Launch(format!(
+            "SetEntriesInAclW(protected DACL) failed (err={rc})"
+        )));
+    }
+    let rc2 = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_dacl,
+            ptr::null_mut(),
+        )
+    };
+    if rc2 != 0 {
+        return Err(SandboxError::Launch(format!(
+            "SetSecurityInfo(protected DACL) failed (err={rc2})"
+        )));
+    }
+    Ok(())
+}
+
+/// Stage the worker binary into a protected per-run directory (protected DACL = current user ONLY),
+/// write the staged executable with `FILE_SHARE_READ`-only sharing and a protected DACL granting
+/// ONLY `GENERIC_ALL` (current user) + `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` (ephemeral
+/// AppContainer SID), and return a read-only pinning handle (`share_mode = FILE_SHARE_READ`, no
+/// write/delete) to keep the staged image identity pinned across `CreateProcessW` (M2).
+fn stage_protected_appcontainer_image(
     canonical_worker: &Path,
-    app_container_sid: &OwnedSid,
-) -> Result<(StagedWorkerDir, PathBuf), SandboxError> {
+    ac_profile: &OwnedAppContainerProfile,
+) -> Result<(StagedWorkerDir, PathBuf, File), SandboxError> {
+    let user_buf = current_user_token_buffer()?;
+    let user_sid = unsafe { (&*(user_buf.as_ptr().cast::<TokenUser>())).user.sid };
+    if user_sid.is_null() {
+        return Err(SandboxError::Launch("TokenUser SID was null".into()));
+    }
+
     let token = SecretToken::generate().map_err(|e| SandboxError::Launch(e.to_string()))?;
     let nonce = &token.as_str()[..16];
     let stage_dir = std::env::temp_dir().join(format!("rb-ac-worker-{nonce}"));
     fs::create_dir(&stage_dir).map_err(|e| SandboxError::Launch(e.to_string()))?;
     let dir_guard = StagedWorkerDir(stage_dir.clone());
-    let staged_exe = stage_dir.join("rb-parser-worker.exe");
 
-    let mut src = File::open(canonical_worker).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let mut dst = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .access_mode(GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
-        .open(&staged_exe)
-        .map_err(|e| SandboxError::Launch(e.to_string()))?;
-    io::copy(&mut src, &mut dst).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    dst.sync_all()
-        .map_err(|e| SandboxError::Launch(e.to_string()))?;
-
-    let mut old_dacl: *mut c_void = ptr::null_mut();
-    let mut sd: *mut c_void = ptr::null_mut();
-    let rc = unsafe {
-        GetSecurityInfo(
-            dst.as_raw_handle(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+    // Protect the staging directory itself with a non-inheriting DACL (current user ONLY).
+    let dir_w = path_to_wide_null(&stage_dir)?;
+    let dir_handle = OwnedWinHandle::new(unsafe {
+        CreateFileW(
+            dir_w.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
-            ptr::null_mut(),
-            &mut old_dacl,
-            ptr::null_mut(),
-            &mut sd,
         )
-    };
-    let _sd_guard = OwnedLocalAlloc(sd);
-    if rc != 0 {
-        return Err(SandboxError::Launch(format!(
-            "GetSecurityInfo on staged worker failed (err={rc})"
-        )));
-    }
-
-    let ea = ExplicitAccessW {
-        grf_access_permissions: FILE_GENERIC_READ_EXECUTE,
+    })?;
+    let dir_ea = [ExplicitAccessW {
+        grf_access_permissions: GENERIC_ALL,
         grf_access_mode: GRANT_ACCESS,
         grf_inheritance: NO_INHERITANCE,
         trustee: TrusteeW {
@@ -575,36 +747,71 @@ fn stage_readonly_appcontainer_image(
             multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
             trustee_form: TRUSTEE_IS_SID,
             trustee_type: TRUSTEE_IS_UNKNOWN,
-            ptstr_name: app_container_sid.0.cast(),
+            ptstr_name: user_sid.cast(),
         },
-    };
-    let mut new_dacl: *mut c_void = ptr::null_mut();
-    let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
-    let _acl_guard = OwnedLocalAlloc(new_dacl);
-    if rc2 != 0 || new_dacl.is_null() {
-        return Err(SandboxError::Launch(format!(
-            "SetEntriesInAclW for AppContainer SID failed (err={rc2})"
-        )));
-    }
-    let rc3 = unsafe {
-        SetSecurityInfo(
-            dst.as_raw_handle(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_dacl,
-            ptr::null_mut(),
-        )
-    };
-    if rc3 != 0 {
-        return Err(SandboxError::Launch(format!(
-            "SetSecurityInfo on staged worker failed (err={rc3})"
-        )));
-    }
-    // Close write handle BEFORE CreateProcessW so the image can be mapped cleanly.
+    }];
+    apply_protected_dacl(dir_handle.raw(), &dir_ea)?;
+    drop(dir_handle);
+
+    // Stage the executable with exclusive write/delete protection (`share_mode = FILE_SHARE_READ`).
+    let staged_exe = stage_dir.join("rb-parser-worker.exe");
+    let mut src = File::open(canonical_worker).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    let mut dst = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .access_mode(GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&staged_exe)
+        .map_err(|e| SandboxError::Launch(e.to_string()))?;
+    io::copy(&mut src, &mut dst).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    dst.sync_all()
+        .map_err(|e| SandboxError::Launch(e.to_string()))?;
+
+    // Apply protected DACL (zero inherited ACEs): current user GENERIC_ALL + AppContainer RX ONLY.
+    let file_eas = [
+        ExplicitAccessW {
+            grf_access_permissions: GENERIC_ALL,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: NO_INHERITANCE,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: user_sid.cast(),
+            },
+        },
+        ExplicitAccessW {
+            grf_access_permissions: FILE_GENERIC_READ_EXECUTE,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: NO_INHERITANCE,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: ac_profile.sid.cast(),
+            },
+        },
+    ];
+    apply_protected_dacl(dst.as_raw_handle(), &file_eas)?;
+
+    // Open a read-only pinning handle BEFORE closing `dst` (with share_mode = FILE_SHARE_READ,
+    // denying FILE_SHARE_WRITE and FILE_SHARE_DELETE) so no concurrent process can overwrite,
+    // rename, or delete `staged_exe` between ACL application and `CreateProcessW`!
+    let pin_handle = OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&staged_exe)
+        .map_err(|e| SandboxError::Launch(e.to_string()))?;
+    // Drop write handle now that `pin_handle` holds the exclusive non-write/non-delete lock;
+    // `CreateProcessW` maps the image with read+execute sharing.
     drop(dst);
-    Ok((dir_guard, staged_exe))
+
+    Ok((dir_guard, staged_exe, pin_handle))
 }
 
 fn create_inheritable_pipe() -> Result<(OwnedWinHandle, OwnedWinHandle), SandboxError> {
@@ -651,11 +858,20 @@ fn configure_hardened_job() -> Result<OwnedWinHandle, SandboxError> {
             io::Error::last_os_error()
         )));
     }
+    Ok(job)
+}
 
+/// Apply `JOB_OBJECT_UILIMIT_ALL` after job assignment; in nested job environments (such as
+/// `cargo test`), Windows forbids nested UI restrictions (`ERROR_ACCESS_DENIED`), while
+/// AppContainer already enforces UIPI/desktop isolation (M1).
+fn apply_optional_nested_ui_restrictions(job: &OwnedWinHandle) -> Result<(), SandboxError> {
+    let mut in_parent_job: Bool = 0;
+    let queried =
+        unsafe { IsProcessInJob(GetCurrentProcess(), ptr::null_mut(), &mut in_parent_job) };
     let ui = JobObjectBasicUiRestrictions {
         ui_restrictions_class: JOB_OBJECT_UILIMIT_ALL,
     };
-    let ok2 = unsafe {
+    let ok = unsafe {
         SetInformationJobObject(
             job.raw(),
             JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
@@ -663,17 +879,22 @@ fn configure_hardened_job() -> Result<OwnedWinHandle, SandboxError> {
             std::mem::size_of::<JobObjectBasicUiRestrictions>() as Dword,
         )
     };
-    if ok2 == 0 {
-        return Err(SandboxError::Launch(format!(
-            "SetInformationJobObject(UIRestrictions) failed: {}",
-            io::Error::last_os_error()
-        )));
+    if ok != 0 {
+        return Ok(());
     }
-    Ok(job)
+    let err = unsafe { GetLastError() };
+    if queried != 0 && in_parent_job != 0 && err == ERROR_ACCESS_DENIED {
+        // Expected Windows nested-job restriction; mandatory ExtendedLimit + AppContainer remain active.
+        return Ok(());
+    }
+    Err(SandboxError::Launch(format!(
+        "SetInformationJobObject(UIRestrictions) failed (err={err})"
+    )))
 }
 
-/// Launch `worker_bin` inside a zero-capability Windows AppContainer + hardened Job Object +
-/// strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, enforcing a unified wall-clock deadline and output cap.
+/// Launch `worker_bin` inside an ephemeral zero-capability Windows AppContainer + hardened Job
+/// Object + strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, enforcing a unified wall-clock deadline
+/// and output cap.
 pub(crate) fn run_windows_appcontainer_bounded(
     worker_bin: &Path,
     extra_args: &[&str],
@@ -687,90 +908,18 @@ pub(crate) fn run_windows_appcontainer_bounded(
         return Err(SandboxError::InvalidWorkerPath("not a regular file".into()));
     }
 
-    let ac_sid = ensure_appcontainer_sid()?;
-    let (_stage_dir_guard, staged_exe) = stage_readonly_appcontainer_image(&canonical, &ac_sid)?;
+    let (win_dir, sys_dir) = query_windows_system_dirs()?;
+    let mut minimal_env = build_minimal_appcontainer_env(&win_dir, &sys_dir)?;
+    let sys_dir_w = to_wide_null(&sys_dir)?;
+
+    // Declaration order guarantees reverse Drop order:
+    //   1) `job_guard` terminates & waits for worker first
+    //   2) `pin_handle` closes before `_stage_dir_guard` removes the staging dir
+    //   3) `ac_profile` deletes the ephemeral AppContainer profile & frees SID last!
+    let ac_profile = create_ephemeral_appcontainer_profile()?;
+    let (_stage_dir_guard, staged_exe, pin_handle) =
+        stage_protected_appcontainer_image(&canonical, &ac_profile)?;
     let job = configure_hardened_job()?;
-
-    // Build pipe pairs and mark parent ends non-inheritable.
-    let (child_stdin, parent_stdin) = create_inheritable_pipe()?;
-    let (parent_stdout, child_stdout) = create_inheritable_pipe()?;
-    unsafe {
-        if SetHandleInformation(parent_stdin.raw(), HANDLE_FLAG_INHERIT, 0) == 0
-            || SetHandleInformation(parent_stdout.raw(), HANDLE_FLAG_INHERIT, 0) == 0
-        {
-            return Err(SandboxError::Launch(format!(
-                "SetHandleInformation failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-    }
-
-    // Open inheritable NUL handle for stderr.
-    let nul_w = to_wide_null("NUL")?;
-    let sa_inherit = SecurityAttributes {
-        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: ptr::null_mut(),
-        b_inherit_handle: 1,
-    };
-    let child_stderr = OwnedWinHandle::new(unsafe {
-        CreateFileW(
-            nul_w.as_ptr(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &sa_inherit,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    })?;
-
-    // Configure PROC_THREAD_ATTRIBUTE_LIST with:
-    //   1) PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES (zero-capability AppContainer)
-    //   2) PROC_THREAD_ATTRIBUTE_HANDLE_LIST (ONLY child stdin/stdout/stderr!)
-    let mut attr_list = ProcThreadAttrList::new(2)?;
-    let mut sec_caps = SecurityCapabilities {
-        app_container_sid: ac_sid.0,
-        capabilities: ptr::null_mut(),
-        capability_count: 0,
-        reserved: 0,
-    };
-    let ok_cap = unsafe {
-        UpdateProcThreadAttribute(
-            attr_list.as_mut_ptr(),
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            (&mut sec_caps as *mut SecurityCapabilities).cast(),
-            std::mem::size_of::<SecurityCapabilities>(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    if ok_cap == 0 {
-        return Err(SandboxError::Launch(format!(
-            "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-
-    let mut allowed_handles: [Handle; 3] =
-        [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
-    let ok_hl = unsafe {
-        UpdateProcThreadAttribute(
-            attr_list.as_mut_ptr(),
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            allowed_handles.as_mut_ptr().cast(),
-            std::mem::size_of_val(&allowed_handles),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    if ok_hl == 0 {
-        return Err(SandboxError::Launch(format!(
-            "UpdateProcThreadAttribute(HANDLE_LIST) failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
 
     let app_name_w = path_to_wide_null(&staged_exe)?;
     let mut cmd_str = quote_windows_arg(&staged_exe.to_string_lossy())?;
@@ -779,22 +928,100 @@ pub(crate) fn run_windows_appcontainer_bounded(
         cmd_str.push_str(&quote_windows_arg(arg)?);
     }
     let mut cmd_line_w = to_wide_null(&cmd_str)?;
-    // Empty Unicode environment block (`\0\0`) — zero inherited parent secrets.
-    let mut empty_env: [u16; 2] = [0, 0];
-    let sys32_w = to_wide_null(r"C:\Windows\System32")?;
+    let nul_w = to_wide_null("NUL")?;
 
-    let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
-    si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
-    si.startup_info.dw_flags = STARTF_USESTDHANDLES;
-    si.startup_info.h_std_input = child_stdin.raw();
-    si.startup_info.h_std_output = child_stdout.raw();
-    si.startup_info.h_std_error = child_stderr.raw();
-    si.lp_attribute_list = attr_list.as_mut_ptr();
-
-    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-    let created = {
+    // Guard the ENTIRE inheritable-handle creation -> CreateProcessW -> child-handle close window
+    // with `acquire_spawn_fd_lock()` so concurrent spawns cannot inherit these pipe handles (M5).
+    let (parent_stdin, parent_stdout, process_h, thread_h) = {
         let _spawn_guard = rb_core::acquire_spawn_fd_lock();
+
+        let (child_stdin, parent_stdin) = create_inheritable_pipe()?;
+        let (parent_stdout, child_stdout) = create_inheritable_pipe()?;
         unsafe {
+            if SetHandleInformation(parent_stdin.raw(), HANDLE_FLAG_INHERIT, 0) == 0
+                || SetHandleInformation(parent_stdout.raw(), HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(SandboxError::Launch(format!(
+                    "SetHandleInformation failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        }
+
+        let sa_inherit = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+            lp_security_descriptor: ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let child_stderr = OwnedWinHandle::new(unsafe {
+            CreateFileW(
+                nul_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa_inherit,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        })?;
+
+        // Declare attribute backing values BEFORE `attr_list` so reverse drop order guarantees
+        // `DeleteProcThreadAttributeList` always runs while backing storage is still alive (M4)!
+        let mut sec_caps = SecurityCapabilities {
+            app_container_sid: ac_profile.sid,
+            capabilities: ptr::null_mut(),
+            capability_count: 0,
+            reserved: 0,
+        };
+        let mut allowed_handles: [Handle; 3] =
+            [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
+        let mut attr_list = ProcThreadAttrList::new(2)?;
+
+        let ok_cap = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&mut sec_caps as *mut SecurityCapabilities).cast(),
+                std::mem::size_of::<SecurityCapabilities>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok_cap == 0 {
+            return Err(SandboxError::Launch(format!(
+                "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let ok_hl = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                allowed_handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(&allowed_handles),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok_hl == 0 {
+            return Err(SandboxError::Launch(format!(
+                "UpdateProcThreadAttribute(HANDLE_LIST) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+
+        let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
+        si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
+        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+        si.startup_info.h_std_input = child_stdin.raw();
+        si.startup_info.h_std_output = child_stdout.raw();
+        si.startup_info.h_std_error = child_stderr.raw();
+        si.lp_attribute_list = attr_list.as_mut_ptr();
+
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        let created = unsafe {
             CreateProcessW(
                 app_name_w.as_ptr(),
                 cmd_line_w.as_mut_ptr(),
@@ -805,35 +1032,50 @@ pub(crate) fn run_windows_appcontainer_bounded(
                     | CREATE_SUSPENDED
                     | CREATE_NO_WINDOW
                     | CREATE_UNICODE_ENVIRONMENT,
-                empty_env.as_mut_ptr().cast(),
-                sys32_w.as_ptr(),
+                minimal_env.as_mut_ptr().cast(),
+                sys_dir_w.as_ptr(),
                 &mut si.startup_info,
                 &mut pi,
             )
+        };
+        let create_err = if created == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+
+        // Explicitly destroy attribute list BEFORE backing storage & close child pipe handles
+        // BEFORE releasing `_spawn_guard` (M4, M5).
+        drop(attr_list);
+        drop(child_stdin);
+        drop(child_stdout);
+        drop(child_stderr);
+
+        if let Some(err) = create_err {
+            return Err(SandboxError::Launch(format!(
+                "CreateProcessW(AppContainer) failed: {err}"
+            )));
         }
+
+        (
+            parent_stdin,
+            parent_stdout,
+            OwnedWinHandle::new(pi.h_process)?,
+            OwnedWinHandle::new(pi.h_thread)?,
+        )
     };
-    if created == 0 {
-        return Err(SandboxError::Launch(format!(
-            "CreateProcessW(AppContainer) failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
 
-    // Close child-side pipe ends in parent immediately so EOF works properly.
-    drop(child_stdin);
-    drop(child_stdout);
-    drop(child_stderr);
-
-    let process_h = OwnedWinHandle::new(pi.h_process)?;
-    let thread_h = OwnedWinHandle::new(pi.h_thread)?;
+    // Staged executable is now mapped into the suspended worker process; release pin handle so
+    // cleanup after job exit can delete the staging directory cleanly.
+    drop(pin_handle);
 
     // Assign suspended child to Job Object BEFORE resuming execution!
     let assigned = unsafe { AssignProcessToJobObject(job.raw(), process_h.raw()) };
     if assigned == 0 {
         let err = io::Error::last_os_error();
         unsafe {
-            TerminateProcess(process_h.raw(), 1);
-            WaitForSingleObject(process_h.raw(), 2000);
+            let _ = TerminateProcess(process_h.raw(), 1);
+            let _ = WaitForSingleObject(process_h.raw(), 2000);
         }
         return Err(SandboxError::Launch(format!(
             "AssignProcessToJobObject failed: {err}"
@@ -843,6 +1085,7 @@ pub(crate) fn run_windows_appcontainer_bounded(
         job,
         process: process_h,
     };
+    apply_optional_nested_ui_restrictions(&job_guard.job)?;
 
     if unsafe { ResumeThread(thread_h.raw()) } == u32::MAX {
         return Err(SandboxError::Launch(format!(
@@ -852,120 +1095,150 @@ pub(crate) fn run_windows_appcontainer_bounded(
     }
     drop(thread_h);
 
-    // Feed stdin asynchronously (if non-empty) and close parent_stdin so worker sees EOF.
-    // On timeout/overflow, `TerminateJobObject` breaks the pipe immediately; we never perform
-    // an unbounded join after timeout.
-    match stdin_payload {
-        Some(payload) if !payload.is_empty() => {
-            let raw = parent_stdin.raw();
-            std::mem::forget(parent_stdin);
-            let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
-            thread::spawn(move || {
-                let mut f = File::from(owned);
-                let _ = f.write_all(&payload);
-                let _ = f.flush();
-            });
-        }
-        _ => drop(parent_stdin),
-    }
-
-    // Unified single-deadline non-blocking stdout drain + exit wait loop.
-    let deadline = Instant::now() + timeout;
-    let mut stdout_bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut stdout_open = true;
-    let mut exit_code: Option<Dword> = None;
-
-    while stdout_open || exit_code.is_none() {
-        if Instant::now() >= deadline {
-            drop(job_guard);
-            return Err(SandboxError::Timeout(timeout));
-        }
-
-        let mut progressed = false;
-        if stdout_open {
-            let mut avail: Dword = 0;
-            let peek_ok = unsafe {
-                PeekNamedPipe(
-                    parent_stdout.raw(),
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                    &mut avail,
-                    ptr::null_mut(),
-                )
-            };
-            if peek_ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE {
-                    stdout_open = false;
-                    progressed = true;
-                } else {
-                    return Err(SandboxError::Launch(format!(
-                        "PeekNamedPipe failed (err={err})"
-                    )));
-                }
-            } else if avail > 0 {
-                let to_read = (avail as usize).min(chunk.len()) as Dword;
-                let mut nread: Dword = 0;
-                let read_ok = unsafe {
-                    ReadFile(
-                        parent_stdout.raw(),
-                        chunk.as_mut_ptr().cast(),
-                        to_read,
-                        &mut nread,
+    // Spawn bounded cancellable I/O threads (aborted via TerminateJobObject + CancelSynchronousIo
+    // on deadline or output overflow, then cleanly joined — M5).
+    let writer_handle = match stdin_payload {
+        Some(payload) if !payload.is_empty() => Some(thread::spawn(move || {
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let slice = &payload[offset..];
+                let to_write = slice.len().min(65536) as Dword;
+                let mut written: Dword = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        parent_stdin.raw(),
+                        slice.as_ptr().cast(),
+                        to_write,
+                        &mut written,
                         ptr::null_mut(),
                     )
                 };
-                if read_ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_BROKEN_PIPE {
-                        stdout_open = false;
-                    } else {
-                        return Err(SandboxError::Launch(format!(
-                            "ReadFile on worker stdout failed (err={err})"
-                        )));
-                    }
-                } else if nread == 0 {
-                    stdout_open = false;
-                } else {
-                    stdout_bytes.extend_from_slice(&chunk[..nread as usize]);
-                    if (stdout_bytes.len() as u64) > max_stdout_bytes {
-                        drop(job_guard);
-                        return Err(SandboxError::OutputLimitExceeded);
-                    }
-                    progressed = true;
+                if ok == 0 || written == 0 {
+                    break;
+                }
+                offset += written as usize;
+            }
+            // Drop closes parent_stdin so worker receives EOF on stdin.
+            drop(parent_stdin);
+        })),
+        _ => {
+            drop(parent_stdin);
+            None
+        }
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, SandboxError>>(1);
+    let reader_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let res = loop {
+            let mut nread: Dword = 0;
+            let ok = unsafe {
+                ReadFile(
+                    parent_stdout.raw(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as Dword,
+                    &mut nread,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    break Ok(buf);
+                }
+                break Err(SandboxError::Launch(format!(
+                    "ReadFile on worker stdout failed (err={err})"
+                )));
+            }
+            if nread == 0 {
+                break Ok(buf);
+            }
+            buf.extend_from_slice(&chunk[..nread as usize]);
+            if (buf.len() as u64) > max_stdout_bytes {
+                break Err(SandboxError::OutputLimitExceeded);
+            }
+        };
+        drop(parent_stdout);
+        let _ = tx.send(res);
+    });
+
+    let cancel_and_join =
+        |jg: WinJobGuard, rh: thread::JoinHandle<()>, wh: Option<thread::JoinHandle<()>>| {
+            jg.terminate_and_wait();
+            unsafe {
+                let _ = CancelSynchronousIo(rh.as_raw_handle());
+                if let Some(ref w) = wh {
+                    let _ = CancelSynchronousIo(w.as_raw_handle());
+                }
+            }
+            let _ = rh.join();
+            if let Some(w) = wh {
+                let _ = w.join();
+            }
+            drop(jg);
+        };
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_code: Option<Dword> = None;
+    let mut stdout_res: Option<Result<Vec<u8>, SandboxError>> = None;
+
+    while exit_code.is_none() || stdout_res.is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            cancel_and_join(job_guard, reader_handle, writer_handle);
+            return Err(SandboxError::Timeout(timeout));
+        }
+        if stdout_res.is_none() {
+            match rx.try_recv() {
+                Ok(Err(SandboxError::OutputLimitExceeded)) => {
+                    cancel_and_join(job_guard, reader_handle, writer_handle);
+                    return Err(SandboxError::OutputLimitExceeded);
+                }
+                Ok(res) => stdout_res = Some(res),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    cancel_and_join(job_guard, reader_handle, writer_handle);
+                    return Err(SandboxError::Launch(
+                        "stdout reader thread terminated unexpectedly".into(),
+                    ));
                 }
             }
         }
-
         if exit_code.is_none() {
-            let wait_rc = unsafe { WaitForSingleObject(job_guard.process.raw(), 0) };
+            let step_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(20) as Dword;
+            let wait_rc = unsafe { WaitForSingleObject(job_guard.process.raw(), step_ms) };
             if wait_rc == WAIT_OBJECT_0 {
                 let mut code: Dword = 1;
                 if unsafe { GetExitCodeProcess(job_guard.process.raw(), &mut code) } == 0 {
+                    let err = io::Error::last_os_error();
+                    cancel_and_join(job_guard, reader_handle, writer_handle);
                     return Err(SandboxError::Launch(format!(
-                        "GetExitCodeProcess failed: {}",
-                        io::Error::last_os_error()
+                        "GetExitCodeProcess failed: {err}"
                     )));
                 }
                 exit_code = Some(code);
-                progressed = true;
             }
-        }
-
-        if !progressed {
-            let rem = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(10));
-            if !rem.is_zero() {
-                thread::sleep(rem);
+        } else if stdout_res.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(res) => stdout_res = Some(res),
+                Err(_) => {
+                    cancel_and_join(job_guard, reader_handle, writer_handle);
+                    return Err(SandboxError::Timeout(timeout));
+                }
             }
         }
     }
 
-    drop(job_guard);
-    let code = exit_code.unwrap_or(1);
+    // Terminate job (cleaning any stray state) and cleanly join both I/O threads.
+    cancel_and_join(job_guard, reader_handle, writer_handle);
+
+    let stdout_bytes = stdout_res.expect("stdout_res populated")?;
+    let code = exit_code.expect("exit_code populated");
     if code != 0 {
         return Err(SandboxError::WorkerFailed {
             code: Some(code as i32),

@@ -1,11 +1,13 @@
 {
-  "stage": "Stage H \u2014 Live macOS ARM64 CEF 158 Active Renderer Seatbelt Proof",
+  "stage": "Stage H \u2014 Live macOS ARM64 CEF 158 Observed Renderer Seatbelt Proof",
   "platform": "macOS-27.2.1-arm64-arm-64bit",
   "machine": "arm64",
   "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
-  "load_end_seen": true,
-  "renderer_js_computed": 1240,
+  "chrome_runtime_style_verified": true,
+  "expected_http_200_load_end_verified": true,
+  "browser_js_execution_computed": 1240,
   "verification_method": "libSystem.B.dylib::sandbox_check(pid, operation, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT)",
+  "method_scope_note": "sandbox_check(pid, NULL, 0) == 1 confirms Seatbelt is active on each observed PID. SANDBOX_FILTER_NONE operation queries check unfiltered policy defaults (not exhaustive per-path/per-destination proofs; e.g. NetworkService also reports network_outbound=1 unfiltered while permitting fine-grained network operations). Browser JS execution proves active page execution during sampling without attributing to a single renderer PID.",
   "summary": {
     "process_count": 8,
     "renderer_count": 4,
@@ -13,7 +15,7 @@
     "utility_count": 2,
     "no_sandbox_flag_seen": false,
     "disable_gpu_sandbox_flag_seen": false,
-    "all_renderers_kernel_sandboxed_no_net_no_write_no_fork": true,
+    "all_observed_renderers_seatbelt_active_and_unfiltered_denied": true,
     "all_helpers_kernel_seatbelt_active": true
   },
   "processes": [
@@ -21,7 +23,7 @@
       "role": "host_gpui_cef",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": false,
-      "footprint_mib": 108.33,
+      "footprint_mib": 108.314,
       "kernel_sandbox_check": {
         "sandbox_active": false,
         "network_outbound_denied": false,
@@ -39,7 +41,7 @@
       "role": "gpu",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 86.611,
+      "footprint_mib": 86.017,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -57,7 +59,7 @@
       "role": "utility",
       "utility_sub_type": "network.mojom.NetworkService",
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 25.157,
+      "footprint_mib": 25.111,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -75,7 +77,7 @@
       "role": "utility",
       "utility_sub_type": "storage.mojom.StorageService",
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 19.829,
+      "footprint_mib": 19.876,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -93,7 +95,7 @@
       "role": "renderer",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 28.72,
+      "footprint_mib": 28.736,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -111,7 +113,7 @@
       "role": "renderer",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 56.392,
+      "footprint_mib": 57.095,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -129,7 +131,7 @@
       "role": "renderer",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 25.673,
+      "footprint_mib": 25.72,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,
@@ -147,7 +149,7 @@
       "role": "renderer",
       "utility_sub_type": null,
       "has_seatbelt_client_flag": true,
-      "footprint_mib": 29.626,
+      "footprint_mib": 29.673,
       "kernel_sandbox_check": {
         "sandbox_active": true,
         "network_outbound_denied": true,

@@ -199,6 +199,38 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     assert_eq!(doc.title, "Sandbox OK");
     assert!(!doc.markdown.contains("TOP_SECRET_PW"));
     assert_eq!(doc.stats.redacted_sensitive_inputs, 1);
+
+    // Production MCP stdio entry point (`rb_parse_semantic`) through the same OS sandboxed worker (M6):
+    let mcp = rb_mcp_server::McpServer {
+        worker_bin: Some(bin),
+        ..Default::default()
+    };
+    let req_line = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rb_parse_semantic",
+            "arguments": {
+                "url": "https://example.com/mcp-test",
+                "html": "<html><head><title>McpSandboxOk</title></head><body><p>Hello</p></body></html>"
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    let mut mcp_out = Vec::new();
+    mcp.serve_stdio(std::io::Cursor::new(req_line.into_bytes()), &mut mcp_out)
+        .expect("MCP stdio serve must succeed");
+    let mcp_resp: serde_json::Value =
+        serde_json::from_slice(&mcp_out).expect("valid MCP JSON-RPC response");
+    assert_eq!(mcp_resp["result"]["isError"], false);
+    assert!(
+        mcp_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("McpSandboxOk")
+    );
 }
 
 #[cfg(unix)]

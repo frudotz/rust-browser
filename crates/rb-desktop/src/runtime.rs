@@ -506,6 +506,7 @@ mod tests {
         rt4.shutdown_cleanly().unwrap();
 
         // 4. 5th boot returns cleanly to RecoveryMode::Normal!
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut rt5 =
             DesktopBrowserRuntime::boot_human_session(human.clone(), &key_provider, &boot_cfg)
                 .unwrap();

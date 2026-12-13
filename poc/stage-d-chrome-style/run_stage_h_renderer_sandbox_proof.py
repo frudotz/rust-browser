@@ -87,22 +87,43 @@ console.log('STAGE_H_RENDERER_JS_ALIVE ' + JSON.stringify({ computed, ua: naviga
     return httpd, port
 
 
-def inspect_live_tree(lib, root_pid: int):
+def collect_tree_pids(root_pid: int):
+    """Enumerate EVERY descendant PID of `root_pid` via `ps` (never silently dropping PIDs)."""
+    ps = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+    children = {}
+    cmds = {}
+    for line in ps.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            cmds[pid] = parts[2]
+            children.setdefault(ppid, []).append(pid)
+
+    tree = []
+    stack = [root_pid]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur not in cmds:
+            continue
+        seen.add(cur)
+        tree.append(cur)
+        stack.extend(children.get(cur, []))
+    tree.sort()
+    return tree, cmds
+
+
+def inspect_live_tree(fn, root_pid: int):
+    tree_pids, cmds = collect_tree_pids(root_pid)
     ru = json.loads(
         subprocess.check_output(["python3", "benchmarks/sample.py", str(root_pid)], text=True)
     )
-    ps = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
-    cmds = {}
-    for line in ps.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            cmds[int(parts[0])] = parts[1]
 
     processes = []
     no_sandbox_seen = False
     disable_gpu_sandbox_seen = False
-    for pid_s, info in sorted(ru.items(), key=lambda kv: int(kv[0])):
-        pid = int(pid_s)
+    for pid in tree_pids:
         cmd = cmds.get(pid, "")
         if "--no-sandbox" in cmd:
             no_sandbox_seen = True
@@ -126,14 +147,16 @@ def inspect_live_tree(lib, root_pid: int):
                 subtype = token.split("=", 1)[1]
                 break
 
-        kernel_check = query_kernel_sandbox(lib, pid)
+        info = ru.get(str(pid))
+        footprint_mib = round(info["footprint"] / 1048576.0, 3) if info else None
+        kernel_check = query_kernel_sandbox(fn, pid)
         processes.append(
             {
                 "pid": pid,
                 "role": role,
                 "utility_sub_type": subtype,
                 "has_seatbelt_client_flag": "--seatbelt-client=" in cmd,
-                "footprint_mib": round(info["footprint"] / 1048576.0, 3),
+                "footprint_mib": footprint_mib,
                 "kernel_sandbox_check": kernel_check,
             }
         )
@@ -142,7 +165,7 @@ def inspect_live_tree(lib, root_pid: int):
     gpus = [p for p in processes if p["role"] == "gpu"]
     utilities = [p for p in processes if p["role"] == "utility"]
 
-    all_renderers_sandboxed = bool(renderers) and all(
+    all_renderers_seatbelt_and_unfiltered_denied = bool(renderers) and all(
         r["has_seatbelt_client_flag"]
         and r["kernel_sandbox_check"]["sandbox_active"]
         and r["kernel_sandbox_check"]["network_outbound_denied"]
@@ -162,13 +185,14 @@ def inspect_live_tree(lib, root_pid: int):
         "utility_count": len(utilities),
         "no_sandbox_flag_seen": no_sandbox_seen,
         "disable_gpu_sandbox_flag_seen": disable_gpu_sandbox_seen,
-        "all_renderers_kernel_sandboxed_no_net_no_write_no_fork": all_renderers_sandboxed,
+        "all_observed_renderers_seatbelt_active_and_unfiltered_denied": all_renderers_seatbelt_and_unfiltered_denied,
         "all_helpers_kernel_seatbelt_active": all_helpers_seatbelt_active,
         "processes": processes,
     }
 
 
 def main():
+    assert platform.machine() == "arm64", f"Expected macOS arm64, got {platform.machine()}"
     assert APP_BIN.is_file(), f"Missing Stage D CEF bundle binary: {APP_BIN}"
     sandbox_fn = load_sandbox_check()
     httpd, port = start_fixture_server()
@@ -184,8 +208,9 @@ def main():
     ]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     runtime_cef_version = None
+    chrome_runtime_style_seen = False
     js_probe = None
-    load_end_seen = False
+    expected_load_end_seen = False
     snapshot = None
 
     try:
@@ -201,12 +226,14 @@ def main():
                 print(f"[stage-h] {line}", flush=True)
                 if line.startswith("STAGE_D_CEF_VERSION "):
                     runtime_cef_version = line.split("STAGE_D_CEF_VERSION ", 1)[1]
-                if line.startswith("STAGE_D_LOAD_END"):
-                    load_end_seen = True
+                if "host_runtime_style=1(CHROME)" in line:
+                    chrome_runtime_style_seen = True
+                if line.startswith(f"STAGE_D_LOAD_END status=200 url={url}"):
+                    expected_load_end_seen = True
                 if "STAGE_H_RENDERER_JS_ALIVE " in line:
                     payload = line.split("STAGE_H_RENDERER_JS_ALIVE ", 1)[1]
                     js_probe = json.loads(payload)
-            if load_end_seen and js_probe is not None:
+            if expected_load_end_seen and js_probe is not None:
                 time.sleep(0.5)
                 snapshot = inspect_live_tree(sandbox_fn, p.pid)
                 break
@@ -223,27 +250,39 @@ def main():
         httpd.shutdown()
         shutil.rmtree(cdir, ignore_errors=True)
 
-    assert load_end_seen, "CEF page did not reach STAGE_D_LOAD_END"
+    assert runtime_cef_version == "cef=158.0.7 chrome=158.0.8127.108", (
+        f"Unexpected runtime CEF version: {runtime_cef_version}"
+    )
+    assert chrome_runtime_style_seen, "Did not observe host_runtime_style=1(CHROME)"
+    assert expected_load_end_seen, f"Did not observe STAGE_D_LOAD_END status=200 url={url}"
     assert js_probe is not None and js_probe.get("computed") == 1240, f"Unexpected JS probe: {js_probe}"
     assert snapshot is not None, "Failed to inspect live CEF process tree"
     assert not snapshot["no_sandbox_flag_seen"], "--no-sandbox detected!"
     assert not snapshot["disable_gpu_sandbox_flag_seen"], "--disable-gpu-sandbox detected!"
     assert snapshot["renderer_count"] >= 1, "No active --type=renderer process observed!"
-    assert snapshot["all_renderers_kernel_sandboxed_no_net_no_write_no_fork"], (
-        f"Active renderer failed kernel sandbox_check: {snapshot}"
+    assert snapshot["all_observed_renderers_seatbelt_active_and_unfiltered_denied"], (
+        f"Observed renderer failed kernel sandbox_check: {snapshot}"
     )
     assert snapshot["all_helpers_kernel_seatbelt_active"], (
         f"Helper failed kernel Seatbelt check: {snapshot}"
     )
 
     result = {
-        "stage": "Stage H — Live macOS ARM64 CEF 158 Active Renderer Seatbelt Proof",
+        "stage": "Stage H — Live macOS ARM64 CEF 158 Observed Renderer Seatbelt Proof",
         "platform": platform.platform(),
         "machine": platform.machine(),
         "runtime_cef_version": runtime_cef_version,
-        "load_end_seen": load_end_seen,
-        "renderer_js_computed": js_probe["computed"],
+        "chrome_runtime_style_verified": chrome_runtime_style_seen,
+        "expected_http_200_load_end_verified": expected_load_end_seen,
+        "browser_js_execution_computed": js_probe["computed"],
         "verification_method": "libSystem.B.dylib::sandbox_check(pid, operation, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT)",
+        "method_scope_note": (
+            "sandbox_check(pid, NULL, 0) == 1 confirms Seatbelt is active on each observed PID. "
+            "SANDBOX_FILTER_NONE operation queries check unfiltered policy defaults (not exhaustive "
+            "per-path/per-destination proofs; e.g. NetworkService also reports network_outbound=1 "
+            "unfiltered while permitting fine-grained network operations). Browser JS execution "
+            "proves active page execution during sampling without attributing to a single renderer PID."
+        ),
         "summary": {
             "process_count": snapshot["process_count"],
             "renderer_count": snapshot["renderer_count"],
@@ -251,8 +290,8 @@ def main():
             "utility_count": snapshot["utility_count"],
             "no_sandbox_flag_seen": snapshot["no_sandbox_flag_seen"],
             "disable_gpu_sandbox_flag_seen": snapshot["disable_gpu_sandbox_flag_seen"],
-            "all_renderers_kernel_sandboxed_no_net_no_write_no_fork": snapshot[
-                "all_renderers_kernel_sandboxed_no_net_no_write_no_fork"
+            "all_observed_renderers_seatbelt_active_and_unfiltered_denied": snapshot[
+                "all_observed_renderers_seatbelt_active_and_unfiltered_denied"
             ],
             "all_helpers_kernel_seatbelt_active": snapshot["all_helpers_kernel_seatbelt_active"],
         },

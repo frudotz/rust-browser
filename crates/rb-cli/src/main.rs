@@ -23,7 +23,8 @@ use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::{
-    SandboxError, active_os_sandbox_name, run_sandboxed_escape_probe, run_sandboxed_parse,
+    SandboxError, active_os_sandbox_name, find_sibling_worker_binary, run_sandboxed_escape_probe,
+    run_sandboxed_parse,
 };
 use rb_storage::downloads::sanitize_download_filename;
 use rb_storage::os_key::os_key_backend_name;
@@ -36,14 +37,7 @@ use rb_updater::{
 };
 
 fn find_sibling_worker() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bin_name = if cfg!(windows) {
-        "rb-parser-worker.exe"
-    } else {
-        "rb-parser-worker"
-    };
-    let candidate = exe.parent()?.join(bin_name);
-    candidate.is_file().then_some(candidate)
+    find_sibling_worker_binary()
 }
 
 fn read_bounded_regular_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, &'static str> {
@@ -886,7 +880,7 @@ fn main() {
                     },
                     "security_gates": security,
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN (macOS verified; Linux/Windows CEF renderer pending): 3/3 Tier-1 OS parser worker kernel sandboxes verified (macOS Seatbelt, Linux seccomp-bpf/Landlock, Windows AppContainer/JobObject) + macOS ARM64 CEF 158.0.7 active renderer (4/4) & helpers (7/7) kernel-verified via sandbox_check; Linux & Windows live CEF renderer sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "OPEN (macOS verified; Linux/Windows CEF renderer pending): OS parser worker sandboxes verified on macOS Seatbelt, Linux seccomp-bpf (optional runtime-reported Landlock LSM), and Windows ephemeral zero-capability AppContainer + Job Object; macOS ARM64 CEF 158.0.7 live Seatbelt active on 4/4 observed renderers & 7/7 helpers; Linux & Windows live CEF renderer sandbox proofs pending",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",

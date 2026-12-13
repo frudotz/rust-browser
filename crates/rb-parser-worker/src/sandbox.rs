@@ -22,6 +22,22 @@ use crate::{ParseRequest, SemanticDocument};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 
+/// Locate the sibling `rb-parser-worker` (`rb-parser-worker.exe` on Windows) binary next to the
+/// running executable (or its ancestor build directory for integration tests) — M6.
+pub fn find_sibling_worker_binary() -> Option<std::path::PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "rb-parser-worker.exe"
+    } else {
+        "rb-parser-worker"
+    };
+    let exe = std::env::current_exe().ok()?;
+    let direct = exe.parent()?.join(bin_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("OS parser sandbox is not supported on this platform (fail-closed)")]

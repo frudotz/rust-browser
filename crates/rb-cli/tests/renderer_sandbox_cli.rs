@@ -28,6 +28,47 @@ fn invalid_requests_cannot_count_as_negative_evidence() {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct StableProbeTarget {
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl StableProbeTarget {
+    fn spawn() -> Self {
+        let child = Command::new("sleep").arg("30").spawn().expect(
+            "spawn single-threaded sleep child for stable Linux /proc/<pid>/task inspection",
+        );
+        Self { child }
+    }
+
+    fn pid_string(&self) -> String {
+        self.child.id().to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StableProbeTarget {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+struct StableProbeTarget;
+
+#[cfg(any(windows, target_os = "macos"))]
+impl StableProbeTarget {
+    fn spawn() -> Self {
+        Self
+    }
+
+    fn pid_string(&self) -> String {
+        std::process::id().to_string()
+    }
+}
+
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[test]
 fn live_kernel_pair_does_not_attest_cef() {
@@ -37,7 +78,8 @@ fn live_kernel_pair_does_not_attest_cef() {
     assert_eq!(proof["negative_control_detected"], true);
     assert!(proof["negative_reason"].is_string());
     assert_ne!(proof["positive"]["pid"], proof["negative"]["pid"]);
-    let pid = std::process::id().to_string();
+    let target = StableProbeTarget::spawn();
+    let pid = target.pid_string();
     let rejected = run(&["--pid", &pid], 1);
     assert!(rejected["rejection_reason"].is_string());
     assert_eq!(rejected["sandbox_verified"], false);
@@ -49,7 +91,8 @@ fn live_kernel_pair_does_not_attest_cef() {
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[test]
 fn changed_process_identity_fails_closed() {
-    let pid = std::process::id().to_string();
+    let target = StableProbeTarget::spawn();
+    let pid = target.pid_string();
     let mismatch = run(&["--pid", &pid, "--start-time", "0"], 2);
     assert_eq!(mismatch["error"], "process identity changed");
 }

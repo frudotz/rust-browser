@@ -1,6 +1,6 @@
 //! `rb-cli`: Command-line interface for rust-browser Stage C core & agent platform (hardened per Codex #1, #10, #16).
 
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -10,7 +10,10 @@ use rb_core::SecurityInvariants;
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileKind, ProfileManager};
-use rb_desktop::launch::{CefLaunchConfig, build_cef_launch_plan, prepare_verified_cef_launch};
+use rb_desktop::launch::{
+    CefLaunchConfig, build_cef_launch_plan, prepare_verified_cef_launch,
+    stage_cef_launch_without_lease,
+};
 use rb_extensions::cri::{CriScores, SecurityGateStatus};
 use rb_extensions::crx3::{Crx3VerifyPolicy, verify_crx3_file};
 use rb_extensions::manifest::{
@@ -304,6 +307,7 @@ fn main() {
                 }
             };
             let mut cfg = CefLaunchConfig::default();
+            let mut supervise_lease = false;
             let mut i = 5;
             while i < args.len() {
                 match args[i].as_str() {
@@ -337,13 +341,23 @@ fn main() {
                         cfg.lang = Some(l.clone());
                         i += 2;
                     }
+                    "--supervise-lease" => {
+                        if !is_prepare || supervise_lease {
+                            eprintln!(
+                                "error: --supervise-lease is valid once on prepare-launch only"
+                            );
+                            std::process::exit(2);
+                        }
+                        supervise_lease = true;
+                        i += 1;
+                    }
                     other => {
                         eprintln!("unknown option `{other}`");
                         std::process::exit(2);
                     }
                 }
             }
-            let res = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let res = (|| -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
                 let mgr = ProfileManager::new(PathBuf::from(profiles_root))?;
                 let profile = mgr.open_or_create(kind, profile_name)?;
                 let reg = if kind == ProfileKind::Human {
@@ -352,7 +366,10 @@ fn main() {
                 } else {
                     None
                 };
-                if is_prepare {
+                if is_prepare && supervise_lease {
+                    // Hold the exclusive ActiveSessionLease open for the entire lifetime of the
+                    // supervised browser process: emit a single flushed JSON line, then wait on
+                    // stdin for "clean-shutdown\n" (EOF or kill preserves the dirty-exit marker).
                     let prepared = prepare_verified_cef_launch(
                         &profile,
                         reg.as_ref(),
@@ -360,10 +377,37 @@ fn main() {
                         cfg.lang.as_deref(),
                         None,
                     )?;
-                    Ok(serde_json::json!({
+                    let payload = serde_json::json!({
                         "ok": true,
-                        "prepared": prepared,
-                    }))
+                        "prepared": &prepared,
+                    });
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "{}", serde_json::to_string(&payload)?)?;
+                    out.flush()?;
+                    drop(out);
+
+                    let mut line = String::new();
+                    let bytes = io::Read::take(io::stdin().lock(), 128).read_line(&mut line)?;
+                    let _ = prepared.cleanup();
+                    if bytes > 0 && line.trim() == "clean-shutdown" {
+                        prepared.mark_clean_shutdown(&profile)?;
+                    }
+                    Ok(None)
+                } else if is_prepare {
+                    // One-shot staging mode: inspects crash state read-only without mutating
+                    // session.state.json or acquiring a detached lease that would immediately drop.
+                    let staged = stage_cef_launch_without_lease(
+                        &profile,
+                        reg.as_ref(),
+                        &cfg.start_url,
+                        cfg.lang.as_deref(),
+                        None,
+                        cfg.recovery_mode,
+                    )?;
+                    Ok(Some(serde_json::json!({
+                        "ok": true,
+                        "prepared": staged,
+                    })))
                 } else {
                     if kind == ProfileKind::Human {
                         let summary = SessionStore::inspect_readonly_summary(
@@ -384,14 +428,15 @@ fn main() {
                         }
                     }
                     let plan = build_cef_launch_plan(&profile, reg.as_ref(), &cfg)?;
-                    Ok(serde_json::json!({
+                    Ok(Some(serde_json::json!({
                         "ok": true,
                         "plan": plan,
-                    }))
+                    })))
                 }
             })();
             match res {
-                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Ok(Some(v)) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Ok(None) => {}
                 Err(e) => {
                     println!(
                         "{}",

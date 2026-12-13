@@ -199,14 +199,26 @@ impl SafeModeNotice {
         }
         let n = decision.consecutive_unclean_exits;
         let tabs = decision.tabs.len();
-        let (title, body) = match locale {
-            Locale::En => (
+        let (title, body) = match (locale, n == 0) {
+            (Locale::En, true) => (
+                "Safe Mode active (explicitly requested)".to_string(),
+                format!(
+                    "Safe Mode was explicitly requested. Extensions are disabled for this session and {tabs} restored tab(s) remain suspended until selected."
+                ),
+            ),
+            (Locale::En, false) => (
                 "Safe Mode active after repeated crashes".to_string(),
                 format!(
                     "Detected {n} consecutive unclean exits. Extensions are disabled for this session and {tabs} restored tab(s) remain suspended until selected."
                 ),
             ),
-            Locale::Tr => (
+            (Locale::Tr, true) => (
+                "Güvenli Mod etkin (elle istendi)".to_string(),
+                format!(
+                    "Güvenli Mod elle etkinleştirildi. Bu oturumda uzantılar devre dışı bırakıldı ve geri yüklenen {tabs} sekme seçilene kadar askıda tutuluyor."
+                ),
+            ),
+            (Locale::Tr, false) => (
                 "Tekrarlanan çökmeler sonrası Güvenli Mod etkin".to_string(),
                 format!(
                     "Art arda {n} beklenmedik kapanma algılandı. Bu oturumda uzantılar devre dışı bırakıldı ve geri yüklenen {tabs} sekme seçilene kadar askıda tutuluyor."

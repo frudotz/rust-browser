@@ -11,7 +11,10 @@ use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_extensions::ExtensionRuntimeMode;
 use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_net_proxy::LocalEnforcementProxy;
-use rb_storage::session::{ActiveSessionLease, RecoveryMode, SessionStartupDecision, SessionStore};
+use rb_storage::session::{
+    ActiveSessionLease, RecoveryMode, SAFE_MODE_CRASH_THRESHOLD, SessionReadonlySummary,
+    SessionStartupDecision, SessionStore,
+};
 use rb_storage::vault::{ProfileKeyFileProvider, VaultError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -111,6 +114,44 @@ pub struct CefLaunchPlan {
     pub args: Vec<String>,
 }
 
+/// Privacy-safe summary of session recovery metadata suitable for CLI JSON & Debug output
+/// (strictly omits persisted tab URLs and page titles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RedactedSessionSummary {
+    pub session_generation: u64,
+    pub recovery_mode: RecoveryMode,
+    pub consecutive_unclean_exits: u32,
+    pub saved_tab_count: usize,
+}
+
+impl RedactedSessionSummary {
+    fn from_decision(decision: &SessionStartupDecision) -> Self {
+        Self {
+            session_generation: decision.session_generation,
+            recovery_mode: decision.recovery_mode,
+            consecutive_unclean_exits: decision.consecutive_unclean_exits,
+            saved_tab_count: decision.tabs.len(),
+        }
+    }
+}
+
+/// One-shot staged CEF launch artifacts produced WITHOUT acquiring a live exclusive session lease
+/// (intended for short-lived staging helpers that cannot supervise an external browser process).
+/// Reads authenticated crash state read-only so repeated invocations never record false crashes.
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedCefLaunch {
+    pub plan: CefLaunchPlan,
+    pub runtime_session_dir: Option<PathBuf>,
+    pub readonly_session_summary: Option<SessionReadonlySummary>,
+    pub session_lease_held: bool,
+}
+
+impl StagedCefLaunch {
+    pub fn cleanup(&self) -> std::io::Result<()> {
+        cleanup_runtime_session_dir(self.runtime_session_dir.as_deref())
+    }
+}
+
 #[derive(Serialize)]
 pub struct PreparedCefLaunch {
     pub plan: CefLaunchPlan,
@@ -118,9 +159,14 @@ pub struct PreparedCefLaunch {
     /// isolating Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden
     /// store. Note: writable by the same OS UID for Chromium `_metadata` creation.
     pub runtime_session_dir: Option<PathBuf>,
-    /// Authenticated crash-recovery startup decision from [`SessionStore::begin_session`]
-    /// (`Some` for `ProfileKind::Human`, `None` for non-Human profiles).
-    pub session_startup: Option<SessionStartupDecision>,
+    /// Privacy-redacted crash-recovery summary safe for JSON & Debug output (zero tab URLs/titles).
+    pub session_summary: Option<RedactedSessionSummary>,
+    /// True when this launch holds an active exclusive OS session lease (`ProfileKind::Human`).
+    pub session_lease_held: bool,
+    /// Full authenticated crash-recovery startup decision for in-process shell restoration ONLY.
+    /// Explicitly excluded from `Serialize` and `Debug` to prevent leaking private tab URLs/titles.
+    #[serde(skip)]
+    session_startup: Option<SessionStartupDecision>,
     /// Retained strong reference to the live enforcement proxy so it stays bound throughout
     /// browser execution until `PreparedCefLaunch` is dropped (M5).
     #[serde(skip)]
@@ -136,11 +182,47 @@ impl std::fmt::Debug for PreparedCefLaunch {
         f.debug_struct("PreparedCefLaunch")
             .field("plan", &self.plan)
             .field("runtime_session_dir", &self.runtime_session_dir)
-            .field("session_startup", &self.session_startup)
+            .field("session_summary", &self.session_summary)
             .field("has_bound_proxy", &self._bound_proxy.is_some())
-            .field("has_session_lease", &self.session_lease.is_some())
+            .field("session_lease_held", &self.session_lease_held)
             .finish()
     }
+}
+
+fn cleanup_runtime_session_dir(dir: Option<&Path>) -> std::io::Result<()> {
+    let Some(dir) = dir else {
+        return Ok(());
+    };
+    if !dir.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Ok(md) = std::fs::symlink_metadata(&p) {
+                        if md.file_type().is_symlink() {
+                            continue;
+                        }
+                        if md.is_dir() {
+                            stack.push(p);
+                        } else {
+                            let _ = std::fs::set_permissions(
+                                &p,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir)
 }
 
 impl PreparedCefLaunch {
@@ -152,6 +234,11 @@ impl PreparedCefLaunch {
         self.session_lease.as_ref()
     }
 
+    /// Access the full authenticated startup decision (including restored tab metadata) in-process.
+    pub fn session_startup(&self) -> Option<&SessionStartupDecision> {
+        self.session_startup.as_ref()
+    }
+
     /// Persist a clean browser exit, resetting the crash-loop counter and releasing the exclusive
     /// session lease. Must be called with the same `ProfileHandle` that prepared the launch.
     pub fn mark_clean_shutdown(
@@ -159,46 +246,16 @@ impl PreparedCefLaunch {
         profile: &ProfileHandle,
     ) -> Result<(), DesktopLaunchError> {
         if let Some(lease) = self.session_lease.take() {
+            self.session_lease_held = false;
             let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
             store.mark_clean_shutdown(lease)?;
         }
         Ok(())
     }
+
     /// Explicitly remove the per-session materialized runtime extensions directory after CEF exits.
     pub fn cleanup(&self) -> std::io::Result<()> {
-        let Some(dir) = &self.runtime_session_dir else {
-            return Ok(());
-        };
-        if !dir.exists() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut stack = vec![dir.clone()];
-            while let Some(d) = stack.pop() {
-                let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
-                if let Ok(rd) = std::fs::read_dir(&d) {
-                    for e in rd.flatten() {
-                        let p = e.path();
-                        if let Ok(md) = std::fs::symlink_metadata(&p) {
-                            if md.file_type().is_symlink() {
-                                continue;
-                            }
-                            if md.is_dir() {
-                                stack.push(p);
-                            } else {
-                                let _ = std::fs::set_permissions(
-                                    &p,
-                                    std::fs::Permissions::from_mode(0o600),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        std::fs::remove_dir_all(dir)
+        cleanup_runtime_session_dir(self.runtime_session_dir.as_deref())
     }
 }
 
@@ -464,14 +521,19 @@ pub fn prepare_verified_cef_launch_with_recovery(
 
     // 2. For Human profiles, acquire the exclusive authenticated SessionStore lease and enforce
     //    the crash-loop circuit breaker (never downgrade SafeModeLazyRestore!).
-    let (session_lease, session_startup, effective_recovery) =
+    let (session_lease, session_startup, session_summary, effective_recovery) =
         if profile.kind() == ProfileKind::Human {
             let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
-            let (lease, decision) = store.begin_session()?;
+            let (lease, mut decision) = store.begin_session()?;
             let effective = combine_recovery_mode(decision.recovery_mode, requested_recovery_mode);
-            (Some(lease), Some(decision), effective)
+            // Synchronize the startup decision's recovery_mode with the effective mode so
+            // downstream shell restoration (e.g. CompanionShellState::apply_session_startup_decision)
+            // never eagerly restores tabs when SafeModeLazyRestore was explicitly requested!
+            decision.recovery_mode = effective;
+            let summary = RedactedSessionSummary::from_decision(&decision);
+            (Some(lease), Some(decision), Some(summary), effective)
         } else {
-            (None, None, requested_recovery_mode)
+            (None, None, None, requested_recovery_mode)
         };
 
     // 3. Materialize verified runtime extensions (suppressed completely in SafeModeLazyRestore!).
@@ -495,29 +557,110 @@ pub fn prepare_verified_cef_launch_with_recovery(
         Ok(plan) => Ok(PreparedCefLaunch {
             plan,
             runtime_session_dir: session_dir,
+            session_summary,
+            session_lease_held: session_lease.is_some(),
             session_startup,
             _bound_proxy: bound_proxy.cloned(),
             session_lease,
         }),
         Err(e) => {
-            if let Some(dir) = session_dir {
-                let dummy = PreparedCefLaunch {
-                    plan: CefLaunchPlan {
-                        runtime_mode: ExtensionRuntimeMode::Disabled,
-                        recovery_mode: effective_recovery,
-                        profile_kind: profile.kind(),
-                        user_data_dir: profile.data_dir().to_path_buf(),
-                        start_url: String::new(),
-                        verified_extension_dirs: Vec::new(),
-                        args: Vec::new(),
-                    },
-                    runtime_session_dir: Some(dir),
-                    session_startup: None,
-                    _bound_proxy: None,
-                    session_lease: None,
-                };
-                let _ = dummy.cleanup();
+            let _ = cleanup_runtime_session_dir(session_dir.as_deref());
+            Err(e)
+        }
+    }
+}
+
+/// Stage verified CEF launch artifacts for a short-lived one-shot helper WITHOUT acquiring or
+/// mutating the live `SessionStore` lease.
+///
+/// Inspects authenticated crash state read-only via [`SessionStore::inspect_readonly_summary`] so:
+/// - Repeated staging calls NEVER record false crashes;
+/// - Profiles already in `SafeModeLazyRestore` still suppress extensions and force `about:blank`.
+pub fn stage_cef_launch_without_lease(
+    profile: &ProfileHandle,
+    registry: Option<&ExtensionRegistry>,
+    start_url_raw: &str,
+    lang: Option<&str>,
+    bound_proxy: Option<&BoundEnforcementProxy>,
+    requested_recovery_mode: RecoveryMode,
+) -> Result<StagedCefLaunch, DesktopLaunchError> {
+    profile.verify_directory_identity()?;
+    let start_url = validate_start_url(start_url_raw)?;
+    let user_data_str = validate_cli_path(profile.data_dir(), false)?;
+    let safe_lang = lang.map(validate_lang_tag).transpose()?;
+    let proxy_port = bound_proxy.map(BoundEnforcementProxy::port);
+    if proxy_port == Some(0) {
+        return Err(DesktopLaunchError::ForbiddenArgument(
+            "--proxy-server port 0".into(),
+        ));
+    }
+
+    match profile.kind() {
+        ProfileKind::Human => {
+            if let Some(reg) = registry
+                && (reg.profile().kind() != ProfileKind::Human
+                    || reg.profile().data_dir() != profile.data_dir())
+            {
+                return Err(DesktopLaunchError::RegistryProfileMismatch);
             }
+        }
+        kind @ (ProfileKind::Agent | ProfileKind::Ephemeral) => {
+            if registry.is_some() {
+                return Err(DesktopLaunchError::ExtensionsForbiddenOnProfile(kind));
+            }
+            if proxy_port.is_none() {
+                return Err(DesktopLaunchError::MissingProxyForNonHumanProfile(kind));
+            }
+        }
+    }
+
+    let (readonly_summary, effective_recovery) = if profile.kind() == ProfileKind::Human {
+        let summary = SessionStore::inspect_readonly_summary(profile, &ProfileKeyFileProvider)?;
+        let projected_unclean = if summary.startup_in_progress {
+            summary.consecutive_unclean_exits.saturating_add(1)
+        } else {
+            summary.consecutive_unclean_exits
+        };
+        let inspected_mode =
+            if summary.safe_mode_active || projected_unclean >= SAFE_MODE_CRASH_THRESHOLD {
+                RecoveryMode::SafeModeLazyRestore
+            } else if projected_unclean > 0 {
+                RecoveryMode::CrashRestore
+            } else {
+                RecoveryMode::Normal
+            };
+        (
+            Some(summary),
+            combine_recovery_mode(inspected_mode, requested_recovery_mode),
+        )
+    } else {
+        (None, requested_recovery_mode)
+    };
+
+    let (session_dir, runtime_dirs) = match (profile.kind(), registry, effective_recovery) {
+        (ProfileKind::Human, Some(reg), mode) if mode != RecoveryMode::SafeModeLazyRestore => {
+            reg.materialize_verified_runtime_extensions()?
+        }
+        _ => (None, Vec::new()),
+    };
+
+    match build_plan_from_validated(
+        profile,
+        &user_data_str,
+        start_url,
+        safe_lang,
+        proxy_port,
+        runtime_dirs,
+        effective_recovery,
+    ) {
+        Ok(plan) => Ok(StagedCefLaunch {
+            plan,
+            runtime_session_dir: session_dir,
+            readonly_session_summary: readonly_summary,
+            session_lease_held: false,
+        }),
+        Err(e) => {
+            let _ = cleanup_runtime_session_dir(session_dir.as_deref());
             Err(e)
         }
     }
@@ -773,7 +916,8 @@ mod tests {
             .unwrap();
 
         // Simulate 3 consecutive crashes on live Human launches (dropping PreparedCefLaunch
-        // without calling mark_clean_shutdown).
+        // without calling mark_clean_shutdown), saving a sensitive tab on launch #1 to verify
+        // both privacy redaction and explicit safe-mode tab suspension!
         for attempt in 1..=3 {
             let launched = prepare_verified_cef_launch(
                 &human,
@@ -785,13 +929,27 @@ mod tests {
             .unwrap();
             assert_eq!(
                 launched
-                    .session_startup
-                    .as_ref()
+                    .session_startup()
                     .unwrap()
                     .consecutive_unclean_exits,
                 attempt - 1
             );
             assert!(launched.session_lease().is_some());
+            assert!(launched.session_lease_held);
+            if attempt == 1 {
+                let store = SessionStore::open(human.clone(), &ProfileKeyFileProvider).unwrap();
+                store
+                    .save_tabs(
+                        launched.session_lease().unwrap(),
+                        &[(
+                            "https://private.example/secret-report",
+                            "Confidential Medical Record",
+                            false,
+                        )],
+                        Some(0),
+                    )
+                    .unwrap();
+            }
             // Concurrent second live launch on the SAME profile MUST fail closed with SessionAlreadyActive!
             assert!(matches!(
                 prepare_verified_cef_launch(&human, None, "https://example.com/", None, None),
@@ -814,9 +972,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let startup = fourth.session_startup.as_ref().unwrap();
+        let startup = fourth.session_startup().unwrap();
         assert_eq!(startup.consecutive_unclean_exits, 3);
         assert_eq!(startup.recovery_mode, RecoveryMode::SafeModeLazyRestore);
+        assert_eq!(startup.tabs.len(), 1);
         assert_eq!(fourth.plan.recovery_mode, RecoveryMode::SafeModeLazyRestore);
         assert_eq!(fourth.plan.runtime_mode, ExtensionRuntimeMode::Disabled);
         assert_eq!(fourth.plan.start_url, "about:blank");
@@ -830,17 +989,81 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("--load-extension="))
         );
+        // Privacy redaction check: NEITHER JSON serialization NOR Debug output may expose saved
+        // tab URLs or titles!
+        let serialized_json = serde_json::to_string(&fourth).unwrap();
+        let debug_str = format!("{fourth:?}");
+        for forbidden in ["private.example", "secret-report", "Confidential"] {
+            assert!(
+                !serialized_json.contains(forbidden),
+                "JSON leaked `{forbidden}`"
+            );
+            assert!(
+                !debug_str.contains(forbidden),
+                "Debug output leaked `{forbidden}`"
+            );
+        }
+        assert_eq!(fourth.session_summary.as_ref().unwrap().saved_tab_count, 1);
 
         // Clean shutdown resets the crash counter so the subsequent launch returns to Normal.
         fourth.mark_clean_shutdown(&human).unwrap();
+
+        // Explicit SafeModeLazyRestore over a normal startup (consecutive_unclean_exits == 0)
+        // MUST synchronize decision.recovery_mode so CompanionShellState keeps every restored tab
+        // explicitly suspended instead of eagerly restoring tabs!
+        let explicit_safe = prepare_verified_cef_launch_with_recovery(
+            &human,
+            Some(&reg),
+            "https://example.com/",
+            Some("tr"),
+            None,
+            RecoveryMode::SafeModeLazyRestore,
+        )
+        .unwrap();
+        let explicit_decision = explicit_safe.session_startup().unwrap();
+        assert_eq!(explicit_decision.consecutive_unclean_exits, 0);
+        assert_eq!(
+            explicit_decision.recovery_mode,
+            RecoveryMode::SafeModeLazyRestore
+        );
+        let mut shell = crate::shell::CompanionShellState::new(crate::shell::Locale::Tr);
+        shell.restore_from_session_startup(explicit_decision);
+        assert!(shell.safe_mode_notice().is_some());
+        assert_eq!(shell.tabs().len(), 1);
+        assert!(shell.tabs()[0].is_suspended);
+        assert!(!shell.tabs()[0].is_loading);
+        explicit_safe.mark_clean_shutdown(&human).unwrap();
+
+        // Repeated one-shot stage_cef_launch_without_lease calls MUST NEVER record false crashes!
+        for _ in 0..4 {
+            let staged = stage_cef_launch_without_lease(
+                &human,
+                None,
+                "https://example.com/",
+                Some("tr"),
+                None,
+                RecoveryMode::Normal,
+            )
+            .unwrap();
+            assert!(!staged.session_lease_held);
+            assert_eq!(staged.plan.recovery_mode, RecoveryMode::Normal);
+            assert_eq!(
+                staged
+                    .readonly_session_summary
+                    .as_ref()
+                    .unwrap()
+                    .consecutive_unclean_exits,
+                0
+            );
+        }
+
         let recovered =
             prepare_verified_cef_launch(&human, None, "https://example.com/", Some("tr"), None)
                 .unwrap();
         assert_eq!(recovered.plan.recovery_mode, RecoveryMode::Normal);
         assert_eq!(
             recovered
-                .session_startup
-                .as_ref()
+                .session_startup()
                 .unwrap()
                 .consecutive_unclean_exits,
             0

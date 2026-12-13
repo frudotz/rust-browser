@@ -441,18 +441,12 @@ pub fn parse_canonical_allowlist_host(raw: &str) -> Result<String, UpdateError> 
             "allowlist host must be a valid DNS domain",
         ));
     };
-    if d.is_empty() || d.len() > 253 {
+    if d.is_empty() || d.len() > 253 || d.ends_with('.') {
         return Err(UpdateError::InvalidTrustPolicy(
             "malformed allowlist hostname",
         ));
     }
-    let check_domain = d.strip_suffix('.').unwrap_or(&d);
-    if check_domain.is_empty() {
-        return Err(UpdateError::InvalidTrustPolicy(
-            "malformed allowlist hostname",
-        ));
-    }
-    for label in check_domain.split('.') {
+    for label in d.split('.') {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -1040,6 +1034,8 @@ mod tests {
             "foo.bar-.example",
             "foo_bar.example",
             ".leading.example",
+            "trailing.example.",
+            ".",
         ] {
             assert!(
                 parse_canonical_allowlist_host(bad_host).is_err(),

@@ -1,10 +1,15 @@
 //! Cross-platform Stage K CLI & worker integration tests for B4 OS-sandboxed `reader-sanitize`
 //! and unified Human-profile `desktop-session`.
 
+#[cfg(any(target_os = "macos", windows))]
 use std::io::Write;
+#[cfg(any(target_os = "macos", windows))]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(any(target_os = "macos", windows))]
+use std::process::Stdio;
 
+#[cfg(any(target_os = "macos", windows))]
 fn sibling_worker_bin() -> PathBuf {
     let cli = PathBuf::from(env!("CARGO_BIN_EXE_rb-cli"));
     let bin_name = if cfg!(windows) {
@@ -187,10 +192,6 @@ fn cli_reader_sanitize_runs_inside_os_sandbox_and_rejects_bad_inputs() {
             direct_doc["policy_proof"]["os_sandbox"].is_null(),
             "directly invoked unsandboxed worker must NEVER claim active os_sandbox isolation: {direct_doc}"
         );
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (sibling_worker_bin(), Stdio::null(), Write::flush);
     }
 }
 

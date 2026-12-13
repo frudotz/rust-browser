@@ -1,5 +1,6 @@
 //! Standalone `rb-parser-worker` binary designed to execute inside a deny-default OS sandbox.
 
+use rb_parser_worker::reader::{ReaderSanitizeRequest, sanitize_reader_html};
 use rb_parser_worker::{ParseRequest, parse_semantic};
 use std::io::{self, ErrorKind, Read, Write};
 
@@ -269,10 +270,51 @@ fn main() {
         return;
     }
 
+    const MAX_STDIN_BYTES: usize = 5 * 1024 * 1024;
     let mut input = Vec::new();
-    if let Err(e) = io::stdin().take(5 * 1024 * 1024).read_to_end(&mut input) {
+    if let Err(e) = io::stdin()
+        .take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+    {
         eprintln!("stdin read error: {e}");
         std::process::exit(2);
+    }
+    if input.len() > MAX_STDIN_BYTES {
+        eprintln!("stdin exceeds maximum allowed size ({MAX_STDIN_BYTES} bytes)");
+        std::process::exit(2);
+    }
+
+    if args.iter().any(|a| a == "--reader-sanitize") {
+        let req: ReaderSanitizeRequest = match serde_json::from_slice(&input) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("invalid reader sanitize JSON request: {e}");
+                std::process::exit(3);
+            }
+        };
+        match sanitize_reader_html(&req) {
+            Ok(mut doc) => {
+                #[cfg(target_os = "linux")]
+                {
+                    doc.policy_proof.os_sandbox = Some(linux_status.mechanism_name().to_string());
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    doc.policy_proof.os_sandbox =
+                        rb_parser_worker::sandbox::active_os_sandbox_name().map(str::to_string);
+                }
+                let out = serde_json::to_vec(&doc).expect("serialize sanitized reader doc");
+                if let Err(e) = io::stdout().write_all(&out) {
+                    eprintln!("stdout write error: {e}");
+                    std::process::exit(4);
+                }
+            }
+            Err(e) => {
+                eprintln!("reader sanitize rejected: {e}");
+                std::process::exit(5);
+            }
+        }
+        return;
     }
 
     let req: ParseRequest = match serde_json::from_slice(&input) {

@@ -1115,6 +1115,30 @@ pub fn run_sandboxed_parse(
     serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
 }
 
+/// Run the B4 Tier-1 Offline Reader HTML sanitizer (`--reader-sanitize`) strictly inside the
+/// active OS kernel sandbox (macOS Seatbelt, Linux seccomp-bpf/Landlock, Windows AppContainer)
+/// with bounded wall-clock timeout and output caps.
+pub fn run_sandboxed_reader_sanitize(
+    worker_bin: &Path,
+    req: &crate::reader::ReaderSanitizeRequest,
+) -> Result<crate::reader::SanitizedReaderDocument, SandboxError> {
+    let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    #[cfg(windows)]
+    let stdout_bytes = crate::win_sandbox::run_windows_appcontainer_bounded(
+        worker_bin,
+        &["--reader-sanitize"],
+        Some(payload),
+        DEFAULT_TIMEOUT,
+        MAX_OUTPUT_BYTES,
+    )?;
+    #[cfg(not(windows))]
+    let stdout_bytes = {
+        let cmd = build_sandboxed_command(worker_bin, &["--reader-sanitize"])?;
+        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?
+    };
+    serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

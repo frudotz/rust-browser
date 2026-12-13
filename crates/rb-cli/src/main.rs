@@ -22,8 +22,11 @@ use rb_extensions::manifest::{
 use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
-use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_parser_worker::sandbox::{
+    active_os_sandbox_name, build_sandboxed_command, run_sandboxed_parse,
+};
 use rb_storage::downloads::sanitize_download_filename;
+use rb_storage::os_key::os_key_backend_name;
 use rb_storage::session::{RecoveryMode, SAFE_MODE_CRASH_THRESHOLD, SessionStore};
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::{CredentialVault, ProfileKeyFileProvider};
@@ -389,8 +392,12 @@ fn main() {
                     let mut line = String::new();
                     let bytes = io::Read::take(io::stdin().lock(), 128).read_line(&mut line)?;
                     let _ = prepared.cleanup();
-                    if bytes > 0 && line.trim() == "clean-shutdown" {
-                        prepared.mark_clean_shutdown(&profile)?;
+                    if bytes > 0
+                        && line.trim() == "clean-shutdown"
+                        && let Err(e) = prepared.mark_clean_shutdown(&profile)
+                    {
+                        eprintln!("error: failed to record clean shutdown: {e}");
+                        std::process::exit(1);
                     }
                     Ok(None)
                 } else if is_prepare {
@@ -738,16 +745,127 @@ fn main() {
                 }
             }
         }
+        Some("sandbox-self-test") => {
+            if args.len() > 2 {
+                eprintln!("error: unexpected extra arguments for sandbox-self-test");
+                std::process::exit(2);
+            }
+            let Some(bin) = find_sibling_worker() else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error_category": "missing_sandboxed_worker_binary",
+                        "sandbox_mechanism": active_os_sandbox_name(),
+                    })
+                );
+                std::process::exit(1);
+            };
+            let live_tcp = match std::net::TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => l,
+                Err(_) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error_category": "loopback_bind_failed"})
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let port_str = live_tcp
+                .local_addr()
+                .map(|a| a.port().to_string())
+                .unwrap_or_else(|_| "80".to_string());
+            let mut probe_cmd =
+                match build_sandboxed_command(&bin, &["--self-test-sandbox-escape", &port_str]) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": false,
+                                "error_category": "unsupported_os_sandbox_platform",
+                                "sandbox_mechanism": active_os_sandbox_name(),
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            probe_cmd
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let out = {
+                let _spawn_guard = rb_core::acquire_spawn_fd_lock();
+                probe_cmd.output()
+            };
+            drop(live_tcp);
+            let out = match out {
+                Ok(o) if o.status.success() => o,
+                _ => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error_category": "sandbox_escape_probe_failed",
+                            "sandbox_mechanism": active_os_sandbox_name(),
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let probe_report: serde_json::Value =
+                match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    Ok(v) if v["all_permission_denied"] == true => v,
+                    _ => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": false,
+                                "error_category": "sandbox_probe_not_all_denied",
+                            })
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            let positive_ok = run_sandboxed_parse(
+                &bin,
+                &ParseRequest {
+                    url: "https://example.com/self-test".to_string(),
+                    html: "<html><head><title>SelfTest</title></head><body><input type=\"password\" value=\"SECRET\"></body></html>".to_string(),
+                    previous_hash: None,
+                },
+            )
+            .is_ok_and(|doc| doc.title == "SelfTest" && !doc.markdown.contains("SECRET"));
+            if !positive_ok {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error_category": "sandbox_positive_parse_failed",
+                    })
+                );
+                std::process::exit(1);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "sandbox_mechanism": active_os_sandbox_name(),
+                    "os_key_backend": os_key_backend_name(),
+                    "escape_probe": probe_report,
+                    "positive_parse_ok": true,
+                }))
+                .unwrap()
+            );
+        }
         Some("cri-report") => {
             if args.len() > 2 {
                 eprintln!("error: unexpected extra arguments for cri-report");
                 std::process::exit(2);
             }
-            // Evidence-backed, platform-scoped security gates (MAJOR #6):
-            // `seatbelt_sandbox_100pct` remains FALSE because Stage D proved macOS ARM64 helper
-            // Seatbelt (8/8) only; active Chromium renderer sandbox and Linux/Windows OS sandbox
-            // verification remain open. Numeric CRI scores are explicitly labeled as engineering
-            // estimates until full GA workflow benchmarks are executed.
+            // Evidence-backed, platform-scoped security gates:
+            // `seatbelt_sandbox_100pct` remains FALSE because active Chromium renderer sandbox
+            // across all platforms and Windows AppContainer parser sandbox proofs remain open
+            // (macOS Seatbelt + Linux Landlock/seccomp-bpf parser worker proofs are now closed!).
             let security = SecurityGateStatus {
                 seatbelt_sandbox_100pct: false,
                 b1_network_ssrf_closed: true,
@@ -758,11 +876,11 @@ fn main() {
             };
             let scores = CriScores {
                 web_standards_25: 23.5,
-                core_browser_20: 17.5,
+                core_browser_20: 18.0,
                 extensions_15: 13.0,
                 media_comms_10: 7.5,
-                auth_credentials_10: 8.5,
-                ux_accessibility_10: 6.5,
+                auth_credentials_10: 9.0,
+                ux_accessibility_10: 7.0,
                 platform_updates_10: 8.5,
                 p0_min_workflow_score: 2,
             };
@@ -770,16 +888,20 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage F (pre-GUI core)",
+                    "stage": "Stage G (OS sandbox, OS-protected keys & desktop runtime)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
+                    "runtime_capabilities": {
+                        "parser_os_sandbox": active_os_sandbox_name(),
+                        "os_key_backend": os_key_backend_name(),
+                    },
                     "security_gates": security,
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) verified in Stage D; active renderer sandbox & Linux/Windows OS sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "OPEN: macOS ARM64 helper Seatbelt (8/8) + macOS Seatbelt & Linux Landlock/seccomp-bpf parser worker proofs verified; active Chromium renderer & Windows AppContainer sandbox proofs pending",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
                         "zero_gpl_in_permissive_core": "VERIFIED: 179 workspace+external crates audited, 0 GPL/AGPL-only",
-                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor & Windows handle identity checks (PR #1/#5)"
+                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor, Windows handle & OS-protected key binding checks (PR #1/#5/#7)"
                     },
                     "scores": scores,
                     "report": report,
@@ -897,7 +1019,10 @@ fn main() {
                 "  verify-update <manifest.json> [...]       Verify M-of-N P-256 signed update manifest"
             );
             eprintln!(
-                "  cri-report                                Print current Stage F CRI & security gate report"
+                "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
+            );
+            eprintln!(
+                "  cri-report                                Print current Stage G CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

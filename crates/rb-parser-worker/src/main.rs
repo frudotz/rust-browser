@@ -4,6 +4,12 @@ use rb_parser_worker::{ParseRequest, parse_semantic};
 use std::io::{self, ErrorKind, Read, Write};
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rb_parser_worker::sandbox::enter_linux_worker_sandbox() {
+        eprintln!("linux worker sandbox enforcement failed: {e}");
+        std::process::exit(98);
+    }
+
     let args: Vec<String> = std::env::args().collect();
 
     // B1 negative sandbox self-test: attempts forbidden reads, writes, network to a LIVE local
@@ -36,6 +42,7 @@ fn main() {
 
         let all_denied = etc_denied && write_denied && net_denied && fork_denied;
         let report = serde_json::json!({
+            "sandbox_mechanism": rb_parser_worker::sandbox::active_os_sandbox_name(),
             "etc_read_permission_denied": etc_denied,
             "tmp_write_permission_denied": write_denied,
             "tcp_connect_permission_denied": net_denied,

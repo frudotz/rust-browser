@@ -3,7 +3,13 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
@@ -26,14 +32,32 @@ use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 #[cfg(unix)]
 use rb_governor::{SignalState, TabLiveProbe};
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use rb_parser_worker::ParseRequest;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use rb_parser_worker::sandbox::{build_sandboxed_command, run_sandboxed_parse};
 #[cfg(unix)]
 use serde_json::json;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn worker_binary_path() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
@@ -45,9 +69,15 @@ fn worker_binary_path() -> PathBuf {
     PathBuf::from("rb-parser-worker")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 #[test]
-fn b1_non_macos_parser_sandbox_fails_closed() {
+fn b1_unsupported_platform_parser_sandbox_fails_closed() {
     let err = rb_parser_worker::sandbox::build_sandboxed_command(
         std::path::Path::new("rb-parser-worker"),
         &[],
@@ -59,9 +89,15 @@ fn b1_non_macos_parser_sandbox_fails_closed() {
     ));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 #[test]
-fn b1_parser_worker_seatbelt_permission_denied_against_live_tcp_and_fs() {
+fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     let bin = worker_binary_path();
     assert!(
         bin.is_file(),

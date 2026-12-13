@@ -15,7 +15,7 @@ use rb_storage::session::{
     ActiveSessionLease, RecoveryMode, SAFE_MODE_CRASH_THRESHOLD, SessionReadonlySummary,
     SessionStartupDecision, SessionStore,
 };
-use rb_storage::vault::{ProfileKeyFileProvider, VaultError};
+use rb_storage::vault::{MasterKeyProvider, ProfileKeyFileProvider, VaultError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -240,14 +240,21 @@ impl PreparedCefLaunch {
     }
 
     /// Persist a clean browser exit, resetting the crash-loop counter and releasing the exclusive
-    /// session lease. Must be called with the same `ProfileHandle` that prepared the launch.
-    pub fn mark_clean_shutdown(
+    /// session lease using the default [`ProfileKeyFileProvider`].
+    pub fn mark_clean_shutdown(self, profile: &ProfileHandle) -> Result<(), DesktopLaunchError> {
+        self.mark_clean_shutdown_with_provider(profile, &ProfileKeyFileProvider)
+    }
+
+    /// Persist a clean browser exit using a caller-supplied [`MasterKeyProvider`] (such as
+    /// `WindowsDpapiKeyProvider`, `MacOsKeychainKeyProvider`, or `ProfileKeyFileProvider`).
+    pub fn mark_clean_shutdown_with_provider(
         mut self,
         profile: &ProfileHandle,
+        key_provider: &dyn MasterKeyProvider,
     ) -> Result<(), DesktopLaunchError> {
         if let Some(lease) = self.session_lease.take() {
             self.session_lease_held = false;
-            let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
+            let store = SessionStore::open(profile.clone(), key_provider)?;
             store.mark_clean_shutdown(lease)?;
         }
         Ok(())
@@ -488,6 +495,28 @@ pub fn prepare_verified_cef_launch_with_recovery(
     bound_proxy: Option<&BoundEnforcementProxy>,
     requested_recovery_mode: RecoveryMode,
 ) -> Result<PreparedCefLaunch, DesktopLaunchError> {
+    prepare_verified_cef_launch_with_provider(
+        profile,
+        registry,
+        start_url_raw,
+        lang,
+        bound_proxy,
+        requested_recovery_mode,
+        &ProfileKeyFileProvider,
+    )
+}
+
+/// Prepare a live CEF 158 Chrome Style launch session using an explicit [`MasterKeyProvider`]
+/// (e.g. `OsProtectedKeyProvider` / `WindowsDpapiKeyProvider` / `MacOsKeychainKeyProvider`).
+pub fn prepare_verified_cef_launch_with_provider(
+    profile: &ProfileHandle,
+    registry: Option<&ExtensionRegistry>,
+    start_url_raw: &str,
+    lang: Option<&str>,
+    bound_proxy: Option<&BoundEnforcementProxy>,
+    requested_recovery_mode: RecoveryMode,
+    key_provider: &dyn MasterKeyProvider,
+) -> Result<PreparedCefLaunch, DesktopLaunchError> {
     // 1. Validate EVERY input BEFORE opening session state or creating any session directory (MINOR #4).
     profile.verify_directory_identity()?;
     let start_url = validate_start_url(start_url_raw)?;
@@ -523,7 +552,7 @@ pub fn prepare_verified_cef_launch_with_recovery(
     //    the crash-loop circuit breaker (never downgrade SafeModeLazyRestore!).
     let (session_lease, session_startup, session_summary, effective_recovery) =
         if profile.kind() == ProfileKind::Human {
-            let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
+            let store = SessionStore::open(profile.clone(), key_provider)?;
             let (lease, mut decision) = store.begin_session()?;
             let effective = combine_recovery_mode(decision.recovery_mode, requested_recovery_mode);
             // Synchronize the startup decision's recovery_mode with the effective mode so

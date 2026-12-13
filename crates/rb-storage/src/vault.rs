@@ -71,6 +71,8 @@ pub enum VaultError {
     MalformedStorageFormat,
     #[error("profile session is already owned by another active instance")]
     SessionAlreadyActive,
+    #[error("OS keychain / credential store unavailable: {0}")]
+    OsKeychainUnavailable(&'static str),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -90,6 +92,7 @@ impl VaultError {
             Self::IntegrityCheckFailed => "integrity_check_failed",
             Self::MalformedStorageFormat => "malformed_storage_format",
             Self::SessionAlreadyActive => "session_already_active",
+            Self::OsKeychainUnavailable(_) => "os_keychain_unavailable",
             Self::Io(_) => "io_error",
         }
     }

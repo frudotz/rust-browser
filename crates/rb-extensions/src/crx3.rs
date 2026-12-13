@@ -29,7 +29,7 @@ use rsa::signature::{DigestVerifier, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
@@ -725,7 +725,9 @@ fn preflight_raw_zip_central_directory(
     let mut entries = Vec::with_capacity(total_entries);
     let mut seen_folded = BTreeSet::new();
     let mut seen_offsets = BTreeSet::new();
-    let mut total_tree_nodes = BTreeSet::new();
+    // Maps case-folded path prefix -> exact original spelling; rejects conflicting parent spellings
+    // (e.g. `Dir/a.js` vs `dir/b.js`) AND enforces exact 1:1 tree node quota counting!
+    let mut tree_node_spellings: BTreeMap<String, String> = BTreeMap::new();
 
     while pos < cd_end {
         if pos + 46 > cd_end || zip_bytes[pos..pos + 4] != CD_SIG {
@@ -775,18 +777,30 @@ fn preflight_raw_zip_central_directory(
                 "duplicate or case-colliding raw ZIP entry `{raw_name}`"
             )));
         }
-        // Count every implicit parent directory + entry toward `MAX_EXTENSION_FILES`.
-        let mut cur = String::new();
+        // Enforce consistent parent/node spelling across case-sensitive & case-insensitive FSes
+        // and count every implicit parent directory + entry toward `MAX_EXTENSION_FILES` (M7).
+        let mut cur_folded = String::new();
+        let mut cur_exact = String::new();
         for comp in &components {
-            if !cur.is_empty() {
-                cur.push('/');
+            if !cur_folded.is_empty() {
+                cur_folded.push('/');
+                cur_exact.push('/');
             }
-            cur.push_str(&comp.to_ascii_lowercase());
-            total_tree_nodes.insert(cur.clone());
-            if total_tree_nodes.len() > MAX_EXTENSION_FILES {
-                return Err(Crx3Error::UnsafeZipEntry(format!(
-                    "ZIP archive total files + implicit directories exceeds {MAX_EXTENSION_FILES}"
-                )));
+            cur_folded.push_str(&comp.to_ascii_lowercase());
+            cur_exact.push_str(comp);
+            if let Some(prev_exact) = tree_node_spellings.get(&cur_folded) {
+                if prev_exact != &cur_exact {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "conflicting case spelling for ZIP path `{cur_exact}` vs `{prev_exact}`"
+                    )));
+                }
+            } else {
+                tree_node_spellings.insert(cur_folded.clone(), cur_exact.clone());
+                if tree_node_spellings.len() > MAX_EXTENSION_FILES {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "ZIP archive total files + implicit directories exceeds {MAX_EXTENSION_FILES}"
+                    )));
+                }
             }
         }
         entries.push(PreflightZipEntry {
@@ -1443,6 +1457,17 @@ mod tests {
         ]);
         assert!(matches!(
             extract_verified_crx3_zip(&case_dup, out4.path()),
+            Err(Crx3Error::UnsafeZipEntry(_))
+        ));
+
+        // Case-colliding parent directory spelling (`Dir/a.js` vs `dir/b.js`) MUST be rejected (M7)!
+        let out5 = tempfile::tempdir().unwrap();
+        let dir_case_conflict = make_zip(&[
+            ("Dir/a.js", b"1", Some(0o100644)),
+            ("dir/b.js", b"2", Some(0o100644)),
+        ]);
+        assert!(matches!(
+            extract_verified_crx3_zip(&dir_case_conflict, out5.path()),
             Err(Crx3Error::UnsafeZipEntry(_))
         ));
 

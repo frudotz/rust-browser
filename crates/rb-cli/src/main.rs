@@ -27,24 +27,22 @@ fn find_sibling_worker() -> Option<PathBuf> {
 }
 
 fn parse_hex_sha256(hex_str: &str) -> Result<[u8; 32], String> {
-    let decoded =
-        hex::decode(hex_str.trim()).map_err(|e| format!("invalid publisher sha256 hex: {e}"))?;
-    if decoded.len() != 32 {
-        return Err("publisher sha256 must be exactly 32 bytes (64 hex chars)".into());
+    if hex_str.len() != 64 {
+        return Err("publisher sha256 must be exactly 64 raw hex chars".into());
     }
+    let decoded = hex::decode(hex_str).map_err(|e| format!("invalid publisher sha256 hex: {e}"))?;
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&decoded);
     Ok(arr)
 }
 
 fn validate_chromium_extension_id(id: &str) -> Result<String, String> {
-    let trimmed = id.trim();
-    if trimmed.len() != 32 || !trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+    if id.len() != 32 || !id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
         return Err(format!(
-            "invalid --expected-id `{id}`; must be 32 lowercase characters in a..=p"
+            "invalid --expected-id `{id}`; must be 32 raw lowercase characters in a..=p"
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(id.to_string())
 }
 
 /// Strict CRX3 CLI flag parser: rejects ALL unknown arguments or malformed security options (M1).

@@ -282,29 +282,37 @@ impl PermissionDiff {
         // Per-script effective content-script scope check (M6):
         // Every `(new_cs, m)` must be covered by some `old_cs` that matched `m` AND whose
         // `exclude_matches` is a subset of `new_cs.exclude_matches` (no loosened exclusions!).
+        // Store unique dropped exclusion strings (NEVER Cartesian `(m, dropped)` pairs) and
+        // deduplicate `old` scripts by index so output size is strictly linear in `old` manifest size.
+        let mut old_by_match: std::collections::BTreeMap<&str, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, old_cs) in old_c.content_scripts.iter().enumerate() {
+            for m in &old_cs.matches {
+                old_by_match.entry(m.as_str()).or_default().push(idx);
+            }
+        }
         let mut added_content_script_matches = BTreeSet::new();
         let mut removed_content_script_exclude_matches = BTreeSet::new();
-        for new_cs in &new_c.content_scripts {
+        let mut reported_old_excls: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (new_idx, new_cs) in new_c.content_scripts.iter().enumerate() {
             for m in &new_cs.matches {
-                let matching_old: Vec<&NormalizedContentScript> = old_c
-                    .content_scripts
-                    .iter()
-                    .filter(|old_cs| old_cs.matches.contains(m))
-                    .collect();
-                if matching_old.is_empty() {
+                let Some(old_indices) = old_by_match.get(m.as_str()) else {
                     added_content_script_matches.insert(m.clone());
-                } else {
-                    let covered_without_loosening = matching_old
-                        .iter()
-                        .any(|old_cs| old_cs.exclude_matches.is_subset(&new_cs.exclude_matches));
-                    if !covered_without_loosening {
-                        // Record every exclusion removed relative to the matching old script(s).
-                        for old_cs in matching_old {
-                            for dropped in
-                                old_cs.exclude_matches.difference(&new_cs.exclude_matches)
+                    continue;
+                };
+                let covered_without_loosening = old_indices.iter().any(|&old_idx| {
+                    old_c.content_scripts[old_idx]
+                        .exclude_matches
+                        .is_subset(&new_cs.exclude_matches)
+                });
+                if !covered_without_loosening {
+                    for &old_idx in old_indices {
+                        if reported_old_excls.insert((new_idx, old_idx)) {
+                            for dropped in old_c.content_scripts[old_idx]
+                                .exclude_matches
+                                .difference(&new_cs.exclude_matches)
                             {
-                                removed_content_script_exclude_matches
-                                    .insert(format!("{m} (dropped exclude {dropped})"));
+                                removed_content_script_exclude_matches.insert(dropped.clone());
                             }
                         }
                     }

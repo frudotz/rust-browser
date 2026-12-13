@@ -29,7 +29,7 @@
 //!     and explicit domain enablement acknowledgments, failing closed to `SignalState::Unknown`
 //!     whenever any frame, target, or acknowledgment is missing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -117,6 +117,8 @@ enum DomainAck {
     Page,
     Network,
     WebAudio,
+    Runtime,
+    IsolatedPreload,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +129,10 @@ struct SessionState {
     page_ack: bool,
     network_ack: bool,
     webaudio_ack: bool,
+    runtime_ack: bool,
+    isolated_preload_ack: bool,
+    /// Persistent `"rb-evict-isolated"` execution context IDs per `frameId`.
+    isolated_contexts: HashMap<String, i64>,
     /// Active WebSockets tracked strictly by browser-owned `Network.webSocketCreated`/`Closed`.
     open_websockets: HashSet<String>,
     /// Running AudioContexts tracked strictly by browser-owned `WebAudio.contextCreated`/`Changed`.
@@ -135,7 +141,12 @@ struct SessionState {
 
 impl SessionState {
     fn is_fully_instrumented(&self) -> bool {
-        self.fetch_ack && self.page_ack && self.network_ack && self.webaudio_ack
+        self.fetch_ack
+            && self.page_ack
+            && self.network_ack
+            && self.webaudio_ack
+            && self.runtime_ack
+            && self.isolated_preload_ack
     }
 }
 
@@ -143,6 +154,8 @@ struct RedirectTrack {
     hops: usize,
     scheme: String,
 }
+
+pub const MAX_REDIRECT_TRACK_ENTRIES: usize = 4096;
 
 pub struct CdpPipeClient {
     child: Child,
@@ -159,8 +172,9 @@ pub struct CdpPipeClient {
     sessions: HashMap<String, SessionState>,
     /// Tracks pending CDP command IDs for explicit child-session domain enablement ACKs.
     pending_acks: HashMap<u64, (String, DomainAck)>,
-    /// Redirect chain tracking for `Fetch.requestPaused` (enforces max_redirects + HTTPS downgrade).
+    /// Bounded FIFO redirect chain tracking for `Fetch.requestPaused`.
     redirect_tracks: HashMap<String, RedirectTrack>,
+    redirect_order: VecDeque<String>,
     /// Count of browser-side requests blocked by `Fetch.requestPaused` policy/adblock/downgrade.
     cdp_blocked_requests: AtomicUsize,
 }
@@ -213,8 +227,28 @@ fn is_our_proxy_origin(origin: &str, proxy_port: u16) -> bool {
         || origin == format!("127.0.0.1:{proxy_port}")
 }
 
-/// Isolated-world DOM probe (runs inside `Page.createIsolatedWorld`, immune to page JS prototype
-/// tampering; NEVER reads `password.value`).
+const ISOLATED_WORLD_NAME: &str = "rb-evict-isolated";
+
+/// Preload script executed STRICTLY inside the pristine isolated world `rb-evict-isolated`
+/// (ZERO main-world JS visibility). Persists dirty `contenteditable` and `input[type=password]`
+/// edits across focus changes WITHOUT ever reading `password.value`.
+const ISOLATED_PRELOAD_LISTENER_JS: &str = r#"(() => {
+  globalThis.__rbEditableDirty = false;
+  globalThis.__rbPasswordDirty = false;
+  document.addEventListener('input', (ev) => {
+    const t = ev.target;
+    if (!t) return;
+    if (t.isContentEditable) {
+      globalThis.__rbEditableDirty = true;
+    }
+    if (t.tagName === 'INPUT' && t.type === 'password') {
+      globalThis.__rbPasswordDirty = true;
+    }
+  }, true);
+})();"#;
+
+/// Isolated-world DOM probe (runs inside persistent `rb-evict-isolated` V8 world, immune to page
+/// JS prototype tampering; NEVER reads `password.value`).
 const ISOLATED_DOM_PROBE_JS: &str = r#"(() => {
   const playing = (m) => !m.paused && !m.ended && !m.muted && m.volume > 0;
   const media = [...document.querySelectorAll('audio, video')].some(playing)
@@ -223,23 +257,28 @@ const ISOLATED_DOM_PROBE_JS: &str = r#"(() => {
   const dirtyInput = [...document.querySelectorAll('textarea, input')].some((f) => {
     if (f.type === 'hidden') return false;
     if (f.type === 'checkbox' || f.type === 'radio') return f.checked !== f.defaultChecked;
-    // NEVER read password `.value`; check only autofill/focused/validity state.
+    // NEVER read password `.value`; check persistent isolated-world input flag / autofill / focus.
     if (f.type === 'password') {
-      try { return f.matches(':autofill') || document.activeElement === f; } catch (_) { return false; }
+      try {
+        return Boolean(globalThis.__rbPasswordDirty)
+          || f.matches(':autofill')
+          || document.activeElement === f;
+      } catch (_) {
+        return Boolean(globalThis.__rbPasswordDirty);
+      }
     }
     return f.value !== f.defaultValue;
   });
   const dirtySelect = [...document.querySelectorAll('select')].some((s) =>
     [...s.options].some((o) => o.selected !== o.defaultSelected)
   );
-  const activeEditable = Boolean(
-    document.activeElement && document.activeElement.isContentEditable
-  );
+  const editableDirty = Boolean(globalThis.__rbEditableDirty)
+    || Boolean(document.activeElement && document.activeElement.isContentEditable);
   const notifications = (typeof Notification !== 'undefined' && Notification.permission === 'granted');
 
   return {
     media: Boolean(media),
-    formDirty: Boolean(dirtyInput || dirtySelect || activeEditable),
+    formDirty: Boolean(dirtyInput || dirtySelect || editableDirty),
     notifications: Boolean(notifications),
   };
 })()"#;
@@ -393,6 +432,7 @@ impl CdpPipeClient {
             sessions: HashMap::new(),
             pending_acks: HashMap::new(),
             redirect_tracks: HashMap::new(),
+            redirect_order: VecDeque::new(),
             cdp_blocked_requests: AtomicUsize::new(0),
         })
     }
@@ -482,26 +522,31 @@ impl CdpPipeClient {
         }
 
         // 2. Track redirect hop count & forbid HTTPS -> HTTP downgrade even inside HTTPS tunnels!
+        // Fail closed when `redirectedRequestId` predecessor is unknown (never reset hop history!).
         let new_hops = if let Some(prev_id) = redirected_from {
-            if let Some(prev) = self.redirect_tracks.get(prev_id) {
-                if prev.scheme == "https" && parsed.scheme() == "http" {
-                    return false;
-                }
-                let next_hops = prev.hops + 1;
-                if next_hops > self.net_policy.max_redirects {
-                    return false;
-                }
-                next_hops
-            } else {
-                1
+            let Some(prev) = self.redirect_tracks.get(prev_id) else {
+                return false;
+            };
+            if prev.scheme == "https" && parsed.scheme() == "http" {
+                return false;
             }
+            let next_hops = prev.hops + 1;
+            if next_hops > self.net_policy.max_redirects {
+                return false;
+            }
+            next_hops
         } else {
             0
         };
-        if self.redirect_tracks.len() > 1024 {
-            self.redirect_tracks.clear();
-        }
         if !req_id.is_empty() {
+            if !self.redirect_tracks.contains_key(req_id) {
+                while self.redirect_order.len() >= MAX_REDIRECT_TRACK_ENTRIES {
+                    if let Some(oldest) = self.redirect_order.pop_front() {
+                        self.redirect_tracks.remove(&oldest);
+                    }
+                }
+                self.redirect_order.push_back(req_id.to_string());
+            }
             self.redirect_tracks.insert(
                 req_id.to_string(),
                 RedirectTrack {
@@ -553,6 +598,8 @@ impl CdpPipeClient {
                 DomainAck::Page => st.page_ack = true,
                 DomainAck::Network => st.network_ack = true,
                 DomainAck::WebAudio => st.webaudio_ack = true,
+                DomainAck::Runtime => st.runtime_ack = true,
+                DomainAck::IsolatedPreload => st.isolated_preload_ack = true,
             }
         }
     }
@@ -662,6 +709,37 @@ impl CdpPipeClient {
                     st.running_audio_contexts.remove(ctx_id);
                 }
             }
+            // Track persistent isolated-world execution context IDs per frameId:
+            "Runtime.executionContextCreated" => {
+                if let Some(sid) = session_id
+                    && let Some(ctx) = params.get("context")
+                    && ctx.get("name").and_then(Value::as_str) == Some(ISOLATED_WORLD_NAME)
+                    && let Some(ctx_id) = ctx.get("id").and_then(Value::as_i64)
+                    && let Some(fid) = ctx
+                        .get("auxData")
+                        .and_then(|a| a.get("frameId"))
+                        .and_then(Value::as_str)
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.isolated_contexts.insert(fid.to_string(), ctx_id);
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                if let (Some(sid), Some(ctx_id)) = (
+                    session_id,
+                    params.get("executionContextId").and_then(Value::as_i64),
+                ) && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.isolated_contexts.retain(|_, id| *id != ctx_id);
+                }
+            }
+            "Runtime.executionContextsCleared" => {
+                if let Some(sid) = session_id
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.isolated_contexts.clear();
+                }
+            }
             // Reset per-session live sockets/audio when main frame navigates to a new document:
             "Page.frameNavigated" => {
                 if let Some(sid) = session_id
@@ -720,6 +798,22 @@ impl CdpPipeClient {
                             self.send_no_wait("WebAudio.enable", json!({}), Some(child_sid))?;
                         self.pending_acks
                             .insert(wa_id, (child_sid.to_string(), DomainAck::WebAudio));
+                        let rt_id =
+                            self.send_no_wait("Runtime.enable", json!({}), Some(child_sid))?;
+                        self.pending_acks
+                            .insert(rt_id, (child_sid.to_string(), DomainAck::Runtime));
+                        let preload_id = self.send_no_wait(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            json!({
+                                "source": ISOLATED_PRELOAD_LISTENER_JS,
+                                "worldName": ISOLATED_WORLD_NAME
+                            }),
+                            Some(child_sid),
+                        )?;
+                        self.pending_acks.insert(
+                            preload_id,
+                            (child_sid.to_string(), DomainAck::IsolatedPreload),
+                        );
                         let _ = self.send_no_wait(
                             "Target.setAutoAttach",
                             json!({
@@ -824,6 +918,15 @@ impl CdpPipeClient {
         self.call("Page.enable", json!({}), Some(&sid))?;
         self.call("Network.enable", json!({}), Some(&sid))?;
         self.call("WebAudio.enable", json!({}), Some(&sid))?;
+        self.call("Runtime.enable", json!({}), Some(&sid))?;
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": ISOLATED_PRELOAD_LISTENER_JS,
+                "worldName": ISOLATED_WORLD_NAME
+            }),
+            Some(&sid),
+        )?;
         self.call(
             "Target.setAutoAttach",
             json!({
@@ -843,6 +946,9 @@ impl CdpPipeClient {
                 page_ack: true,
                 network_ack: true,
                 webaudio_ack: true,
+                runtime_ack: true,
+                isolated_preload_ack: true,
+                isolated_contexts: HashMap::new(),
                 open_websockets: HashSet::new(),
                 running_audio_contexts: HashSet::new(),
             },
@@ -918,25 +1024,20 @@ impl CdpPipeClient {
         }
     }
 
-    /// Probe a single frame inside a pristine V8 isolated world (`Page.createIsolatedWorld`),
-    /// immune to page JS prototype/global tampering. Returns `None` on ANY error or missing bool.
+    /// Probe a single frame inside its persistent pristine V8 isolated world (`rb-evict-isolated`),
+    /// immune to page JS prototype/global tampering and preserving edited `contenteditable`/`password`
+    /// flags across focus changes. Returns `None` on ANY missing context, error, or non-bool field.
     fn probe_frame_isolated(
         &mut self,
         session_id: &str,
         frame_id: &str,
     ) -> Option<(bool, bool, bool)> {
-        let world = self
-            .call(
-                "Page.createIsolatedWorld",
-                json!({
-                    "frameId": frame_id,
-                    "worldName": "rb-evict-isolated",
-                    "grantUniveralAccess": false
-                }),
-                Some(session_id),
-            )
-            .ok()?;
-        let ctx_id = world.get("executionContextId")?.as_i64()?;
+        let ctx_id = self
+            .sessions
+            .get(session_id)?
+            .isolated_contexts
+            .get(frame_id)
+            .copied()?;
         let res = self
             .call(
                 "Runtime.evaluate",
@@ -956,13 +1057,12 @@ impl CdpPipeClient {
     }
 
     /// B1 #5 browser-owned cross-frame / OOPIF live tab state probe:
-    /// - Reconciles ALL browser `iframe` targets (`Target.getTargets`) against attached sessions
-    ///   and verifies explicit CDP ACKs for `Fetch`/`Page`/`Network`/`WebAudio` on every session.
-    /// - Reads WebSocket & Web Audio live state strictly from browser-owned CDP events.
-    /// - Probes EVERY frame in EVERY session's `Page.getFrameTree` inside a pristine isolated V8
-    ///   world (`Page.createIsolatedWorld`), requiring complete typed boolean responses.
-    /// - Fails closed to `SignalState::Unknown` whenever ANY target, acknowledgment, or frame
-    ///   probe is missing or fails.
+    /// - Reconciles ALL browser `iframe` targets (`Target.getTargets`, failing closed if missing)
+    ///   against attached sessions and verifies explicit CDP ACKs for all browser-owned domains.
+    /// - Probes EVERY frame in EVERY session's `Page.getFrameTree` inside its persistent isolated
+    ///   V8 world (`rb-evict-isolated`), requiring complete typed boolean responses.
+    /// - Snapshots browser-owned WebSocket & Web Audio state AFTER all probe round-trips so newly
+    ///   processed events are never missed.
     pub fn probe_live_tab_state(
         &mut self,
         session_id: &str,
@@ -981,16 +1081,21 @@ impl CdpPipeClient {
             SignalState::Inactive
         };
 
-        // 1. Flush pending CDP events and discover ALL live `iframe` targets from the browser.
+        // 1. Discover ALL live `iframe` targets; fail closed if `targetInfos` is missing/malformed!
         let Ok(targets) = self.call("Target.getTargets", json!({}), None) else {
             return probe;
         };
-        let browser_iframe_target_ids: HashSet<String> = targets["targetInfos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["type"] == "iframe")
-            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+        let Some(target_infos) = targets.get("targetInfos").and_then(Value::as_array) else {
+            return probe;
+        };
+        let browser_iframe_target_ids: HashSet<String> = target_infos
+            .iter()
+            .filter(|t| t.get("type").and_then(Value::as_str) == Some("iframe"))
+            .filter_map(|t| {
+                t.get("targetId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .collect();
 
         // 2. Verify main session exists and has acknowledged browser-owned domain enablement.
@@ -1017,30 +1122,11 @@ impl CdpPipeClient {
         }
         for tid in &browser_iframe_target_ids {
             if !attached_oopif_tids.contains(tid) {
-                // An OOPIF exists in Chromium that is NOT attached/instrumented -> FAIL CLOSED!
                 any_oopif_unverified = true;
             }
         }
 
-        // 4. Aggregate browser-owned WebSocket & Web Audio state across main + all OOPIF sessions.
-        let mut websocket_active = !main_state.open_websockets.is_empty();
-        let mut webaudio_active = !main_state.running_audio_contexts.is_empty();
-        let mut child_active = false;
-
-        for oopif_sid in &oopif_sids {
-            if let Some(st) = self.sessions.get(oopif_sid) {
-                if !st.open_websockets.is_empty() {
-                    websocket_active = true;
-                    child_active = true;
-                }
-                if !st.running_audio_contexts.is_empty() {
-                    webaudio_active = true;
-                    child_active = true;
-                }
-            }
-        }
-
-        // 5. Probe EVERY frame in the main target's frame tree inside isolated V8 worlds!
+        // 4. Probe EVERY frame in the main target's frame tree inside persistent isolated V8 worlds!
         let Ok(main_tree) = self.call("Page.getFrameTree", json!({}), Some(session_id)) else {
             return probe;
         };
@@ -1053,6 +1139,7 @@ impl CdpPipeClient {
         let mut media_active = false;
         let mut form_dirty = false;
         let mut notif_active = false;
+        let mut child_active = false;
         let mut any_frame_failed = false;
 
         for (idx, fid) in main_frames.iter().enumerate() {
@@ -1077,7 +1164,7 @@ impl CdpPipeClient {
             }
         }
 
-        // 6. Probe EVERY frame in EVERY attached OOPIF target's frame tree inside isolated V8 worlds!
+        // 5. Probe EVERY frame in EVERY attached OOPIF target's frame tree inside isolated V8 worlds!
         for oopif_sid in &oopif_sids {
             let Ok(sub_tree) = self.call("Page.getFrameTree", json!({}), Some(oopif_sid)) else {
                 any_oopif_unverified = true;
@@ -1108,6 +1195,37 @@ impl CdpPipeClient {
                     None => {
                         any_oopif_unverified = true;
                     }
+                }
+            }
+        }
+
+        // 6. Snapshot browser-owned WebSocket & Web Audio state AFTER all CDP round-trips complete
+        //    so events arriving during frame probing are never missed!
+        let mut websocket_active = false;
+        let mut webaudio_active = false;
+        if let Some(st) = self.sessions.get(session_id) {
+            if !st.open_websockets.is_empty() {
+                websocket_active = true;
+            }
+            if !st.running_audio_contexts.is_empty() {
+                webaudio_active = true;
+            }
+        } else {
+            any_frame_failed = true;
+        }
+        for (sid, st) in &self.sessions {
+            if st.is_oopif {
+                if !st.open_websockets.is_empty() {
+                    websocket_active = true;
+                    child_active = true;
+                }
+                if !st.running_audio_contexts.is_empty() {
+                    webaudio_active = true;
+                    child_active = true;
+                }
+                if !oopif_sids.contains(sid) || !st.is_fully_instrumented() {
+                    // A new OOPIF attached mid-probe without being probed yet -> fail closed!
+                    any_oopif_unverified = true;
                 }
             }
         }

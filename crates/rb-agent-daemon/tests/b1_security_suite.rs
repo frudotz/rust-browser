@@ -324,7 +324,7 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     let stop = Arc::new(AtomicBool::new(false));
     let secret_v4_hits = Arc::new(AtomicUsize::new(0));
     let secret_v6_hits = Arc::new(AtomicUsize::new(0));
-    let ws_handshake_completed = Arc::new(AtomicUsize::new(0));
+    let ws_client_frame_received = Arc::new(AtomicUsize::new(0));
 
     // 1a. Forbidden IPv4 listener (NOT in allowed_loopback_ports) — MUST receive 0 hits!
     let secret_v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -393,7 +393,7 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     let fixture_port = fix_listener.local_addr().unwrap().port();
     fix_listener.set_nonblocking(true).unwrap();
     let stop_fix = Arc::clone(&stop);
-    let ws_ok_counter = Arc::clone(&ws_handshake_completed);
+    let ws_frame_counter = Arc::clone(&ws_client_frame_received);
     let fix_thread = thread::spawn(move || {
         while !stop_fix.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = fix_listener.accept() {
@@ -404,7 +404,8 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
                 let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
 
                 if req.starts_with("GET /ws ") {
-                    // Complete a genuine RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade!
+                    // Complete a genuine RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade
+                    // AND verify Chrome actually accepted it by reading its masked client frame!
                     let key = req
                         .lines()
                         .find_map(|l| {
@@ -418,10 +419,29 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                     );
                     if stream.write_all(upgrade.as_bytes()).is_ok() && stream.flush().is_ok() {
-                        ws_ok_counter.fetch_add(1, Ordering::SeqCst);
+                        let fc = Arc::clone(&ws_frame_counter);
                         thread::spawn(move || {
-                            let _keep = stream;
-                            thread::sleep(Duration::from_millis(1500));
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut hdr = [0u8; 2];
+                            if stream.read_exact(&mut hdr).is_ok() {
+                                let masked = (hdr[1] & 0x80) != 0;
+                                let len = (hdr[1] & 0x7f) as usize;
+                                if masked && len == 8 {
+                                    let mut mask = [0u8; 4];
+                                    let mut payload = [0u8; 8];
+                                    if stream.read_exact(&mut mask).is_ok()
+                                        && stream.read_exact(&mut payload).is_ok()
+                                    {
+                                        for i in 0..8 {
+                                            payload[i] ^= mask[i % 4];
+                                        }
+                                        if &payload == b"hello-b1" {
+                                            fc.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(1200));
                         });
                     }
                     continue;
@@ -460,10 +480,25 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
                         format!(
                             r#"<!doctype html><html><body><iframe src="http://localhost:{cross_port}/dirty-frame"></iframe></body></html>"#
                         )
+                    } else if req.starts_with("GET /editable-blurred ") {
+                        r#"<!doctype html><html><body>
+                          <div id="ed" contenteditable="true">initial</div>
+                          <button id="other">Other</button>
+                          <script>
+                            const ed = document.getElementById('ed');
+                            ed.focus();
+                            ed.textContent = 'edited rich draft';
+                            ed.dispatchEvent(new Event('input', { bubbles: true }));
+                            ed.blur();
+                            document.getElementById('other').focus();
+                          </script>
+                        </body></html>"#
+                            .to_string()
                     } else if req.starts_with("GET /websocket-live ") {
                         format!(
                             r#"<!doctype html><html><body><script>
                               window.__ws = new WebSocket('ws://127.0.0.1:{fixture_port}/ws');
+                              window.__ws.onopen = () => window.__ws.send('hello-b1');
                               // Page tries to hide WebSocket from main-world JS:
                               window.WebSocket = function() {{ throw new Error('hidden'); }};
                             </script></body></html>"#
@@ -638,20 +673,28 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     assert!(plan_oopif.evict_tab_ids.is_empty());
     assert!(plan_oopif.queue_new_work);
 
-    // 7. Genuine established RFC 6455 WebSocket (HTTP 101 upgrade) -> browser-owned `Network` detects
-    //    `websocket_open == Active` EVEN AFTER page overwrites `window.WebSocket`!
+    // 7. Blurred edited `contenteditable` persists dirty flag inside isolated world!
+    let ed_url = format!("http://127.0.0.1:{fixture_port}/editable-blurred");
+    cdp.safe_navigate(&sid, &ed_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &ed_url, 80));
+    let ed_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert_eq!(ed_probe.form_dirty, SignalState::Active);
+    assert!(ed_probe.is_protected());
+
+    // 8. Genuine established RFC 6455 WebSocket (HTTP 101 upgrade + verified client frame `"hello-b1"`)
+    //    -> browser-owned `Network` detects `websocket_open == Active` EVEN AFTER page overwrites `window.WebSocket`!
     let ws_url = format!("http://127.0.0.1:{fixture_port}/websocket-live");
     cdp.safe_navigate(&sid, &ws_url).unwrap();
     assert!(cdp.wait_url_complete(&sid, &ws_url, 80));
-    for _ in 0..40 {
+    for _ in 0..50 {
         cdp.pump_events(&sid, 1);
-        if ws_handshake_completed.load(Ordering::SeqCst) >= 1 {
+        if ws_client_frame_received.load(Ordering::SeqCst) >= 1 {
             break;
         }
     }
     assert!(
-        ws_handshake_completed.load(Ordering::SeqCst) >= 1,
-        "expected genuine RFC 6455 HTTP 101 WebSocket upgrade to complete"
+        ws_client_frame_received.load(Ordering::SeqCst) >= 1,
+        "expected Chrome to accept HTTP 101 upgrade and transmit masked RFC 6455 frame 'hello-b1'"
     );
     let ws_probe = cdp.probe_live_tab_state(&sid, false, false);
     assert_eq!(ws_probe.websocket_open, SignalState::Active);
@@ -661,7 +704,7 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         "expected WebSocket to route through authenticated CONNECT tunnel"
     );
 
-    // 8. ZERO bytes EVER reached EITHER forbidden IPv4 OR IPv6 listener!
+    // 9. ZERO bytes EVER reached EITHER forbidden IPv4 OR IPv6 listener!
     assert_eq!(
         secret_v4_hits.load(Ordering::SeqCst),
         0,

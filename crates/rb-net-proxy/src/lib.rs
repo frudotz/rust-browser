@@ -294,12 +294,13 @@ fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     }
 }
 
-/// Read raw header bytes up to `\r\n\r\n` with BOTH byte limit AND absolute wall-clock deadline.
+/// Read raw header bytes up to `\r\n\r\n` with BOTH byte limit AND true per-syscall absolute deadline.
 fn read_raw_header_bytes(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
 ) -> Result<Vec<u8>, u16> {
     let mut raw = Vec::new();
+    let mut single = [0u8; 1];
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -308,19 +309,23 @@ fn read_raw_header_bytes(
         let remaining = deadline.saturating_duration_since(now);
         let _ = reader.get_ref().set_read_timeout(Some(remaining));
 
-        let mut line = Vec::new();
-        let n = reader
-            .by_ref()
-            .take((MAX_HEADER_BYTES - raw.len() + 1) as u64)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| 408u16)?;
+        let n = reader.read(&mut single).map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                408u16
+            } else {
+                400u16
+            }
+        })?;
         if n == 0 {
             return Err(400);
         }
-        if raw.len() + line.len() > MAX_HEADER_BYTES {
+        raw.push(single[0]);
+        if raw.len() > MAX_HEADER_BYTES {
             return Err(431);
         }
-        raw.extend_from_slice(&line);
         if raw.ends_with(b"\r\n\r\n") {
             return Ok(raw);
         }
@@ -471,7 +476,8 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
         return;
     }
 
-    // Anti-smuggling: reject duplicate Host or Proxy-Authorization headers.
+    // Anti-smuggling: reject duplicate Host or Proxy-Authorization headers, and validate
+    // dynamic Connection tokens + framing BEFORE dispatching CONNECT or HTTP!
     if count_header(&parsed.headers, "host") > 1
         || count_header(&parsed.headers, "proxy-authorization") > 1
     {
@@ -479,6 +485,32 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
         let _ = write_error_response(&mut writer_stream, 400, "Bad Request", Some("dup-header"));
         return;
     }
+    if parsed.version == 1 && find_header(&parsed.headers, "host").is_none() {
+        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+        let _ = write_error_response(&mut writer_stream, 400, "Bad Request", Some("missing-host"));
+        return;
+    }
+    let dynamic_hop_by_hop = match extract_dynamic_connection_tokens(&parsed.headers) {
+        Ok(t) => t,
+        Err(code) => {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(
+                &mut writer_stream,
+                code,
+                "Bad Request",
+                Some("smuggling-connection-token"),
+            );
+            return;
+        }
+    };
+    let body_len = match validate_client_framing(&parsed.headers) {
+        Ok(n) => n,
+        Err(code) => {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(&mut writer_stream, code, "Bad Request", None);
+            return;
+        }
+    };
 
     // 1. Constant-time Proxy-Authorization check BEFORE ANY DNS or outbound socket work!
     let Some(proxy_auth) = find_header(&parsed.headers, "proxy-authorization") else {
@@ -493,6 +525,13 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     }
 
     if parsed.method == "CONNECT" {
+        // RFC 9110 §9.3.6: CONNECT has no defined payload; reject non-zero Content-Length.
+        if body_len > 0 {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ =
+                write_error_response(&mut writer_stream, 400, "Bad Request", Some("connect-body"));
+            return;
+        }
         handle_connect(
             &parsed.target,
             &parsed.headers,
@@ -505,6 +544,8 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             &parsed.method,
             &parsed.target,
             &parsed.headers,
+            body_len,
+            &dynamic_hop_by_hop,
             &mut reader,
             &mut writer_stream,
             rt,
@@ -605,9 +646,7 @@ fn enforce_loopback_port_restriction(ip: IpAddr, port: u16, cfg: &ProxyConfig) -
     if !cfg.net_policy.allow_loopback_for_tests {
         return false;
     }
-    if cfg.allowed_loopback_ports.is_empty() {
-        return true;
-    }
+    // Fail-closed: even in test mode, loopback ports MUST be explicitly allowlisted.
     cfg.allowed_loopback_ports.contains(&port)
 }
 
@@ -836,9 +875,6 @@ fn validate_upstream_response_framing(
     code: u16,
     headers: &[(String, String)],
 ) -> Result<UpstreamBodyFraming, u16> {
-    if method == "HEAD" || matches!(code, 204 | 304) {
-        return Ok(UpstreamBodyFraming::None);
-    }
     let te_values: Vec<&str> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
@@ -850,17 +886,16 @@ fn validate_upstream_response_framing(
         .map(|(_, v)| v.as_str())
         .collect();
 
-    // RFC 9112 §6.3: reject upstream responses with BOTH Transfer-Encoding and Content-Length.
+    // RFC 9112 §6.3: ALWAYS validate conflicting TE+CL / CL headers (even on HEAD/204/304!).
     if !te_values.is_empty() && !cl_values.is_empty() {
         return Err(502);
     }
-    if !te_values.is_empty() {
-        if te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked") {
-            return Ok(UpstreamBodyFraming::Chunked);
-        }
+    if !te_values.is_empty()
+        && !(te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked"))
+    {
         return Err(502);
     }
-    if !cl_values.is_empty() {
+    let parsed_cl = if !cl_values.is_empty() {
         let first: u64 = cl_values[0].parse().map_err(|_| 502u16)?;
         for v in &cl_values[1..] {
             let parsed: u64 = v.parse().map_err(|_| 502u16)?;
@@ -868,9 +903,94 @@ fn validate_upstream_response_framing(
                 return Err(502);
             }
         }
-        return Ok(UpstreamBodyFraming::ContentLength(first));
+        Some(first)
+    } else {
+        None
+    };
+
+    if method == "HEAD" || matches!(code, 204 | 304) {
+        return Ok(UpstreamBodyFraming::None);
+    }
+    if !te_values.is_empty() {
+        return Ok(UpstreamBodyFraming::Chunked);
+    }
+    if let Some(len) = parsed_cl {
+        return Ok(UpstreamBodyFraming::ContentLength(len));
     }
     Ok(UpstreamBodyFraming::CloseDelimited)
+}
+
+/// Strictly validate and relay an RFC 9112 §7.1 `Transfer-Encoding: chunked` response body.
+fn copy_validated_chunked(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.by_ref().take(4096).read_until(b'\n', &mut line)?;
+        if n == 0 || !line.ends_with(b"\r\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size line",
+            ));
+        }
+        let line_str = std::str::from_utf8(&line[..line.len() - 2])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk line"))?;
+        let hex_part = line_str.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size hex",
+            ));
+        }
+        let chunk_size = u64::from_str_radix(hex_part, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+
+        writer.write_all(format!("{chunk_size:x}\r\n").as_bytes())?;
+        if chunk_size == 0 {
+            // Consume optional trailer lines until empty `\r\n`, then emit clean final `\r\n`.
+            let mut trailer_count = 0usize;
+            loop {
+                line.clear();
+                let tn = reader.by_ref().take(4096).read_until(b'\n', &mut line)?;
+                if tn == 0 || !line.ends_with(b"\r\n") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated chunk trailers",
+                    ));
+                }
+                if line == b"\r\n" {
+                    writer.write_all(b"\r\n")?;
+                    return Ok(());
+                }
+                trailer_count += 1;
+                if trailer_count > MAX_HEADER_COUNT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many chunk trailers",
+                    ));
+                }
+            }
+        }
+
+        let copied = io::copy(&mut reader.by_ref().take(chunk_size), writer)?;
+        if copied != chunk_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk data",
+            ));
+        }
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing chunk CRLF terminator",
+            ));
+        }
+        writer.write_all(b"\r\n")?;
+    }
 }
 
 fn host_matches_url(host_header: &str, url: &Url) -> bool {
@@ -885,10 +1005,13 @@ fn host_matches_url(host_header: &str, url: &Url) -> bool {
     canonical_host(&h) == canonical_host(url_host) && p == url_port
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http_forward(
     method: &str,
     target_raw: &str,
     headers: &[(String, String)],
+    body_len: usize,
+    dynamic_hop_by_hop: &[String],
     client_reader: &mut BufReader<TcpStream>,
     client_writer: &mut TcpStream,
     rt: &ProxyRuntime,
@@ -901,29 +1024,6 @@ fn handle_http_forward(
         let _ = write_error_response(client_writer, 405, "Method Not Allowed", None);
         return;
     }
-
-    let body_len = match validate_client_framing(headers) {
-        Ok(n) => n,
-        Err(code) => {
-            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-            let _ = write_error_response(client_writer, code, "Bad Request", None);
-            return;
-        }
-    };
-
-    let dynamic_hop_by_hop = match extract_dynamic_connection_tokens(headers) {
-        Ok(t) => t,
-        Err(code) => {
-            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-            let _ = write_error_response(
-                client_writer,
-                code,
-                "Bad Request",
-                Some("smuggling-connection-token"),
-            );
-            return;
-        }
-    };
 
     // 1. Validate URL syntax BEFORE any DNS lookup.
     let parsed_url = match rt.cfg.net_policy.validate_url_syntax(target_raw) {
@@ -1179,9 +1279,20 @@ fn handle_http_forward(
     match resp_framing {
         UpstreamBodyFraming::None => {}
         UpstreamBodyFraming::ContentLength(len) => {
-            let _ = io::copy(&mut up_reader.by_ref().take(len), client_writer);
+            if let Ok(copied) = io::copy(&mut up_reader.by_ref().take(len), client_writer)
+                && copied != len
+            {
+                let _ = client_writer.shutdown(Shutdown::Both);
+                return;
+            }
         }
-        UpstreamBodyFraming::Chunked | UpstreamBodyFraming::CloseDelimited => {
+        UpstreamBodyFraming::Chunked => {
+            if copy_validated_chunked(&mut up_reader, client_writer).is_err() {
+                let _ = client_writer.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+        UpstreamBodyFraming::CloseDelimited => {
             let _ = io::copy(&mut up_reader, client_writer);
         }
     }
@@ -1315,8 +1426,12 @@ mod tests {
                     .into()
             } else if req.starts_with("GET /bad-101 ") {
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".into()
-            } else if req.starts_with("GET /bad-framing ") {
+            } else if req.starts_with("GET /bad-framing ") || req.starts_with("HEAD /bad-framing ")
+            {
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nOK"
+                    .into()
+            } else if req.starts_with("GET /chunked ") {
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
                     .into()
             } else {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".into()
@@ -1370,16 +1485,30 @@ mod tests {
         );
 
         // 4. Direct SSRF to secret_port & IMDS & IPv6 loopback -> 403, ZERO secret hits!
-        for bad_url in [
-            format!("http://127.0.0.1:{secret_port}/steal"),
-            "http://169.254.169.254/latest/meta-data/".to_string(),
-            format!("http://[::1]:{secret_port}/steal"),
-            "http://10.0.0.1/admin".to_string(),
-            "http://93.184.216.34:25/smtp".to_string(),
+        for (bad_url, host_hdr) in [
+            (
+                format!("http://127.0.0.1:{secret_port}/steal"),
+                format!("127.0.0.1:{secret_port}"),
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data/".to_string(),
+                "169.254.169.254".to_string(),
+            ),
+            (
+                format!("http://[::1]:{secret_port}/steal"),
+                format!("[::1]:{secret_port}"),
+            ),
+            ("http://10.0.0.1/admin".to_string(), "10.0.0.1".to_string()),
+            (
+                "http://93.184.216.34:25/smtp".to_string(),
+                "93.184.216.34:25".to_string(),
+            ),
         ] {
             let resp = send_raw(
                 proxy.addr(),
-                &format!("GET {bad_url} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"),
+                &format!(
+                    "GET {bad_url} HTTP/1.1\r\nHost: {host_hdr}\r\nProxy-Authorization: {auth}\r\n\r\n"
+                ),
             );
             assert!(
                 resp.starts_with("HTTP/1.1 403 "),
@@ -1428,6 +1557,29 @@ mod tests {
         );
         assert!(r_tecl.starts_with("HTTP/1.1 502 "), "got: {r_tecl}");
 
+        let r_head_tecl = send_raw(
+            proxy.addr(),
+            &format!(
+                "HEAD http://127.0.0.1:{fixture_port}/bad-framing HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(
+            r_head_tecl.starts_with("HTTP/1.1 502 "),
+            "got: {r_head_tecl}"
+        );
+
+        let r_chunked = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET http://127.0.0.1:{fixture_port}/chunked HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(r_chunked.starts_with("HTTP/1.1 200 OK"), "got: {r_chunked}");
+        assert!(
+            r_chunked.ends_with("5\r\nhello\r\n0\r\n\r\n"),
+            "got: {r_chunked}"
+        );
+
         // 7. Adblock blocks /ads/banner.js BEFORE dialing fixture!
         let hits_before = fixture_hits.load(Ordering::SeqCst);
         let r_ad = send_raw(
@@ -1462,7 +1614,7 @@ mod tests {
             "got: {r_conn_strip}"
         );
 
-        // 8c. Malformed Host header on CONNECT -> 400!
+        // 8c. Malformed Host header on CONNECT, missing HTTP/1.1 Host, & CONNECT with body -> 400!
         let r_conn_badhost = send_raw(
             proxy.addr(),
             &format!(
@@ -1472,6 +1624,25 @@ mod tests {
         assert!(
             r_conn_badhost.starts_with("HTTP/1.1 400 "),
             "got: {r_conn_badhost}"
+        );
+
+        let r_no_host = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET http://127.0.0.1:{fixture_port}/ok HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(r_no_host.starts_with("HTTP/1.1 400 "), "got: {r_no_host}");
+
+        let r_conn_body = send_raw(
+            proxy.addr(),
+            &format!(
+                "CONNECT 127.0.0.1:{fixture_port} HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nContent-Length: 4\r\nProxy-Authorization: {auth}\r\n\r\ntest"
+            ),
+        );
+        assert!(
+            r_conn_body.starts_with("HTTP/1.1 400 "),
+            "got: {r_conn_body}"
         );
 
         // 9. Secret server received literally ZERO connections!

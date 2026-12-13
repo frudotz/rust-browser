@@ -9,8 +9,9 @@ use crate::manifest::{
 use crate::manifest::{compute_extension_digest, stage_and_verify_copy_non_unix};
 #[cfg(unix)]
 use crate::manifest::{
-    compute_extension_digest_fd, mkdirat_and_open_0700, open_dir_nofollow_fd, openat_dir_nofollow,
-    stage_and_verify_copy_into_fd, validate_single_component,
+    compute_extension_digest_fd, fstat_fd, mkdirat_and_open_0700, open_dir_nofollow_fd,
+    openat_dir_nofollow, remove_tree_at_fd, stage_and_verify_copy_into_fd,
+    validate_single_component,
 };
 use rb_core::crypto::{CryptoError, SecretToken, ct_eq, hmac_sha256_hex};
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
@@ -449,23 +450,32 @@ impl ExtensionRegistry {
         {
             let store_fd = self.open_verified_store_fd()?;
             let staging_fd = mkdirat_and_open_0700(&store_fd, &staging_name)?;
-            let staging_path = self.store_root.join(&staging_name);
             let (manifest, digest) =
                 match stage_and_verify_copy_into_fd(src_dir, &staging_fd, policy) {
                     Ok(v) => v,
                     Err(e) => {
                         drop(staging_fd);
-                        let _ = remove_readonly_tree(&staging_path);
+                        let _ = remove_tree_at_fd(&store_fd, &staging_name);
                         return Err(RegistryError::Manifest(e));
                     }
                 };
+            let staged_st = match fstat_fd(&staging_fd) {
+                Ok(st) => st,
+                Err(e) => {
+                    drop(staging_fd);
+                    let _ = remove_tree_at_fd(&store_fd, &staging_name);
+                    return Err(RegistryError::Manifest(e));
+                }
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let staged_id = (staged_st.st_dev as u64, staged_st.st_ino as u64);
             drop(staging_fd);
             let final_name = format!("{id}-{}", &digest[..16]);
             let final_dir = self.store_root.join(&final_name);
 
             match openat_dir_nofollow(&store_fd, &final_name) {
                 Ok((existing_fd, _)) => {
-                    let _ = remove_readonly_tree(&staging_path);
+                    let _ = remove_tree_at_fd(&store_fd, &staging_name);
                     let existing_digest = compute_extension_digest_fd(&existing_fd)?;
                     if !ct_eq(existing_digest.as_bytes(), digest.as_bytes()) {
                         return Err(RegistryError::DirectoryTampered(
@@ -489,12 +499,28 @@ impl ExtensionRegistry {
                     } != 0
                     {
                         let err = std::io::Error::last_os_error();
-                        let _ = remove_readonly_tree(&staging_path);
+                        let _ = remove_tree_at_fd(&store_fd, &staging_name);
                         return Err(RegistryError::Io(err));
+                    }
+                    // Verify published child identity matches `staged_id` and expected digest before persistence!
+                    let (published_fd, pub_st) = openat_dir_nofollow(&store_fd, &final_name)
+                        .map_err(|_| RegistryError::IntegrityCheckFailed)?;
+                    #[allow(clippy::unnecessary_cast)]
+                    let pub_id = (pub_st.st_dev as u64, pub_st.st_ino as u64);
+                    if pub_id != staged_id {
+                        return Err(RegistryError::IntegrityCheckFailed);
+                    }
+                    let pub_digest = compute_extension_digest_fd(&published_fd)?;
+                    if !ct_eq(pub_digest.as_bytes(), digest.as_bytes()) {
+                        return Err(RegistryError::DirectoryTampered(
+                            id.to_string(),
+                            digest,
+                            pub_digest,
+                        ));
                     }
                 }
                 Err(_) => {
-                    let _ = remove_readonly_tree(&staging_path);
+                    let _ = remove_tree_at_fd(&store_fd, &staging_name);
                     return Err(RegistryError::IntegrityCheckFailed);
                 }
             }
@@ -691,29 +717,10 @@ impl ExtensionRegistry {
     }
 }
 
+#[cfg(not(unix))]
 fn remove_readonly_tree(root: &Path) -> std::io::Result<()> {
     if !root.exists() {
         return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-            if let Ok(rd) = fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if let Ok(md) = fs::symlink_metadata(&p) {
-                        if md.is_dir() {
-                            stack.push(p);
-                        } else {
-                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-                        }
-                    }
-                }
-            }
-        }
     }
     fs::remove_dir_all(root)
 }

@@ -389,58 +389,61 @@ impl Drop for DirGuard {
 #[cfg(unix)]
 #[inline]
 fn clear_errno() {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    // SAFETY: thread-local errno pointer provided by libc.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: thread-local errno pointer provided by libc on Apple/FreeBSD targets.
     unsafe {
         *libc::__error() = 0;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: thread-local errno pointer provided by libc.
+    #[cfg(target_os = "linux")]
+    // SAFETY: thread-local errno pointer provided by glibc/musl on Linux targets.
     unsafe {
         *libc::__errno_location() = 0;
     }
-}
-
-#[cfg(unix)]
-#[inline]
-fn current_errno() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    // SAFETY: thread-local errno pointer provided by libc.
+    #[cfg(any(target_os = "android", target_os = "openbsd", target_os = "netbsd"))]
+    // SAFETY: thread-local errno pointer provided by Bionic/OpenBSD/NetBSD libc.
     unsafe {
-        *libc::__error()
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: thread-local errno pointer provided by libc.
-    unsafe {
-        *libc::__errno_location()
+        *libc::__errno() = 0;
     }
     #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
         target_os = "linux",
-        target_os = "android"
+        target_os = "android",
+        target_os = "openbsd",
+        target_os = "netbsd"
     )))]
-    {
-        io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    compile_error!("unsupported Unix target for strict POSIX readdir errno clearing");
+}
+
+#[cfg(unix)]
+#[inline]
+fn current_errno() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: thread-local errno pointer provided by libc on Apple/FreeBSD targets.
+    unsafe {
+        *libc::__error()
     }
+    #[cfg(target_os = "linux")]
+    // SAFETY: thread-local errno pointer provided by glibc/musl on Linux targets.
+    unsafe {
+        *libc::__errno_location()
+    }
+    #[cfg(any(target_os = "android", target_os = "openbsd", target_os = "netbsd"))]
+    // SAFETY: thread-local errno pointer provided by Bionic/OpenBSD/NetBSD libc.
+    unsafe {
+        *libc::__errno()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    compile_error!("unsupported Unix target for strict POSIX readdir errno inspection");
 }
 
 #[cfg(unix)]
@@ -565,6 +568,63 @@ fn fchmod_fd(fd: i32, mode: libc::mode_t) -> Result<(), ManifestError> {
         return Err(ManifestError::Io(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, ManifestError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    Ok(st)
+}
+
+/// Descriptor-relative recursive removal strictly within `parent_fd` (NEVER follows symlinks
+/// and NEVER calls path-based `set_permissions`).
+#[cfg(unix)]
+pub(crate) fn remove_tree_at_fd(parent_fd: &OwnedFd, name: &str) -> Result<(), ManifestError> {
+    fn remove_inner(parent_fd: &OwnedFd, name: &str, depth: usize) -> Result<(), ManifestError> {
+        if depth > MAX_EXTENSION_DEPTH + 2 {
+            return Err(ManifestError::QuotaExceeded(
+                "cleanup depth exceeded".into(),
+            ));
+        }
+        let cname = validate_single_component(name)?;
+        match openat_dir_nofollow(parent_fd, name) {
+            Ok((dir_fd, _)) => {
+                let _ = fchmod_fd(dir_fd.as_raw_fd(), 0o700);
+                let entries = read_dir_entry_names(&dir_fd, MAX_EXTENSION_FILES + 16)?;
+                for entry in entries {
+                    let c_ent = validate_single_component(&entry)?;
+                    match openat_entry_nofollow(&dir_fd, &entry) {
+                        Ok((_, st)) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {
+                            remove_inner(&dir_fd, &entry, depth + 1)?;
+                        }
+                        Ok(_) | Err(ManifestError::SymlinkForbidden(_)) => {
+                            // Unlink non-directory entry (regular file, symlink, etc.) relative to `dir_fd`.
+                            let _ =
+                                unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_ent.as_ptr(), 0) };
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                drop(dir_fd);
+                if unsafe {
+                    libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR)
+                } != 0
+                {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(ManifestError::Io(e));
+                    }
+                }
+                Ok(())
+            }
+            Err(ManifestError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    remove_inner(parent_fd, name, 0)
 }
 
 #[cfg(unix)]

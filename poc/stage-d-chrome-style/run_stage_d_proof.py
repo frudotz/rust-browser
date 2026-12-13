@@ -146,9 +146,11 @@ def build_bundle():
             True,
         )
     helper_tmp.unlink(missing_ok=True)
+    resolved_gpui_version = detect_gpui_version()
     # Remove temporary Cargo.lock copy from poc dir to keep git status clean
     lock_dst.unlink(missing_ok=True)
-    print(f"Built StageDChromeStyle.app (bin={rust_bin.stat().st_size / 1048576:.2f} MiB)", flush=True)
+    print(f"Built StageDChromeStyle.app (bin={rust_bin.stat().st_size / 1048576:.2f} MiB, gpui={resolved_gpui_version})", flush=True)
+    return resolved_gpui_version
 
 
 def create_synthetic_mv3_extensions(base: Path, report_port: int):
@@ -477,7 +479,7 @@ def run_experiment(
 
 
 def main():
-    build_bundle()
+    resolved_gpui_version = build_bundle()
     ext_root = Path(tempfile.mkdtemp(prefix="rb-stage-d-exts-"))
     state = FixtureState()
     httpd, port = start_fixture_server(state)
@@ -514,7 +516,7 @@ def main():
 
         result = {
             "runtime_cef_version": exp_chrome["runtime_cef_version"],
-            "cargo_gpui_version": detect_gpui_version(),
+            "cargo_gpui_version": resolved_gpui_version,
             "rb_cli_mv3_validations": {
                 "mv3_dnr_blocker": dnr_validation,
                 "mv3_activetab_minimal": at_validation,

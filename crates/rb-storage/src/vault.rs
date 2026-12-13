@@ -448,6 +448,7 @@ pub(crate) mod win_file {
     pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     pub(crate) const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const FILE_STANDARD_INFO_CLASS: u32 = 1;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
     const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
     pub(crate) const ERROR_FILE_EXISTS: i32 = 80;
@@ -473,6 +474,16 @@ pub(crate) mod win_file {
         pub(crate) n_number_of_links: u32,
         pub(crate) n_file_index_high: u32,
         pub(crate) n_file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
     }
 
     #[repr(C)]
@@ -502,6 +513,12 @@ pub(crate) mod win_file {
         fn GetFileInformationByHandle(
             h_file: *mut c_void,
             lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            h_file: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
         ) -> i32;
         fn SetFileInformationByHandle(
             h_file: *mut c_void,
@@ -556,9 +573,39 @@ pub(crate) mod win_file {
         Ok(info)
     }
 
+    /// Query whether a concurrent `DELETE` open marked this file/stream `DeletePending`.
+    pub(crate) fn is_delete_pending(file: &File) -> io::Result<bool> {
+        let mut info = FileStandardInfo::default();
+        let rc = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast::<c_void>(),
+                FILE_STANDARD_INFO_CLASS,
+                (&mut info as *mut FileStandardInfo).cast::<c_void>(),
+                core::mem::size_of::<FileStandardInfo>() as u32,
+            )
+        };
+        if rc == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.delete_pending != 0)
+    }
+
     /// Mark the exact open file handle for deletion on close (never deletes an unchecked pathname).
     pub(crate) fn mark_delete_on_close(file: &File) {
         let info = FileDispositionInfo { delete_file: 1 };
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle().cast::<c_void>(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&info as *const FileDispositionInfo).cast::<c_void>(),
+                core::mem::size_of::<FileDispositionInfo>() as u32,
+            );
+        }
+    }
+
+    /// Revoke a pending deletion disposition on an open handle (requires `DELETE` access).
+    pub(crate) fn clear_delete_on_close(file: &File) {
+        let info = FileDispositionInfo { delete_file: 0 };
         unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle().cast::<c_void>(),

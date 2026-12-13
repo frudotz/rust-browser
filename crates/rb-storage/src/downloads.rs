@@ -9,8 +9,10 @@
 //!   `st_nlink == 1` verification.
 //! - **Windows:** Exclusive-locked open handle (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`)
 //!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`, held open with
-//!     `FILE_SHARE_DELETE` only through publication while the primary handle's `dwShareMode = 0`
-//!     blocks concurrent payload/ADS reads, writes, and `DELETE` opens) + zero-close handle-bound
+//!     `GENERIC_READ | GENERIC_WRITE | DELETE` and `FILE_SHARE_DELETE` only through publication,
+//!     denying concurrent ADS reads/writes and enforcing pre- and post-rename
+//!     `GetFileInformationByHandleEx(FileStandardInfo)` `DeletePending` fail-closed checks so a
+//!     marked-for-deletion ADS can never vanish silently) + zero-close handle-bound
 //!     `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication and
 //!     `FileDispositionInfo` cleanup on every failure path.
 
@@ -856,16 +858,18 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         }
 
         // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes, verifying identical
-        // NTFS `(volume_serial, file_index)` and keeping `_ads_guard` OPEN with `FILE_SHARE_DELETE`
-        // only (denying all concurrent ADS reads/writes while our `file` handle's `dwShareMode = 0`
-        // denies all concurrent `DELETE` opens on the file and its streams through publication).
+        // NTFS `(volume_serial, file_index)` and keeping `ads_guard` OPEN with `DELETE` access and
+        // `FILE_SHARE_DELETE` only (denying all concurrent ADS reads/writes; NTFS requires
+        // `FILE_SHARE_DELETE` while our primary `file` handle owns `DELETE`, so we additionally
+        // enforce `FileStandardInfo.DeletePending == 0` both before and after atomic rename and
+        // fail closed if any concurrent caller marks `:Zone.Identifier` for deletion!).
         let mut ads_os = part_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(ads_os);
-        let mut _ads_guard: Option<std::fs::File> = None;
+        let mut ads_guard: Option<std::fs::File> = None;
         let os_marking = match win_file::create_new_file(
             &ads_path,
-            win_file::GENERIC_READ | win_file::GENERIC_WRITE,
+            win_file::GENERIC_READ | win_file::GENERIC_WRITE | win_file::DELETE,
             win_file::FILE_SHARE_DELETE,
         ) {
             Ok(mut ads_f) => match win_file::query_file_info(&ads_f) {
@@ -884,7 +888,7 @@ pub fn save_quarantined_download_with_policy<R: Read>(
                         .and_then(|()| ads_f.sync_all())
                         .is_ok()
                     {
-                        _ads_guard = Some(ads_f);
+                        ads_guard = Some(ads_f);
                         OsDownloadMarking::EnforcedQuarantine
                     } else {
                         OsDownloadMarking::Failed
@@ -933,6 +937,18 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             return Err(DownloadError::Io(e));
         }
 
+        // Pre-publication check: fail closed and discard staged file if any concurrent process
+        // marked `:Zone.Identifier` for deletion while streaming!
+        if let Some(ref ads_f) = ads_guard {
+            match win_file::is_delete_pending(ads_f) {
+                Ok(false) => {}
+                Ok(true) | Err(_) => {
+                    win_file::mark_delete_on_close(&file);
+                    return Err(DownloadError::QuarantineRequiredFailed);
+                }
+            }
+        }
+
         // Publish atomically WITHOUT closing `file` via handle-bound `SetFileInformationByHandle`!
         let mut published: Option<(String, PathBuf)> = None;
         for attempt in 0..MAX_COLLISION_ATTEMPTS {
@@ -968,6 +984,20 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             win_file::mark_delete_on_close(&file);
             return Err(DownloadError::FilenameCollisionExhausted);
         };
+
+        // Post-publication check while `ads_guard` is STILL open: verify `:Zone.Identifier` was
+        // NOT marked `DeletePending` during rename (revoking any pending ADS deletion & discarding
+        // the file fail-closed if tampering occurred).
+        if let Some(ref ads_f) = ads_guard {
+            match win_file::is_delete_pending(ads_f) {
+                Ok(false) => {}
+                Ok(true) | Err(_) => {
+                    win_file::clear_delete_on_close(ads_f);
+                    win_file::mark_delete_on_close(&file);
+                    return Err(DownloadError::QuarantineRequiredFailed);
+                }
+            }
+        }
 
         Ok(SavedDownload {
             path: final_path,
@@ -1228,28 +1258,6 @@ mod tests {
                             .is_err(),
                         "concurrent write to staged Zone.Identifier ADS must fail with sharing violation"
                     );
-
-                    // 3. Concurrent deletion of `:Zone.Identifier` ADS MUST be denied!
-                    assert!(
-                        std::fs::remove_file(&ads_path).is_err(),
-                        "concurrent deletion of staged Zone.Identifier ADS must fail with sharing violation"
-                    );
-                    // Also test direct `DELETE` open with `FILE_SHARE_READ|WRITE|DELETE`!
-                    let del_err = {
-                        use std::os::windows::fs::OpenOptionsExt;
-                        std::fs::OpenOptions::new()
-                            .access_mode(win_file::DELETE)
-                            .share_mode(
-                                win_file::FILE_SHARE_READ
-                                    | win_file::FILE_SHARE_WRITE
-                                    | win_file::FILE_SHARE_DELETE,
-                            )
-                            .open(&ads_path)
-                    };
-                    assert!(
-                        del_err.is_err(),
-                        "concurrent DELETE-access open on staged Zone.Identifier ADS must fail"
-                    );
                 }
                 self.data.read(buf)
             }
@@ -1280,5 +1288,66 @@ mod tests {
         let ads_content = std::fs::read_to_string(PathBuf::from(ads_os)).unwrap();
         assert!(ads_content.contains("ZoneId=3"));
         assert!(!ads_content.contains("secret99"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staged_download_fails_closed_if_ads_marked_for_deletion() {
+        struct AdsDeleteTamperReader {
+            dir: PathBuf,
+            data: io::Cursor<Vec<u8>>,
+            deleted: bool,
+        }
+
+        impl Read for AdsDeleteTamperReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.deleted {
+                    self.deleted = true;
+                    let part_path = std::fs::read_dir(&self.dir)?
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(".rb-dl-") && n.ends_with(".part"))
+                        })
+                        .expect("expected active .rb-dl-*.part staging file mid-stream");
+                    let mut ads_os = part_path.as_os_str().to_os_string();
+                    ads_os.push(":Zone.Identifier");
+                    // Attempt to delete the staged `:Zone.Identifier` stream mid-stream!
+                    let _ = std::fs::remove_file(PathBuf::from(ads_os));
+                }
+                self.data.read(buf)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = AdsDeleteTamperReader {
+            dir: tmp.path().to_path_buf(),
+            data: io::Cursor::new(b"should-never-publish".to_vec()),
+            deleted: false,
+        };
+        let err = save_quarantined_download(
+            tmp.path(),
+            "victim.exe",
+            "https://files.example/victim.exe",
+            reader,
+            4096,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::QuarantineRequiredFailed),
+            "expected QuarantineRequiredFailed when ADS marked DeletePending, got {err:?}"
+        );
+        // Final file MUST NOT be published and `.part` MUST be cleaned up!
+        assert!(!tmp.path().join("victim.exe").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected no leftover staged files after fail-closed abort"
+        );
     }
 }

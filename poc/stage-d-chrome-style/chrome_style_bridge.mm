@@ -7,6 +7,7 @@
 #import <string>
 
 #include "include/cef_api_hash.h"
+#include "include/cef_version_info.h"
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
 #include "include/capi/cef_client_capi.h"
@@ -182,12 +183,24 @@ static void CEF_CALLBACK win_on_window_created(cef_window_delegate_t*, cef_windo
   if (toolbar) toolbar->base.release(&toolbar->base);
 
   void* nswin = win->get_window_handle(win);
-  printf("STAGE_D_WINDOW_CREATED win_style=%d(%s) bv_style=%d(%s) chrome_toolbar=%d has_nswindow=%d gpui_windows=%lu pid=%d\n",
+  printf("STAGE_D_WINDOW_CREATED win_style=%d(%s) bv_style=%d(%s) chrome_toolbar=%d has_nswindow=%d nsapp_total_windows=%lu pid=%d\n",
          (int)win_style, style_name(win_style),
          (int)bv_style, style_name(bv_style),
          has_toolbar, nswin ? 1 : 0,
          (unsigned long)[[NSApp windows] count], (int)getpid());
   fflush(stdout);
+}
+
+static void CEF_CALLBACK win_on_window_destroyed(cef_window_delegate_t*, cef_window_t* win) {
+  if (win) win->base.base.base.release(&win->base.base.base);
+  if (g_browser_view) {
+    g_browser_view->base.base.release(&g_browser_view->base.base);
+    g_browser_view = nullptr;
+  }
+  if (g_cef_window) {
+    g_cef_window->base.base.base.release(&g_cef_window->base.base.base);
+    g_cef_window = nullptr;
+  }
 }
 
 static int CEF_CALLBACK win_can_close(cef_window_delegate_t*, cef_window_t* win) {
@@ -206,6 +219,10 @@ extern "C" int stage_d_cef_init(int argc, char** argv, const char* cache_dir) {
     }
 
     cef_api_hash(CEF_API_VERSION, 0);
+    printf("STAGE_D_CEF_VERSION cef=%d.%d.%d chrome=%d.%d.%d.%d\n",
+           cef_version_info(0), cef_version_info(1), cef_version_info(2),
+           cef_version_info(4), cef_version_info(5), cef_version_info(6), cef_version_info(7));
+    fflush(stdout);
 
     cef_main_args_t main_args = {argc, argv};
     cef_settings_t settings;
@@ -253,6 +270,7 @@ extern "C" int stage_d_cef_init(int argc, char** argv, const char* cache_dir) {
     g_win_delegate.get_window_runtime_style = win_get_runtime_style;
     g_win_delegate.get_initial_bounds = win_get_initial_bounds;
     g_win_delegate.on_window_created = win_on_window_created;
+    g_win_delegate.on_window_destroyed = win_on_window_destroyed;
     g_win_delegate.can_close = win_can_close;
 
     if (cache_dir && cache_dir[0]) cef_string_utf16_clear(&settings.root_cache_path);

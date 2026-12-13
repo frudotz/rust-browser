@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Stage D Live Experimental Proof on macOS ARM64:
-1. Proves `parent_view` into GPUI NSWindow forces `CEF_RUNTIME_STYLE_ALLOY` even when `CHROME` is requested.
-2. Proves CEF 158.0.7 Views (`CEF_RUNTIME_STYLE_CHROME` + `CEF_CTT_NORMAL`) coexists with GPUI 0.3.0 in ONE
-   macOS app process with 100% Seatbelt sandbox (`no_sandbox = 0`, zero `--no-sandbox` flags).
-3. Proves real unmodified MV3 extensions load cleanly in Chrome Style:
-   - `mv3-dnr-blocker` (`declarativeNetRequest`): natively blocks `/ads/mv3-blocked.js` while allowing `/ok.js`.
-   - `mv3-activetab-minimal` (`activeTab` + `scripting`, ZERO `<all_urls>`, ZERO `nativeMessaging`):
-     loads with ZERO manifest rewriting and FAILS to inject into a tab without user gesture (no privilege broadening!).
-4. Validates both extensions beforehand using `rb-cli validate-extension`.
-5. Samples live `proc_pid_rusage` (`ri_phys_footprint`) and writes evidence JSON to
-   `docs/research/stage-d-chrome-style-results.json`.
+"""Stage D Live Experimental Proof on macOS ARM64 (M7/M8 hardened):
+1. Exp 1 (`parent-view`): Proves `parent_view` inside GPUI NSWindow forces `CEF_RUNTIME_STYLE_ALLOY` (2).
+2. Exp 2 (`chrome-style` baseline, NO extensions): Establishes server-side baseline (`ad_server_hits >= 1`,
+   `ok_server_hits >= 1`, `adBlocked == false`).
+3. Exp 3 (`chrome-style` WITH unmodified MV3 extensions validated via `rb-cli validate-extension`):
+   - `mv3-dnr-blocker` (`declarativeNetRequest`): proves server-side `ad_server_hits == 0` AND
+     `ok_server_hits >= 1` AND client `adBlocked == true`.
+   - `mv3-activetab-minimal` (`activeTab` + `scripting`, ZERO `host_permissions`, ZERO `<all_urls>`):
+     service worker reports startup + calls `chrome.scripting.executeScript({ world: 'MAIN', ... })`
+     WITHOUT inspecting `tab.url`, and posts the exact Chrome rejection error to `/sw-report`,
+     positively proving execution attempt AND native rejection!
+4. Samples live `proc_pid_rusage` (`ri_phys_footprint`) and `--seatbelt-client=` per helper role.
+5. Captures runtime CEF version and Cargo GPUI version directly (no hardcoded version strings).
 """
 import http.server
 import json
 import os
+import re
 import select
 import shutil
 import socketserver
@@ -47,6 +50,12 @@ def write_plist(path: Path, name: str, bid: str, is_helper: bool):
 </dict></plist>
 """
     )
+
+
+def detect_gpui_version():
+    txt = (ROOT / "poc" / "stage-d-chrome-style" / "Cargo.toml").read_text()
+    m = re.search(r'gpui\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', txt)
+    return m.group(1) if m else "unknown"
 
 
 def build_bundle():
@@ -131,10 +140,12 @@ def build_bundle():
             True,
         )
     helper_tmp.unlink(missing_ok=True)
+    # Remove temporary Cargo.lock copy from poc dir to keep git status clean
+    lock_dst.unlink(missing_ok=True)
     print(f"Built StageDChromeStyle.app (bin={rust_bin.stat().st_size / 1048576:.2f} MiB)", flush=True)
 
 
-def create_synthetic_mv3_extensions(base: Path):
+def create_synthetic_mv3_extensions(base: Path, report_port: int):
     ext_dnr = base / "mv3-dnr-blocker"
     ext_dnr.mkdir(parents=True)
     (ext_dnr / "manifest.json").write_text(
@@ -185,20 +196,35 @@ def create_synthetic_mv3_extensions(base: Path):
             indent=2,
         )
     )
+    # M7 fix: DO NOT inspect `tab.url` (unavailable without `tabs` permission!); unconditionally
+    # attempt `chrome.scripting.executeScript` in `world: 'MAIN'` on `info.status === 'complete'`
+    # and report both startup and the exact Chrome rejection error to `/sw-report`!
     (ext_at / "sw.js").write_text(
-        """// Attempt to inject WITHOUT user gesture — MUST FAIL in Chrome Style (zero <all_urls> broadening!)
-chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (info.status === 'complete' && tab.url && tab.url.startsWith('http://127.0.0.1:')) {
-    chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => { window.__rbUnauthorizedInjected = true; }
-    }).then(() => {
-      console.error('UNEXPECTED_ACTIVETAB_INJECTION_SUCCEEDED');
-    }).catch(() => {
-      // Expected: Cannot access contents of the page without user gesture / host_permissions
-    });
-  }
-});
+        f"""const REPORT_URL = 'http://127.0.0.1:{report_port}/sw-report';
+function report(payload) {{
+  fetch(REPORT_URL, {{
+    method: 'POST',
+    mode: 'no-cors',
+    headers: {{ 'Content-Type': 'text/plain' }},
+    body: JSON.stringify(payload),
+  }}).catch(() => {{}});
+}}
+report({{ event: 'sw_started' }});
+
+chrome.tabs.onUpdated.addListener((tabId, info) => {{
+  if (info.status === 'complete') {{
+    report({{ event: 'execute_script_attempt', tabId }});
+    chrome.scripting.executeScript({{
+      target: {{ tabId }},
+      world: 'MAIN',
+      func: () => {{ window.__rbUnauthorizedInjected = true; }}
+    }}).then(() => {{
+      report({{ event: 'execute_script_result', tabId, rejected: false, error: null }});
+    }}).catch((err) => {{
+      report({{ event: 'execute_script_result', tabId, rejected: true, error: String(err) }});
+    }});
+  }}
+}});
 """
     )
     return ext_dnr, ext_at
@@ -219,10 +245,46 @@ def validate_with_rb_cli(ext_dir: Path):
     return data
 
 
-def start_fixture_server():
+class FixtureState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.ad_server_hits = 0
+            self.ok_server_hits = 0
+            self.sw_reports = []
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "ad_server_hits": self.ad_server_hits,
+                "ok_server_hits": self.ok_server_hits,
+                "sw_reports": list(self.sw_reports),
+            }
+
+
+def start_fixture_server(state: FixtureState):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
+
+        def do_POST(self):
+            if self.path == "/sw-report":
+                cl = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                try:
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    obj = {"raw": raw.decode("utf-8", errors="replace")}
+                with state.lock:
+                    state.sw_reports.append(obj)
+                self.send_response(204)
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
 
         def do_GET(self):
             if self.path == "/test.html":
@@ -250,7 +312,7 @@ setTimeout(async () => {
     okLoaded,
     unauthorizedInjected: Boolean(window.__rbUnauthorizedInjected),
   }));
-}, 800);
+}, 1000);
 </script></body></html>"""
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -258,6 +320,8 @@ setTimeout(async () => {
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/ads/mv3-blocked.js":
+                with state.lock:
+                    state.ad_server_hits += 1
                 body = b"console.log('AD_NOT_BLOCKED');"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/javascript")
@@ -265,6 +329,8 @@ setTimeout(async () => {
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/ok.js":
+                with state.lock:
+                    state.ok_server_hits += 1
                 body = b"// OK_MARKER"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/javascript")
@@ -275,7 +341,7 @@ setTimeout(async () => {
                 self.send_response(404)
                 self.end_headers()
 
-    httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
@@ -326,8 +392,16 @@ def sample_tree(root_pid: int):
     }
 
 
-def run_experiment(mode: str, url: str, ext_dirs=None, wait_for_probe: bool = False):
-    cdir = tempfile.mkdtemp(prefix=f"rb-staged-{mode}-")
+def run_experiment(
+    label: str,
+    mode: str,
+    url: str,
+    state: FixtureState,
+    ext_dirs=None,
+    wait_for_probe: bool = False,
+):
+    state.reset()
+    cdir = tempfile.mkdtemp(prefix=f"rb-staged-{label}-")
     cmd = [
         str(APP / "Contents" / "MacOS" / "StageDChromeStyle"),
         "--use-mock-keychain",
@@ -342,6 +416,7 @@ def run_experiment(mode: str, url: str, ext_dirs=None, wait_for_probe: bool = Fa
     events = []
     mv3_probe = None
     snapshot = None
+    runtime_cef_version = None
     try:
         t0 = time.monotonic()
         loaded = False
@@ -354,13 +429,15 @@ def run_experiment(mode: str, url: str, ext_dirs=None, wait_for_probe: bool = Fa
                         break
                     continue
                 events.append(line)
-                print(f"[{mode}] {line}", flush=True)
+                print(f"[{label}] {line}", flush=True)
+                if line.startswith("STAGE_D_CEF_VERSION "):
+                    runtime_cef_version = line.split("STAGE_D_CEF_VERSION ", 1)[1]
                 if line.startswith("STAGE_D_LOAD_END"):
                     loaded = True
                 if "STAGE_D_MV3_PROBE " in line:
                     raw_json = line.split("STAGE_D_MV3_PROBE ", 1)[1]
                     mv3_probe = json.loads(raw_json)
-                    time.sleep(0.5)
+                    time.sleep(0.6)
                     snapshot = sample_tree(p.pid)
                     break
             elif loaded and not wait_for_probe:
@@ -382,9 +459,12 @@ def run_experiment(mode: str, url: str, ext_dirs=None, wait_for_probe: bool = Fa
         stderr = p.stderr.read() if p.stderr else ""
         shutil.rmtree(cdir, ignore_errors=True)
     return {
+        "label": label,
         "mode": mode,
+        "runtime_cef_version": runtime_cef_version,
         "events": events,
         "mv3_probe": mv3_probe,
+        "server_observed": state.snapshot(),
         "process_tree": snapshot,
         "stderr_tail": stderr.splitlines()[-10:],
     }
@@ -393,52 +473,88 @@ def run_experiment(mode: str, url: str, ext_dirs=None, wait_for_probe: bool = Fa
 def main():
     build_bundle()
     ext_root = Path(tempfile.mkdtemp(prefix="rb-stage-d-exts-"))
-    httpd, port = start_fixture_server()
+    state = FixtureState()
+    httpd, port = start_fixture_server(state)
     try:
-        ext_dnr, ext_at = create_synthetic_mv3_extensions(ext_root)
+        ext_dnr, ext_at = create_synthetic_mv3_extensions(ext_root, port)
         dnr_validation = validate_with_rb_cli(ext_dnr)
         at_validation = validate_with_rb_cli(ext_at)
         test_url = f"http://127.0.0.1:{port}/test.html"
 
-        print("=== Experiment 1: parent_view into GPUI NSWindow (proving Alloy fallback) ===", flush=True)
-        exp_parent = run_experiment("parent-view", test_url, ext_dirs=None, wait_for_probe=False)
+        print("=== Exp 1: parent_view into GPUI NSWindow (proving Alloy fallback) ===", flush=True)
+        exp_parent = run_experiment(
+            "parent-view", "parent-view", test_url, state, ext_dirs=None, wait_for_probe=False
+        )
 
-        print("=== Experiment 2: CEF 158 Chrome Style Views + GPUI 0.3 + Real MV3 Extensions ===", flush=True)
+        print("=== Exp 2: CEF Chrome Style WITHOUT extensions (DNR server baseline) ===", flush=True)
+        exp_baseline = run_experiment(
+            "chrome-style-baseline",
+            "chrome-style",
+            test_url,
+            state,
+            ext_dirs=None,
+            wait_for_probe=True,
+        )
+
+        print("=== Exp 3: CEF Chrome Style + GPUI 0.3 + Real MV3 Extensions ===", flush=True)
         exp_chrome = run_experiment(
-            "chrome-style", test_url, ext_dirs=[ext_dnr, ext_at], wait_for_probe=True
+            "chrome-style-mv3",
+            "chrome-style",
+            test_url,
+            state,
+            ext_dirs=[ext_dnr, ext_at],
+            wait_for_probe=True,
         )
 
         result = {
-            "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
-            "gpui_version": "0.3.0",
+            "runtime_cef_version": exp_chrome["runtime_cef_version"],
+            "cargo_gpui_version": detect_gpui_version(),
             "rb_cli_mv3_validations": {
                 "mv3_dnr_blocker": dnr_validation,
                 "mv3_activetab_minimal": at_validation,
             },
             "experiment_parent_view_alloy_fallback": exp_parent,
+            "experiment_chrome_style_no_ext_baseline": exp_baseline,
             "experiment_chrome_style_gpui_mv3": exp_chrome,
         }
         OUT_FILE.write_text(json.dumps(result, indent=2) + "\n")
         print(f"Saved evidence to {OUT_FILE}", flush=True)
 
-        # Hard verification assertions
-        assert any("host_runtime_style=2(ALLOY)" in e for e in exp_parent["events"]), (
-            f"Expected parent_view to fall back to ALLOY: {exp_parent['events']}"
+        # Hard verification assertions (M7 & M8)
+        assert any("host_runtime_style=2(ALLOY)" in e for e in exp_parent["events"])
+        assert exp_baseline["server_observed"]["ad_server_hits"] >= 1, (
+            f"Baseline without DNR must hit /ads/mv3-blocked.js: {exp_baseline['server_observed']}"
         )
+        assert exp_baseline["server_observed"]["ok_server_hits"] >= 1
+        assert exp_baseline["mv3_probe"]["adBlocked"] is False
+
         assert any(
             "win_style=1(CHROME)" in e and "bv_style=1(CHROME)" in e and "chrome_toolbar=1" in e
             for e in exp_chrome["events"]
-        ), f"Expected Chrome Style window + browser view + toolbar: {exp_chrome['events']}"
-        assert any("host_runtime_style=1(CHROME)" in e for e in exp_chrome["events"]), (
-            f"Expected host_runtime_style=1(CHROME): {exp_chrome['events']}"
         )
-        assert exp_chrome["process_tree"]["no_sandbox_flag_seen"] is False, "Sandbox disabled!"
-        assert exp_chrome["mv3_probe"] is not None, "Missing MV3 probe output!"
-        assert exp_chrome["mv3_probe"]["adBlocked"] is True, f"MV3 DNR failed: {exp_chrome['mv3_probe']}"
-        assert exp_chrome["mv3_probe"]["okLoaded"] is True, f"Clean fetch failed: {exp_chrome['mv3_probe']}"
-        assert exp_chrome["mv3_probe"]["unauthorizedInjected"] is False, (
-            f"activeTab broadened without user gesture: {exp_chrome['mv3_probe']}"
+        assert any("host_runtime_style=1(CHROME)" in e for e in exp_chrome["events"])
+        assert exp_chrome["process_tree"]["no_sandbox_flag_seen"] is False
+
+        # Server-side ground truth for MV3 DNR blocking
+        assert exp_chrome["server_observed"]["ad_server_hits"] == 0, (
+            f"MV3 DNR leaked ad request to server: {exp_chrome['server_observed']}"
         )
+        assert exp_chrome["server_observed"]["ok_server_hits"] >= 1
+        assert exp_chrome["mv3_probe"]["adBlocked"] is True
+        assert exp_chrome["mv3_probe"]["okLoaded"] is True
+        assert exp_chrome["mv3_probe"]["unauthorizedInjected"] is False
+
+        # M7: Positive service-worker proof that executeScript ran AND was natively rejected by Chrome Style!
+        sw_reports = exp_chrome["server_observed"]["sw_reports"]
+        assert any(r.get("event") == "sw_started" for r in sw_reports), f"SW did not start: {sw_reports}"
+        assert any(r.get("event") == "execute_script_attempt" for r in sw_reports), (
+            f"SW did not attempt executeScript: {sw_reports}"
+        )
+        rejections = [
+            r for r in sw_reports if r.get("event") == "execute_script_result" and r.get("rejected") is True
+        ]
+        assert rejections, f"Expected Chrome Style to reject unprompted activeTab executeScript: {sw_reports}"
+        print(f"VERIFIED SW REJECTION: {rejections[0]}", flush=True)
         print("ALL STAGE D LIVE CHROME STYLE + GPUI + MV3 + SEATBELT ASSERTIONS PASSED!", flush=True)
     finally:
         httpd.shutdown()

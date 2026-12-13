@@ -65,11 +65,19 @@ fn main() {
             };
             let path = PathBuf::from(dir);
             let policy = ManifestPolicy::default();
-            match (
-                parse_and_validate_manifest(&path, &policy),
-                compute_extension_digest(&path),
-            ) {
-                (Ok(manifest), Ok(sha256)) => {
+            // Short-circuit manifest validation BEFORE hashing directory contents (MINOR #3).
+            let manifest = match parse_and_validate_manifest(&path, &policy) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match compute_extension_digest(&path) {
+                Ok(sha256) => {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
@@ -81,7 +89,7 @@ fn main() {
                         .unwrap()
                     );
                 }
-                (Err(e), _) | (_, Err(e)) => {
+                Err(e) => {
                     println!(
                         "{}",
                         serde_json::json!({"ok": false, "error": e.to_string()})

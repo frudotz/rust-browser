@@ -3,13 +3,17 @@ name = "rb-extensions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ADR-0007 Manifest V3 extension security policy, digest/lockfile verification, per-profile isolation, update permission-diff gate, and CRI scorer"
+description = "ADR-0007 Manifest V3 extension security policy, streaming digest, profile-owned atomic staging, HMAC-SHA256 lockfile, update quarantine gate, and CRI scorer"
 
 [dependencies]
+hex.workspace = true
+libc.workspace = true
 rb-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

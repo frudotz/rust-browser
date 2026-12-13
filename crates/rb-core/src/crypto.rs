@@ -7,16 +7,21 @@
 //!
 //! Zero custom/hand-rolled cryptographic primitives.
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+type HmacSha256 = Hmac<Sha256>;
+
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error("OS CSPRNG failure: {0}")]
     RandomFailure(String),
+    #[error("invalid 256-bit hex secret token")]
+    InvalidTokenFormat,
 }
 
 /// Constant-time byte slice comparison powered by `subtle::ConstantTimeEq`.
@@ -42,6 +47,25 @@ impl SecretToken {
         getrandom::fill(&mut raw).map_err(|e| CryptoError::RandomFailure(e.to_string()))?;
         let hex = hex::encode(raw).into_bytes();
         Ok(Self { raw, hex })
+    }
+
+    /// Restore a 256-bit `SecretToken` from a 64-character hex string (strictly validated).
+    pub fn from_hex_str(hex_str: &str) -> Result<Self, CryptoError> {
+        let trimmed = hex_str.trim();
+        if trimmed.len() != 64 {
+            return Err(CryptoError::InvalidTokenFormat);
+        }
+        let decoded = hex::decode(trimmed).map_err(|_| CryptoError::InvalidTokenFormat)?;
+        let raw: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| CryptoError::InvalidTokenFormat)?;
+        let hex = hex::encode(raw).into_bytes();
+        Ok(Self { raw, hex })
+    }
+
+    /// Raw 32-byte key material for audited cryptographic primitives (e.g. HMAC-SHA256).
+    pub fn as_key_bytes(&self) -> &[u8; 32] {
+        &self.raw
     }
 
     pub fn as_str(&self) -> &str {
@@ -72,6 +96,13 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256(data))
+}
+
+/// Compute RFC 2104 HMAC-SHA256 hex digest using audited `hmac` + `sha2` crates.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any size");
+    mac.update(data);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 #[cfg(test)]

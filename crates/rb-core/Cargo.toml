@@ -8,6 +8,7 @@ description = "Core security policies, SSRF/DNS-rebinding defenses, profile isol
 [dependencies]
 getrandom.workspace = true
 hex.workspace = true
+hmac.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1001,10 +1001,12 @@ dependencies = [
 name = "rb-desktop"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "libc",
  "rb-core",
  "rb-extensions",
  "rb-governor",
  "rb-net-proxy",
+ "rb-parser-worker",
  "rb-storage",
  "rb-updater",
  "serde",

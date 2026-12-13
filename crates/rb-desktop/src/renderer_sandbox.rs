@@ -119,6 +119,60 @@ pub fn parse_proc_status_sandbox_fields(
     })
 }
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxRendererSandboxProof as NativeProof, *};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{WindowsRendererSandboxProof as NativeProof, *};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{MacosKernelProof as NativeProof, *};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sample_child<T>(
+    mut command: std::process::Command,
+    inspect: impl FnOnce(u32) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let mut child = command.spawn().map_err(|_| "probe launch failed")?;
+    let result = inspect(child.id());
+    let _ = child.kill();
+    child.wait().map_err(|_| "failed to reap probe child")?;
+    result
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#[derive(Debug, Serialize)]
+pub struct KernelSelfTest {
+    pub scope: ProofScope,
+    pub positive: NativeProof,
+    pub negative: NativeProof,
+    pub negative_reason: &'static str,
+    pub sandbox_verified: bool,
+    pub negative_control_detected: bool,
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub fn kernel_self_test() -> Result<KernelSelfTest, &'static str> {
+    let (positive, negative) = controls()?;
+    positive.verify()?;
+    let negative_reason = negative
+        .verify()
+        .err()
+        .ok_or("unsandboxed control passed verification")?;
+    Ok(KernelSelfTest {
+        scope: ProofScope::KernelHarnessOnly,
+        positive,
+        negative,
+        negative_reason,
+        sandbox_verified: true,
+        negative_control_detected: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

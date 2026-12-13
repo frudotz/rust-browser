@@ -202,9 +202,80 @@ fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
     Ok(policy)
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn renderer_probe(args: &[String]) -> Result<serde_json::Value, &'static str> {
+    use rb_desktop::renderer_sandbox::{ProofScope, inspect_pid, kernel_self_test};
+    let mut pid = None;
+    let mut parent = None;
+    let mut image = None;
+    let mut self_test = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    let parse_pid = |s: Option<&String>| {
+        s.and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n > 0)
+            .ok_or("expected a positive PID")
+    };
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--self-test" if !self_test => self_test = true,
+            "--json" if !json => json = true,
+            "--pid" if pid.is_none() => pid = Some(parse_pid(iter.next())?),
+            "--parent-pid" if parent.is_none() && cfg!(target_os = "linux") => {
+                parent = Some(parse_pid(iter.next())?)
+            }
+            "--executable" if image.is_none() => {
+                image = Some(std::path::Path::new(
+                    iter.next().ok_or("missing expected executable")?,
+                ))
+            }
+            _ => return Err("unexpected or duplicate option"),
+        }
+    }
+    if self_test && pid.is_none() && parent.is_none() && image.is_none() {
+        return Ok(serde_json::json!(kernel_self_test()?));
+    }
+    let pid = pid
+        .filter(|_| !self_test)
+        .ok_or("specify either --pid PID or --self-test")?;
+    let observation = inspect_pid(pid, parent, image)?;
+    let reason = observation.verify().err();
+    Ok(serde_json::json!({
+        "scope": ProofScope::KernelHarnessOnly,
+        "observation": observation,
+        "sandbox_verified": reason.is_none(),
+        "rejection_reason": reason,
+        "negative_control_detected": false,
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn renderer_probe(_: &[String]) -> Result<serde_json::Value, &'static str> {
+    Err("renderer sandbox inspection unsupported on this platform")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("verify-renderer-sandbox") => {
+            let (mut out, code) = match renderer_probe(&args[2..]) {
+                Ok(out) => {
+                    let code = i32::from(out["sandbox_verified"] != true);
+                    (out, code)
+                }
+                Err(error) => (
+                    serde_json::json!({"error": error, "sandbox_verified": false, "negative_control_detected": false}),
+                    2,
+                ),
+            };
+            out["platform"] = std::env::consts::OS.into();
+            if args[2..].iter().any(|s| s == "--json") {
+                println!("{out}");
+            } else {
+                println!("{out:#}");
+            }
+            std::process::exit(code);
+        }
         Some("status") => {
             let out = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1219,6 +1290,9 @@ fn main() {
         _ => {
             eprintln!("rb-cli {}", env!("CARGO_PKG_VERSION"));
             eprintln!("Commands:");
+            eprintln!(
+                "  verify-renderer-sandbox (--pid PID | --self-test) [--json]  Inspect live OS sandbox state"
+            );
             eprintln!(
                 "  status                                    Print security invariants and live footprint"
             );

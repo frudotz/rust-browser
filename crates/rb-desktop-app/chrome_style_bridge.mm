@@ -1,6 +1,7 @@
 // CEF 158 Chrome Style Views share GPUI's NSApplication. All tab operations and
 // event callbacks are on the main thread. Only proxy auth runs on the IO thread.
 #include "../../poc/stage-d-chrome-style/gpui_cef_common.h"
+#include "include/capi/cef_command_handler_capi.h"
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include <algorithm>
@@ -30,6 +31,7 @@ cef_display_handler_t display;
 cef_life_span_handler_t life;
 cef_load_handler_t load;
 cef_request_handler_t request;
+cef_command_handler_t commands;
 cef_download_handler_t downloads;
 cef_browser_view_delegate_t views;
 cef_window_delegate_t windows;
@@ -189,6 +191,25 @@ void init_handlers() {
     release(cb); release(b);
     return int(trusted);
   };
+  init_base(&commands.base, sizeof(commands));
+  commands.on_chrome_command = [](auto*, cef_browser_t* b, int, cef_window_open_disposition_t) {
+    release(b);
+    return 1;
+  };
+  commands.is_chrome_app_menu_item_visible = [](auto*, cef_browser_t* b, int) {
+    release(b);
+    return 0;
+  };
+  commands.is_chrome_app_menu_item_enabled = [](auto*, cef_browser_t* b, int) {
+    release(b);
+    return 0;
+  };
+  commands.is_chrome_page_action_icon_visible = [](auto*, cef_chrome_page_action_icon_type_t) {
+    return 0;
+  };
+  commands.is_chrome_toolbar_button_visible = [](auto*, cef_chrome_toolbar_button_type_t) {
+    return 0;
+  };
   init_base(&downloads.base, sizeof(downloads));
   downloads.can_download = [](auto*, cef_browser_t* b, const cef_string_t* url, const cef_string_t*) {
     int allow = lookup(b) && rb_allowed(utf8(url).c_str());
@@ -249,6 +270,7 @@ void init_handlers() {
     release(cb); release(item); release(b);
   };
   init_base(&client.base, sizeof(client));
+  client.get_command_handler = [](auto*) { return &commands; };
   client.get_display_handler = [](auto*) { return &display; };
   client.get_load_handler = [](auto*) { return &load; };
   client.get_life_span_handler = [](auto*) { return &life; };

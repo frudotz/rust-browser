@@ -1199,8 +1199,32 @@ impl CdpPipeClient {
             }
         }
 
-        // 6. Snapshot browser-owned WebSocket & Web Audio state AFTER all CDP round-trips complete
-        //    so events arriving during frame probing are never missed!
+        // 6. Re-enumerate browser targets AFTER all frame probes complete so any newly created
+        //    cross-origin iframe whose attach event hasn't completed yet cannot escape reconciliation!
+        let Ok(post_targets) = self.call("Target.getTargets", json!({}), None) else {
+            return probe;
+        };
+        let Some(post_target_infos) = post_targets.get("targetInfos").and_then(Value::as_array)
+        else {
+            return probe;
+        };
+        let probed_oopif_tids: HashSet<String> = oopif_sids
+            .iter()
+            .filter_map(|sid| self.sessions.get(sid).map(|st| st.target_id.clone()))
+            .collect();
+        for t in post_target_infos {
+            if t.get("type").and_then(Value::as_str) == Some("iframe") {
+                match t.get("targetId").and_then(Value::as_str) {
+                    Some(tid) if probed_oopif_tids.contains(tid) => {}
+                    _ => {
+                        any_oopif_unverified = true;
+                    }
+                }
+            }
+        }
+
+        // 7. Snapshot browser-owned WebSocket & Web Audio state AFTER final target reconciliation
+        //    so events arriving during frame probing and target re-enumeration are never missed!
         let mut websocket_active = false;
         let mut webaudio_active = false;
         if let Some(st) = self.sessions.get(session_id) {
@@ -1224,7 +1248,6 @@ impl CdpPipeClient {
                     child_active = true;
                 }
                 if !oopif_sids.contains(sid) || !st.is_fully_instrumented() {
-                    // A new OOPIF attached mid-probe without being probed yet -> fail closed!
                     any_oopif_unverified = true;
                 }
             }

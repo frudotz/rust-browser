@@ -921,6 +921,8 @@ fn validate_upstream_response_framing(
 }
 
 /// Strictly validate and relay an RFC 9112 §7.1 `Transfer-Encoding: chunked` response body.
+/// Rejects chunk extensions (`;...`) and validates any trailer section with `httparse::parse_headers`
+/// (rejecting obs-fold, invalid header names, control characters, and framing/routing trailers).
 fn copy_validated_chunked(
     reader: &mut BufReader<TcpStream>,
     writer: &mut TcpStream,
@@ -935,13 +937,16 @@ fn copy_validated_chunked(
                 "invalid chunk size line",
             ));
         }
-        let line_str = std::str::from_utf8(&line[..line.len() - 2])
+        let hex_part = std::str::from_utf8(&line[..line.len() - 2])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk line"))?;
-        let hex_part = line_str.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Strictly reject chunk extensions (`;`) and whitespace around chunk size.
+        if hex_part.is_empty()
+            || hex_part.len() > 16
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid chunk size hex",
+                "invalid chunk size hex or disallowed chunk extension",
             ));
         }
         let chunk_size = u64::from_str_radix(hex_part, 16)
@@ -949,8 +954,9 @@ fn copy_validated_chunked(
 
         writer.write_all(format!("{chunk_size:x}\r\n").as_bytes())?;
         if chunk_size == 0 {
-            // Consume optional trailer lines until empty `\r\n`, then emit clean final `\r\n`.
-            let mut trailer_count = 0usize;
+            // Read complete trailer section up to empty `\r\n` and validate via `httparse`.
+            let mut trailer_buf = Vec::new();
+            let mut trailer_lines = 0usize;
             loop {
                 line.clear();
                 let tn = reader.by_ref().take(4096).read_until(b'\n', &mut line)?;
@@ -960,18 +966,62 @@ fn copy_validated_chunked(
                         "truncated chunk trailers",
                     ));
                 }
-                if line == b"\r\n" {
-                    writer.write_all(b"\r\n")?;
-                    return Ok(());
+                if trailer_buf.len() + line.len() > MAX_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "oversized chunk trailers",
+                    ));
                 }
-                trailer_count += 1;
-                if trailer_count > MAX_HEADER_COUNT {
+                trailer_buf.extend_from_slice(&line);
+                if line == b"\r\n" {
+                    break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_HEADER_COUNT {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "too many chunk trailers",
                     ));
                 }
             }
+            if trailer_buf != b"\r\n" {
+                let mut hdrs = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+                match httparse::parse_headers(&trailer_buf, &mut hdrs) {
+                    Ok(httparse::Status::Complete((consumed, parsed_hdrs)))
+                        if consumed == trailer_buf.len() =>
+                    {
+                        for h in parsed_hdrs {
+                            let val = std::str::from_utf8(h.value).map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidData, "invalid trailer utf8")
+                            })?;
+                            if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "control char in trailer",
+                                ));
+                            }
+                            if h.name.eq_ignore_ascii_case("transfer-encoding")
+                                || h.name.eq_ignore_ascii_case("content-length")
+                                || h.name.eq_ignore_ascii_case("host")
+                                || h.name.eq_ignore_ascii_case("trailer")
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "forbidden framing trailer",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "malformed chunk trailer headers",
+                        ));
+                    }
+                }
+            }
+            writer.write_all(b"\r\n")?;
+            return Ok(());
         }
 
         let copied = io::copy(&mut reader.by_ref().take(chunk_size), writer)?;

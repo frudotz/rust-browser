@@ -73,8 +73,14 @@ impl QuarantinePrompt {
         for c in &q.diff.added_content_script_matches {
             added_items.push(format!("content_script:{c}"));
         }
+        for ex in &q.diff.removed_content_script_exclude_matches {
+            added_items.push(format!("removed_exclude_match:{ex}"));
+        }
         for e in &q.diff.added_externally_connectable_matches {
             added_items.push(format!("externally_connectable:{e}"));
+        }
+        for eid in &q.diff.added_externally_connectable_ids {
+            added_items.push(format!("externally_connectable_id:{eid}"));
         }
 
         let (title, warning_body) = match locale {

@@ -4,26 +4,37 @@
 //! Reference: Chromium `components/crx_file/crx3.proto` and `components/crx_file/crx_verifier.cc`.
 //! - Signed payload: `"CRX3 SignedData\0" || LE32(signed_header_data.len()) || signed_header_data || zip`
 //! - Extension ID: `SHA-256(verified_dev_spki_der)[0..16]` encoded in Chromium `[a-p]{32}` alphabet.
-//! - Fail-closed: EVERY proof present in the header must verify cryptographically, RSA keys must be
-//!   2048..=8192 bits with odd exponent >= 3, ECDSA keys must be NIST P-256 SPKI DER with ASN.1 DER
-//!   signatures, and optional publisher key SHA-256 hashes are enforced when configured.
+//! - End-to-end Chromium identity binding (C1): captures the verified developer SPKI DER so
+//!   `manifest.json` `"key"` is verified against it (rejecting conflicts) or injected prior to
+//!   golden-store hashing so Chromium's `ComputeExtensionID` derives the exact same `chrome.runtime.id`
+//!   regardless of materialized directory path.
+//! - Raw ZIP Central Directory preflight (M7) rejects raw/case-folded duplicate filenames and
+//!   excessive raw entry counts BEFORE `zip::ZipArchive` indexing/deduplication.
 
 use crate::manifest::{
     MAX_EXTENSION_DEPTH, MAX_EXTENSION_FILES, MAX_EXTENSION_TOTAL_BYTES, MAX_MANIFEST_BYTES,
     ManifestError, open_regular_nofollow,
 };
+#[cfg(unix)]
+use crate::manifest::{
+    mkdirat_and_open_0700, open_dir_nofollow_fd, openat_create_new_file_0600, openat_dir_nofollow,
+    read_dir_entry_names,
+};
+use base64::Engine as _;
 use p256::ecdsa::{DerSignature as P256DerSignature, VerifyingKey as P256VerifyingKey};
 use p256::pkcs8::DecodePublicKey as _;
 use rb_core::crypto::ct_eq;
-use rsa::PublicKey as RsaPublicKey;
 use rsa::pkcs1v15::{Signature as RsaPkcs1v15Signature, VerifyingKey as RsaVerifyingKey};
 use rsa::signature::{DigestVerifier, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[cfg(not(unix))]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use thiserror::Error;
 
@@ -36,6 +47,7 @@ pub const MAX_CRX3_FILE_BYTES: u64 =
 pub const MAX_PROOFS_PER_CRX: usize = 16;
 pub const MIN_RSA_MODULUS_BITS: usize = 2048;
 pub const MAX_RSA_MODULUS_BITS: usize = 8192;
+const MAX_PROTO_FIELD_NUMBER: u64 = 536_870_911; // 2^29 - 1 per Protobuf spec
 const STREAM_BUF_BYTES: usize = 8192;
 
 #[derive(Debug, Error)]
@@ -66,6 +78,8 @@ pub enum Crx3Error {
     UnexpectedExtensionId { expected: String, actual: String },
     #[error("CRX3 missing required publisher proof matching configured publisher key hashes")]
     MissingRequiredPublisherProof,
+    #[error("manifest.json `key` conflicts with verified CRX3 developer public key")]
+    ConflictingManifestKey,
     #[error("CRX3 ZIP archive error: {0}")]
     Zip(String),
     #[error("CRX3 ZIP entry rejected for security/quota violation: {0}")]
@@ -102,6 +116,10 @@ pub struct VerifiedCrx3 {
     pub extension_id: String,
     /// Raw 16-byte `crx_id` from `SignedData`.
     pub crx_id_hex: String,
+    /// SHA-256 hex digest of the verified developer SPKI DER key matching `crx_id`.
+    pub developer_public_key_sha256_hex: String,
+    /// Standard base64 encoding of the verified developer SPKI DER (Chromium `manifest.key` format).
+    pub developer_public_key_spki_base64: String,
     /// SHA-256 hex digest of the raw ZIP archive payload.
     pub zip_sha256_hex: String,
     /// Byte length of the verified ZIP archive payload.
@@ -148,7 +166,7 @@ pub fn extension_id_from_spki_der(spki_der: &[u8]) -> String {
     encode_chromium_extension_id(&id16)
 }
 
-// --- Strict bounded protobuf wire decoder (no panics, rejects truncated/overlong varints & bad wire types) ---
+// --- Strict bounded canonical protobuf wire decoder ---
 
 struct ProtoReader<'a> {
     buf: &'a [u8],
@@ -176,6 +194,12 @@ impl<'a> ProtoReader<'a> {
             if i == 9 && b > 1 {
                 return Err(Crx3Error::MalformedProtobuf("u64 varint overflow".into()));
             }
+            // Reject non-minimal (overlong zero-padded) varints (MINOR #3).
+            if i > 0 && b == 0 {
+                return Err(Crx3Error::MalformedProtobuf(
+                    "non-canonical overlong varint".into(),
+                ));
+            }
             out |= u64::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
                 return Ok(out);
@@ -183,6 +207,21 @@ impl<'a> ProtoReader<'a> {
             shift += 7;
         }
         Err(Crx3Error::MalformedProtobuf("overlong varint".into()))
+    }
+
+    fn read_tag(&mut self) -> Result<(u64, u64), Crx3Error> {
+        let tag = self.read_varint()?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num == 0
+            || field_num > MAX_PROTO_FIELD_NUMBER
+            || (19000..=19999).contains(&field_num)
+        {
+            return Err(Crx3Error::MalformedProtobuf(format!(
+                "invalid protobuf field number {field_num}"
+            )));
+        }
+        Ok((field_num, wire_type))
     }
 
     fn read_bytes(&mut self) -> Result<&'a [u8], Crx3Error> {
@@ -251,9 +290,7 @@ fn parse_asymmetric_key_proof(raw: &[u8]) -> Result<AsymmetricKeyProof, Crx3Erro
     let mut public_key: Option<Vec<u8>> = None;
     let mut signature: Option<Vec<u8>> = None;
     while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let field_num = tag >> 3;
-        let wire_type = tag & 0x07;
+        let (field_num, wire_type) = r.read_tag()?;
         match (field_num, wire_type) {
             (1, 2) => {
                 if public_key.is_some() {
@@ -270,11 +307,6 @@ fn parse_asymmetric_key_proof(raw: &[u8]) -> Result<AsymmetricKeyProof, Crx3Erro
                     ));
                 }
                 signature = Some(r.read_bytes()?.to_vec());
-            }
-            (0, _) => {
-                return Err(Crx3Error::MalformedProtobuf(
-                    "invalid field number 0 in AsymmetricKeyProof".into(),
-                ));
             }
             _ => r.skip_field(wire_type)?,
         }
@@ -300,9 +332,7 @@ fn parse_signed_data_crx_id(raw: &[u8]) -> Result<[u8; 16], Crx3Error> {
     let mut r = ProtoReader::new(raw);
     let mut crx_id: Option<[u8; 16]> = None;
     while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let field_num = tag >> 3;
-        let wire_type = tag & 0x07;
+        let (field_num, wire_type) = r.read_tag()?;
         match (field_num, wire_type) {
             (1, 2) => {
                 if crx_id.is_some() {
@@ -321,11 +351,6 @@ fn parse_signed_data_crx_id(raw: &[u8]) -> Result<[u8; 16], Crx3Error> {
                 arr.copy_from_slice(bytes);
                 crx_id = Some(arr);
             }
-            (0, _) => {
-                return Err(Crx3Error::MalformedProtobuf(
-                    "invalid field number 0 in SignedData".into(),
-                ));
-            }
             _ => r.skip_field(wire_type)?,
         }
     }
@@ -337,9 +362,7 @@ fn parse_crx_file_header(raw: &[u8]) -> Result<ParsedCrxHeader, Crx3Error> {
     let mut hdr = ParsedCrxHeader::default();
     let mut total_proofs = 0usize;
     while !r.is_eof() {
-        let tag = r.read_varint()?;
-        let field_num = tag >> 3;
-        let wire_type = tag & 0x07;
+        let (field_num, wire_type) = r.read_tag()?;
         match (field_num, wire_type) {
             (2, 2) => {
                 total_proofs += 1;
@@ -364,11 +387,6 @@ fn parse_crx_file_header(raw: &[u8]) -> Result<ParsedCrxHeader, Crx3Error> {
                     ));
                 }
                 hdr.signed_header_data = Some(r.read_bytes()?.to_vec());
-            }
-            (0, _) => {
-                return Err(Crx3Error::MalformedProtobuf(
-                    "invalid field number 0 in CrxFileHeader".into(),
-                ));
             }
             _ => r.skip_field(wire_type)?,
         }
@@ -433,14 +451,17 @@ pub fn verify_crx3_bytes<'a>(
         .to_le_bytes();
     let mut verified_proofs =
         Vec::with_capacity(header.rsa_proofs.len() + header.ecdsa_proofs.len());
-    let mut crx_id_matched = false;
+    let mut developer_spki: Option<(Vec<u8>, [u8; 32])> = None;
     let mut publisher_matched = policy.required_publisher_key_hashes.is_empty();
 
-    // Verify EVERY RSA PKCS#1 v1.5 SHA-256 proof (fail-closed if ANY proof fails!)
+    // Verify EVERY RSA PKCS#1 v1.5 SHA-256 proof (enforcing PKCS#1 OID & exact bit width — MINOR #1/#2)
     for proof in &header.rsa_proofs {
-        let pubkey = RsaPublicKey::from_public_key_der(&proof.public_key)
-            .map_err(|e| Crx3Error::InvalidKey(format!("RSA SPKI DER decode failed: {e}")))?;
-        let bits = pubkey.size() * 8;
+        let vk =
+            RsaVerifyingKey::<Sha256>::from_public_key_der(&proof.public_key).map_err(|e| {
+                Crx3Error::InvalidKey(format!("RSA PKCS#1 v1.5 SPKI DER decode failed: {e}"))
+            })?;
+        let pubkey = vk.as_ref();
+        let bits = pubkey.n().bit_width() as usize;
         if !(MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS).contains(&bits) {
             return Err(Crx3Error::InvalidKey(format!(
                 "RSA modulus {bits} bits outside {MIN_RSA_MODULUS_BITS}..={MAX_RSA_MODULUS_BITS}"
@@ -459,7 +480,6 @@ pub fn verify_crx3_bytes<'a>(
         let sig = RsaPkcs1v15Signature::try_from(proof.signature.as_slice()).map_err(|e| {
             Crx3Error::SignatureVerificationFailed(format!("RSA signature format invalid: {e}"))
         })?;
-        let vk = RsaVerifyingKey::<Sha256>::new(pubkey);
         vk.verify_digest(
             |h: &mut Sha256| {
                 feed_crx3_signed_data(h, shd_len_le, signed_header_data, zip_bytes);
@@ -477,8 +497,8 @@ pub fn verify_crx3_bytes<'a>(
             .required_publisher_key_hashes
             .iter()
             .any(|req| ct_eq(&key_hash, req));
-        if matches_id {
-            crx_id_matched = true;
+        if matches_id && developer_spki.is_none() {
+            developer_spki = Some((proof.public_key.clone(), key_hash));
         }
         if matches_pub {
             publisher_matched = true;
@@ -518,8 +538,8 @@ pub fn verify_crx3_bytes<'a>(
             .required_publisher_key_hashes
             .iter()
             .any(|req| ct_eq(&key_hash, req));
-        if matches_id {
-            crx_id_matched = true;
+        if matches_id && developer_spki.is_none() {
+            developer_spki = Some((proof.public_key.clone(), key_hash));
         }
         if matches_pub {
             publisher_matched = true;
@@ -532,9 +552,9 @@ pub fn verify_crx3_bytes<'a>(
         });
     }
 
-    if !crx_id_matched {
+    let Some((dev_spki_der, dev_spki_hash)) = developer_spki else {
         return Err(Crx3Error::CrxIdMismatch);
-    }
+    };
     if !publisher_matched {
         return Err(Crx3Error::MissingRequiredPublisherProof);
     }
@@ -556,6 +576,9 @@ pub fn verify_crx3_bytes<'a>(
         VerifiedCrx3 {
             extension_id,
             crx_id_hex: hex::encode(crx_id),
+            developer_public_key_sha256_hex: hex::encode(dev_spki_hash),
+            developer_public_key_spki_base64: base64::engine::general_purpose::STANDARD
+                .encode(&dev_spki_der),
             zip_sha256_hex: hex::encode(zip_h.finalize()),
             zip_len: zip_bytes.len(),
             verified_proofs,
@@ -618,20 +641,209 @@ fn validate_zip_relative_path(raw: &str) -> Result<(Vec<String>, bool), Crx3Erro
     Ok((components, is_dir))
 }
 
-/// Extract a cryptographically verified CRX3 ZIP payload into an empty target directory with strict
-/// zip-slip, case-collision, symlink, special-file, encryption, and streaming decompression quotas.
-pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Crx3Error> {
-    let dest_md = fs::symlink_metadata(dest_dir)?;
-    if dest_md.file_type().is_symlink() || !dest_md.is_dir() {
+/// Raw ZIP End-of-Central-Directory & Central Directory preflight (M7):
+/// Runs BEFORE `zip::ZipArchive::new` so `zip`'s internal filename map cannot silently deduplicate
+/// duplicate entries or allocate metadata for archives exceeding `MAX_EXTENSION_FILES`.
+fn preflight_raw_zip_central_directory(zip_bytes: &[u8]) -> Result<usize, Crx3Error> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const EOCD_MIN_LEN: usize = 22;
+
+    if zip_bytes.len() < EOCD_MIN_LEN {
+        return Err(Crx3Error::Zip("ZIP archive too small for EOCD".into()));
+    }
+    let search_start = zip_bytes.len().saturating_sub(EOCD_MIN_LEN + 65535);
+    let mut eocd_pos: Option<usize> = None;
+    for pos in (search_start..=zip_bytes.len() - EOCD_MIN_LEN).rev() {
+        if zip_bytes[pos..pos + 4] == EOCD_SIG {
+            let comment_len =
+                u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]) as usize;
+            if pos + EOCD_MIN_LEN + comment_len == zip_bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| Crx3Error::Zip("valid ZIP EOCD not found".into()))?;
+
+    let disk_num = u16::from_le_bytes([zip_bytes[eocd + 4], zip_bytes[eocd + 5]]);
+    let cd_disk = u16::from_le_bytes([zip_bytes[eocd + 6], zip_bytes[eocd + 7]]);
+    let entries_on_disk = u16::from_le_bytes([zip_bytes[eocd + 8], zip_bytes[eocd + 9]]);
+    let total_entries = u16::from_le_bytes([zip_bytes[eocd + 10], zip_bytes[eocd + 11]]);
+    let cd_size = u32::from_le_bytes([
+        zip_bytes[eocd + 12],
+        zip_bytes[eocd + 13],
+        zip_bytes[eocd + 14],
+        zip_bytes[eocd + 15],
+    ]);
+    let cd_offset = u32::from_le_bytes([
+        zip_bytes[eocd + 16],
+        zip_bytes[eocd + 17],
+        zip_bytes[eocd + 18],
+        zip_bytes[eocd + 19],
+    ]);
+
+    // Reject multi-disk archives and ZIP64 sentinel values (extensions are <= 64 MiB / 4096 files).
+    if disk_num != 0
+        || cd_disk != 0
+        || entries_on_disk != total_entries
+        || total_entries == u16::MAX
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX
+    {
         return Err(Crx3Error::UnsafeZipEntry(
-            "extraction destination must be a non-symlink directory".into(),
+            "multi-disk or ZIP64 archives are not permitted for MV3 extensions".into(),
         ));
     }
+    let total_entries = total_entries as usize;
+    if total_entries > MAX_EXTENSION_FILES {
+        return Err(Crx3Error::UnsafeZipEntry(format!(
+            "raw ZIP entry count {total_entries} exceeds {MAX_EXTENSION_FILES}"
+        )));
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start
+        .checked_add(cd_size as usize)
+        .ok_or_else(|| Crx3Error::Zip("ZIP central directory range overflow".into()))?;
+    if cd_end > eocd {
+        return Err(Crx3Error::Zip(
+            "ZIP central directory extends past EOCD".into(),
+        ));
+    }
+
+    let mut pos = cd_start;
+    let mut raw_count = 0usize;
+    let mut seen_folded = BTreeSet::new();
+    while pos < cd_end {
+        if pos + 46 > cd_end || zip_bytes[pos..pos + 4] != CD_SIG {
+            return Err(Crx3Error::Zip(
+                "malformed ZIP central directory header".into(),
+            ));
+        }
+        raw_count += 1;
+        if raw_count > MAX_EXTENSION_FILES {
+            return Err(Crx3Error::UnsafeZipEntry(format!(
+                "raw ZIP central directory exceeds {MAX_EXTENSION_FILES} entries"
+            )));
+        }
+        let name_len = u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([zip_bytes[pos + 30], zip_bytes[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([zip_bytes[pos + 32], zip_bytes[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| Crx3Error::Zip("ZIP filename length overflow".into()))?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| Crx3Error::Zip("ZIP header length overflow".into()))?;
+        if next_pos > cd_end {
+            return Err(Crx3Error::Zip(
+                "ZIP central directory entry truncated".into(),
+            ));
+        }
+        let raw_name = std::str::from_utf8(&zip_bytes[name_start..name_end])
+            .map_err(|_| Crx3Error::UnsafeZipEntry("non-UTF-8 ZIP entry name".into()))?;
+        let (components, _) = validate_zip_relative_path(raw_name)?;
+        let folded = components.join("/").to_ascii_lowercase();
+        if !seen_folded.insert(folded) {
+            return Err(Crx3Error::UnsafeZipEntry(format!(
+                "duplicate or case-colliding raw ZIP entry `{raw_name}`"
+            )));
+        }
+        pos = next_pos;
+    }
+
+    if raw_count != total_entries {
+        return Err(Crx3Error::Zip(format!(
+            "ZIP EOCD entry count ({total_entries}) mismatches central directory ({raw_count})"
+        )));
+    }
+    Ok(raw_count)
+}
+
+/// Bind `manifest.json` `"key"` to the verified CRX3 developer SPKI DER (PR #4 C1):
+/// - If `"key"` is already present, it MUST decode to the exact verified developer SPKI DER.
+/// - If `"key"` is absent, inject `"key": <verified_spki_base64>` deterministically so Chromium's
+///   `ComputeExtensionID` always assigns the verified CRX3 extension ID on unpacked loads.
+fn enforce_and_bind_manifest_key(
+    raw_manifest: &[u8],
+    dev_spki_b64: &str,
+) -> Result<Vec<u8>, Crx3Error> {
+    let expected_der = base64::engine::general_purpose::STANDARD
+        .decode(dev_spki_b64)
+        .map_err(|_| Crx3Error::ConflictingManifestKey)?;
+    let mut val: serde_json::Value = serde_json::from_slice(raw_manifest)
+        .map_err(|e| Crx3Error::Manifest(ManifestError::Json(e)))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(Crx3Error::UnsafeZipEntry(
+            "manifest.json root must be a JSON object".into(),
+        ));
+    };
+    if let Some(existing_key_val) = obj.get("key") {
+        let Some(existing_key_str) = existing_key_val.as_str() else {
+            return Err(Crx3Error::ConflictingManifestKey);
+        };
+        let cleaned: String = existing_key_str
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|_| Crx3Error::ConflictingManifestKey)?;
+        if !ct_eq(&decoded, &expected_der) {
+            return Err(Crx3Error::ConflictingManifestKey);
+        }
+        Ok(raw_manifest.to_vec())
+    } else {
+        obj.insert(
+            "key".to_string(),
+            serde_json::Value::String(dev_spki_b64.to_string()),
+        );
+        let rewritten = serde_json::to_vec_pretty(&val)
+            .map_err(|e| Crx3Error::Manifest(ManifestError::Json(e)))?;
+        if (rewritten.len() as u64) > MAX_MANIFEST_BYTES {
+            return Err(Crx3Error::UnsafeZipEntry(format!(
+                "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes after key binding"
+            )));
+        }
+        Ok(rewritten)
+    }
+}
+
+#[cfg(unix)]
+fn open_or_mkdir_subdir_fd(parent_fd: &OwnedFd, name: &str) -> Result<OwnedFd, Crx3Error> {
+    match openat_dir_nofollow(parent_fd, name) {
+        Ok((fd, _)) => Ok(fd),
+        Err(ManifestError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(mkdirat_and_open_0700(parent_fd, name)?)
+        }
+        Err(e) => Err(Crx3Error::Manifest(e)),
+    }
+}
+
+/// Descriptor-relative extraction on Unix directly into a verified empty directory descriptor (M3, M7, C1).
+#[cfg(unix)]
+pub(crate) fn extract_verified_crx3_zip_into_fd(
+    zip_bytes: &[u8],
+    dest_root_fd: &OwnedFd,
+    bind_developer_spki_base64: Option<&str>,
+) -> Result<(), Crx3Error> {
+    match read_dir_entry_names(dest_root_fd, 1) {
+        Ok(v) if v.is_empty() => {}
+        Ok(_) | Err(ManifestError::QuotaExceeded(_)) => {
+            return Err(Crx3Error::UnsafeZipEntry(
+                "extraction destination directory must be empty".into(),
+            ));
+        }
+        Err(e) => return Err(Crx3Error::Manifest(e)),
+    }
+    let expected_raw_entries = preflight_raw_zip_central_directory(zip_bytes)?;
     let mut archive =
         zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| Crx3Error::Zip(e.to_string()))?;
-    if archive.len() > MAX_EXTENSION_FILES {
+    if archive.len() != expected_raw_entries || archive.len() > MAX_EXTENSION_FILES {
         return Err(Crx3Error::UnsafeZipEntry(format!(
-            "archive entry count {} exceeds {MAX_EXTENSION_FILES}",
+            "archive entry count {} mismatches preflight ({expected_raw_entries})",
             archive.len()
         )));
     }
@@ -659,7 +871,6 @@ pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()
                 "symlink zip entry `{entry_name}` forbidden"
             )));
         }
-        // Reject Unix symlinks and special files (FIFO, char/block devices, sockets)
         if let Some(mode) = entry.unix_mode() {
             let ftype = mode & 0o170000;
             if ftype == 0o120000 {
@@ -683,7 +894,6 @@ pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()
                 "duplicate or case-colliding zip entry `{norm_rel}`"
             )));
         }
-        // Reject file/directory prefix collision (e.g., file "foo" and "foo/bar")
         let mut prefix = String::new();
         for comp in &components[..components.len().saturating_sub(1)] {
             if !prefix.is_empty() {
@@ -697,29 +907,50 @@ pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()
             }
         }
 
-        let out_path = components
-            .iter()
-            .fold(dest_dir.to_path_buf(), |acc, c| acc.join(c));
-
+        // Walk/create intermediate directories strictly via descriptor-relative `openat`/`mkdirat`!
+        let mut cur_dir: Option<OwnedFd> = None;
+        let dir_components = if is_dir {
+            &components[..]
+        } else {
+            &components[..components.len() - 1]
+        };
+        for comp in dir_components {
+            let parent = cur_dir.as_ref().unwrap_or(dest_root_fd);
+            let next = open_or_mkdir_subdir_fd(parent, comp)?;
+            cur_dir = Some(next);
+        }
         if is_dir {
-            fs::create_dir_all(&out_path)?;
             continue;
         }
 
         seen_file_paths.insert(folded);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
+        let parent = cur_dir.as_ref().unwrap_or(dest_root_fd);
+        let file_name = components.last().expect("non-empty components");
+        let mut out_file = openat_create_new_file_0600(parent, file_name)?;
+
+        let is_manifest = norm_rel == "manifest.json";
+        if is_manifest && let Some(dev_spki_b64) = bind_developer_spki_base64 {
+            let mut manifest_buf = Vec::new();
+            entry
+                .take(MAX_MANIFEST_BYTES + 1)
+                .read_to_end(&mut manifest_buf)?;
+            if (manifest_buf.len() as u64) > MAX_MANIFEST_BYTES {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes"
+                )));
+            }
+            let bound_bytes = enforce_and_bind_manifest_key(&manifest_buf, dev_spki_b64)?;
+            total_bytes = total_bytes.saturating_add(bound_bytes.len() as u64);
+            if total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "decompressed archive exceeds {MAX_EXTENSION_TOTAL_BYTES} bytes"
+                )));
+            }
+            out_file.write_all(&bound_bytes)?;
+            out_file.sync_all()?;
+            continue;
         }
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut out_file = opts.open(&out_path)?;
-        let is_manifest = norm_rel == "manifest.json";
         let mut entry_bytes = 0u64;
         loop {
             let n = entry.read(&mut buf)?;
@@ -746,7 +977,171 @@ pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<()
     Ok(())
 }
 
-// --- Protobuf encoder + CRX3 signer helper (used by CLI packaging/test suites) ---
+/// Extract a cryptographically verified CRX3 ZIP payload into an empty target directory with strict
+/// raw-CD duplicate preflight, zip-slip, case-collision, symlink, special-file, encryption, and
+/// streaming decompression quotas.
+pub fn extract_verified_crx3_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Crx3Error> {
+    extract_verified_crx3_zip_with_key_binding(zip_bytes, dest_dir, None)
+}
+
+pub(crate) fn extract_verified_crx3_zip_with_key_binding(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+    bind_developer_spki_base64: Option<&str>,
+) -> Result<(), Crx3Error> {
+    #[cfg(unix)]
+    {
+        let (dest_fd, _) = open_dir_nofollow_fd(dest_dir)?;
+        extract_verified_crx3_zip_into_fd(zip_bytes, &dest_fd, bind_developer_spki_base64)
+    }
+    #[cfg(not(unix))]
+    {
+        let dest_md = fs::symlink_metadata(dest_dir)?;
+        if dest_md.file_type().is_symlink() || !dest_md.is_dir() {
+            return Err(Crx3Error::UnsafeZipEntry(
+                "extraction destination must be a non-symlink directory".into(),
+            ));
+        }
+        if fs::read_dir(dest_dir)?.next().is_some() {
+            return Err(Crx3Error::UnsafeZipEntry(
+                "extraction destination directory must be empty".into(),
+            ));
+        }
+        let expected_raw_entries = preflight_raw_zip_central_directory(zip_bytes)?;
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+            .map_err(|e| Crx3Error::Zip(e.to_string()))?;
+        if archive.len() != expected_raw_entries || archive.len() > MAX_EXTENSION_FILES {
+            return Err(Crx3Error::UnsafeZipEntry(format!(
+                "archive entry count {} mismatches preflight ({expected_raw_entries})",
+                archive.len()
+            )));
+        }
+
+        let mut seen_folded_paths = BTreeSet::new();
+        let mut seen_file_paths = BTreeSet::new();
+        let mut total_bytes = 0u64;
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| Crx3Error::Zip(e.to_string()))?;
+            let entry_name = entry
+                .name()
+                .map_err(|e| Crx3Error::UnsafeZipEntry(format!("invalid zip entry name: {e}")))?
+                .into_owned();
+            if entry.encrypted() {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "encrypted zip entry `{entry_name}` forbidden"
+                )));
+            }
+            if entry.is_symlink() {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "symlink zip entry `{entry_name}` forbidden"
+                )));
+            }
+            if let Some(mode) = entry.unix_mode() {
+                let ftype = mode & 0o170000;
+                if ftype == 0o120000 {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "symlink zip entry `{entry_name}` forbidden"
+                    )));
+                }
+                if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "special-file zip entry `{entry_name}` (mode {mode:#o}) forbidden"
+                    )));
+                }
+            }
+
+            let (components, raw_is_dir) = validate_zip_relative_path(&entry_name)?;
+            let is_dir = raw_is_dir || entry.is_dir();
+            let norm_rel = components.join("/");
+            let folded = norm_rel.to_ascii_lowercase();
+            if !seen_folded_paths.insert(folded.clone()) {
+                return Err(Crx3Error::UnsafeZipEntry(format!(
+                    "duplicate or case-colliding zip entry `{norm_rel}`"
+                )));
+            }
+            let mut prefix = String::new();
+            for comp in &components[..components.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&comp.to_ascii_lowercase());
+                if seen_file_paths.contains(&prefix) {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "path conflict between file and directory at `{norm_rel}`"
+                    )));
+                }
+            }
+
+            let out_path = components
+                .iter()
+                .fold(dest_dir.to_path_buf(), |acc, c| acc.join(c));
+            if is_dir {
+                fs::create_dir_all(&out_path)?;
+                continue;
+            }
+            seen_file_paths.insert(folded);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)?;
+
+            let is_manifest = norm_rel == "manifest.json";
+            if is_manifest && let Some(dev_spki_b64) = bind_developer_spki_base64 {
+                let mut manifest_buf = Vec::new();
+                entry
+                    .take(MAX_MANIFEST_BYTES + 1)
+                    .read_to_end(&mut manifest_buf)?;
+                if (manifest_buf.len() as u64) > MAX_MANIFEST_BYTES {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes"
+                    )));
+                }
+                let bound_bytes = enforce_and_bind_manifest_key(&manifest_buf, dev_spki_b64)?;
+                total_bytes = total_bytes.saturating_add(bound_bytes.len() as u64);
+                if total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "decompressed archive exceeds {MAX_EXTENSION_TOTAL_BYTES} bytes"
+                    )));
+                }
+                out_file.write_all(&bound_bytes)?;
+                out_file.sync_all()?;
+                continue;
+            }
+
+            let mut entry_bytes = 0u64;
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                entry_bytes = entry_bytes.saturating_add(n as u64);
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if is_manifest && entry_bytes > MAX_MANIFEST_BYTES {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes"
+                    )));
+                }
+                if total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                    return Err(Crx3Error::UnsafeZipEntry(format!(
+                        "decompressed archive exceeds {MAX_EXTENSION_TOTAL_BYTES} bytes"
+                    )));
+                }
+                out_file.write_all(&buf[..n])?;
+            }
+            out_file.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+// --- Protobuf encoder + CRX3 signer helper (used by packaging/test suites) ---
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -863,7 +1258,6 @@ mod tests {
     #[test]
     fn verifies_dual_rsa2048_dev_and_ecdsa_p256_publisher_crx3_and_rejects_tamper() {
         use rsa::Generate;
-        // Generate ephemeral RSA-2048 developer key + ECDSA P-256 publisher key (zero static secrets!)
         let rsa_dev = rsa::PrivateKey::generate();
         let ec_pub = random_p256_key();
 
@@ -883,7 +1277,6 @@ mod tests {
 
         let crx = build_signed_crx3(&zip, &[&rsa_dev], &[&ec_pub], dev_spki.as_bytes()).unwrap();
 
-        // 1. Valid verification with required publisher proof & expected extension ID succeeds!
         let policy = Crx3VerifyPolicy {
             required_publisher_key_hashes: vec![pub_hash],
             expected_extension_id: Some(expected_id.clone()),
@@ -893,7 +1286,7 @@ mod tests {
         assert_eq!(verified.verified_proofs.len(), 2);
         assert_eq!(extracted_zip, zip.as_slice());
 
-        // 2. Flipping a single byte in the ZIP payload MUST fail cryptographic verification!
+        // Flipping a single byte in the ZIP payload MUST fail cryptographic verification!
         let mut tampered = crx.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -902,7 +1295,7 @@ mod tests {
             Err(Crx3Error::SignatureVerificationFailed(_))
         ));
 
-        // 3. Wrong publisher hash policy MUST fail closed!
+        // Wrong publisher hash policy MUST fail closed!
         let wrong_pub_policy = Crx3VerifyPolicy {
             required_publisher_key_hashes: vec![[0xAA; 32]],
             expected_extension_id: None,
@@ -912,24 +1305,39 @@ mod tests {
             Err(Crx3Error::MissingRequiredPublisherProof)
         ));
 
-        // 4. Safe extraction succeeds into clean dir!
+        // Safe extraction with developer key binding injects `manifest.key` cleanly!
         let out = tempfile::tempdir().unwrap();
-        extract_verified_crx3_zip(extracted_zip, out.path()).unwrap();
-        assert!(out.path().join("manifest.json").is_file());
+        extract_verified_crx3_zip_with_key_binding(
+            extracted_zip,
+            out.path(),
+            Some(&verified.developer_public_key_spki_base64),
+        )
+        .unwrap();
+        let written_manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.path().join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written_manifest["key"].as_str(),
+            Some(verified.developer_public_key_spki_base64.as_str())
+        );
+
+        // Non-empty destination MUST be rejected (M3)!
+        assert!(matches!(
+            extract_verified_crx3_zip(extracted_zip, out.path()),
+            Err(Crx3Error::UnsafeZipEntry(_))
+        ));
     }
 
     #[test]
-    fn rejects_zip_slip_symlinks_and_case_collisions() {
-        let out = tempfile::tempdir().unwrap();
-
-        // Traversal entry
+    fn rejects_zip_slip_symlinks_raw_duplicates_and_noncanonical_protobuf() {
+        let out1 = tempfile::tempdir().unwrap();
         let slip = make_zip(&[("../evil.js", b"alert(1)", Some(0o100644))]);
         assert!(matches!(
-            extract_verified_crx3_zip(&slip, out.path()),
+            extract_verified_crx3_zip(&slip, out1.path()),
             Err(Crx3Error::UnsafeZipEntry(_))
         ));
 
-        // Genuine ZIP symlink entry via ZipWriter::add_symlink
+        let out2 = tempfile::tempdir().unwrap();
         let sym = {
             let mut buf = Cursor::new(Vec::new());
             {
@@ -941,18 +1349,57 @@ mod tests {
             buf.into_inner()
         };
         assert!(matches!(
-            extract_verified_crx3_zip(&sym, out.path()),
+            extract_verified_crx3_zip(&sym, out2.path()),
             Err(Crx3Error::UnsafeZipEntry(_))
         ));
 
-        // Case-colliding manifest entries
-        let dup = make_zip(&[
+        // Raw identical duplicate entries in ZIP Central Directory MUST be rejected by preflight (M7)!
+        let out3 = tempfile::tempdir().unwrap();
+        let mut raw_dup = make_zip(&[
+            ("file_a.json", b"{}", Some(0o100644)),
+            ("file_b.json", b"{}", Some(0o100644)),
+        ]);
+        // Mutate every occurrence of `file_b.json` -> `file_a.json` to synthesize a malicious duplicate-CD ZIP.
+        for i in 0..raw_dup.len().saturating_sub(11) {
+            if &raw_dup[i..i + 11] == b"file_b.json" {
+                raw_dup[i..i + 11].copy_from_slice(b"file_a.json");
+            }
+        }
+        assert!(matches!(
+            extract_verified_crx3_zip(&raw_dup, out3.path()),
+            Err(Crx3Error::UnsafeZipEntry(_))
+        ));
+
+        // Case-colliding manifest entries MUST be rejected!
+        let out4 = tempfile::tempdir().unwrap();
+        let case_dup = make_zip(&[
             ("manifest.json", b"{}", Some(0o100644)),
             ("MANIFEST.JSON", b"{}", Some(0o100644)),
         ]);
         assert!(matches!(
-            extract_verified_crx3_zip(&dup, out.path()),
+            extract_verified_crx3_zip(&case_dup, out4.path()),
             Err(Crx3Error::UnsafeZipEntry(_))
+        ));
+
+        // Non-canonical overlong varint rejected (MINOR #3)!
+        let mut r = ProtoReader::new(&[0x80, 0x00]);
+        assert!(matches!(
+            r.read_varint(),
+            Err(Crx3Error::MalformedProtobuf(_))
+        ));
+
+        // Conflicting `manifest.key` MUST be rejected (C1)!
+        let k1 = random_p256_key();
+        let k2 = random_p256_key();
+        let b64_1 = base64::engine::general_purpose::STANDARD
+            .encode(k1.verifying_key().to_public_key_der().unwrap().as_bytes());
+        let b64_2 = base64::engine::general_purpose::STANDARD
+            .encode(k2.verifying_key().to_public_key_der().unwrap().as_bytes());
+        let conflict_manifest =
+            format!(r#"{{"manifest_version":3,"name":"X","version":"1.0","key":"{b64_2}"}}"#);
+        assert!(matches!(
+            enforce_and_bind_manifest_key(conflict_manifest.as_bytes(), &b64_1),
+            Err(Crx3Error::ConflictingManifestKey)
         ));
     }
 }

@@ -26,28 +26,56 @@ fn find_sibling_worker() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn parse_publisher_hash_flag(args: &[String]) -> Result<Vec<[u8; 32]>, String> {
-    let mut hashes = Vec::new();
+fn parse_hex_sha256(hex_str: &str) -> Result<[u8; 32], String> {
+    let decoded =
+        hex::decode(hex_str.trim()).map_err(|e| format!("invalid publisher sha256 hex: {e}"))?;
+    if decoded.len() != 32 {
+        return Err("publisher sha256 must be exactly 32 bytes (64 hex chars)".into());
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&decoded);
+    Ok(arr)
+}
+
+/// Strict CRX3 CLI flag parser: rejects ALL unknown arguments or malformed security options (M1).
+fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
+    let mut policy = Crx3VerifyPolicy::default();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--require-publisher-sha256" {
+        let arg = args[i].as_str();
+        if arg == "--require-publisher-sha256" {
             let Some(hex_str) = args.get(i + 1) else {
                 return Err("missing 64-hex argument for --require-publisher-sha256".into());
             };
-            let decoded = hex::decode(hex_str.trim())
-                .map_err(|e| format!("invalid publisher sha256 hex: {e}"))?;
-            if decoded.len() != 32 {
-                return Err("publisher sha256 must be exactly 32 bytes (64 hex chars)".into());
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&decoded);
-            hashes.push(arr);
+            policy
+                .required_publisher_key_hashes
+                .push(parse_hex_sha256(hex_str)?);
             i += 2;
-        } else {
+        } else if let Some(hex_str) = arg.strip_prefix("--require-publisher-sha256=") {
+            policy
+                .required_publisher_key_hashes
+                .push(parse_hex_sha256(hex_str)?);
             i += 1;
+        } else if arg == "--expected-id" {
+            let Some(id_str) = args.get(i + 1) else {
+                return Err("missing 32-char extension ID for --expected-id".into());
+            };
+            if policy.expected_extension_id.is_some() {
+                return Err("duplicate --expected-id flag".into());
+            }
+            policy.expected_extension_id = Some(id_str.trim().to_string());
+            i += 2;
+        } else if let Some(id_str) = arg.strip_prefix("--expected-id=") {
+            if policy.expected_extension_id.is_some() {
+                return Err("duplicate --expected-id flag".into());
+            }
+            policy.expected_extension_id = Some(id_str.trim().to_string());
+            i += 1;
+        } else {
+            return Err(format!("unknown or malformed CRX3 option `{arg}`"));
         }
     }
-    Ok(hashes)
+    Ok(policy)
 }
 
 fn main() {
@@ -129,20 +157,16 @@ fn main() {
         Some("verify-crx3") => {
             let Some(crx_file) = args.get(2) else {
                 eprintln!(
-                    "Usage: rb-cli verify-crx3 <file.crx> [--require-publisher-sha256 <64-hex>]"
+                    "Usage: rb-cli verify-crx3 <file.crx> [--require-publisher-sha256 <64-hex>] [--expected-id <32-char>]"
                 );
                 std::process::exit(2);
             };
-            let pub_hashes = match parse_publisher_hash_flag(&args[3..]) {
-                Ok(h) => h,
+            let policy = match parse_crx3_cli_policy(&args[3..]) {
+                Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(2);
                 }
-            };
-            let policy = Crx3VerifyPolicy {
-                required_publisher_key_hashes: pub_hashes,
-                expected_extension_id: None,
             };
             match verify_crx3_file(&PathBuf::from(crx_file), &policy) {
                 Ok((verified, _)) => {
@@ -169,12 +193,12 @@ fn main() {
                 (args.get(2), args.get(3), args.get(4))
             else {
                 eprintln!(
-                    "Usage: rb-cli install-crx3 <profiles_root> <human_profile_name> <file.crx> [--require-publisher-sha256 <64-hex>]"
+                    "Usage: rb-cli install-crx3 <profiles_root> <human_profile_name> <file.crx> [--require-publisher-sha256 <64-hex>] [--expected-id <32-char>]"
                 );
                 std::process::exit(2);
             };
-            let pub_hashes = match parse_publisher_hash_flag(&args[5..]) {
-                Ok(h) => h,
+            let crx_policy = match parse_crx3_cli_policy(&args[5..]) {
+                Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(2);
@@ -185,10 +209,6 @@ fn main() {
                 let profile = mgr.open_or_create(ProfileKind::Human, profile_name)?;
                 let key = ExtensionRegistry::load_or_create_profile_key(&profile)?;
                 let mut reg = ExtensionRegistry::open(profile, key)?;
-                let crx_policy = Crx3VerifyPolicy {
-                    required_publisher_key_hashes: pub_hashes,
-                    expected_extension_id: None,
-                };
                 let (verified, installed) = reg.install_crx3(
                     &PathBuf::from(crx_file),
                     &crx_policy,
@@ -243,6 +263,12 @@ fn main() {
                         i += 2;
                     }
                     "--proxy-port" => {
+                        if is_prepare {
+                            eprintln!(
+                                "error: prepare-launch does not accept unverified --proxy-port; use a live BoundEnforcementProxy in-process or print-launch-plan for dry-run inspection"
+                            );
+                            std::process::exit(2);
+                        }
                         let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) else {
                             eprintln!("invalid port for --proxy-port");
                             std::process::exit(2);
@@ -274,7 +300,13 @@ fn main() {
                     None
                 };
                 if is_prepare {
-                    let prepared = prepare_verified_cef_launch(&profile, reg.as_ref(), &cfg)?;
+                    let prepared = prepare_verified_cef_launch(
+                        &profile,
+                        reg.as_ref(),
+                        &cfg.start_url,
+                        cfg.lang.as_deref(),
+                        None,
+                    )?;
                     Ok(serde_json::json!({
                         "ok": true,
                         "prepared": prepared,

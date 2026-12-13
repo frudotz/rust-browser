@@ -924,6 +924,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rb-core",
  "rb-extensions",
+ "rb-net-proxy",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -934,6 +935,7 @@ dependencies = [
 name = "rb-extensions"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64",
  "getrandom 0.3.4",
  "hex",
  "libc",

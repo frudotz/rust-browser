@@ -66,6 +66,10 @@ pub struct ExtensionManifest {
     pub manifest_version: u32,
     pub name: String,
     pub version: String,
+    /// Optional base64-encoded DER SubjectPublicKeyInfo (`manifest.key`) binding Chromium unpacked
+    /// `chrome.runtime.id` to the verified CRX3 developer key (PR #4 C1).
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
     #[serde(default)]
@@ -80,15 +84,18 @@ pub struct ExtensionManifest {
     pub externally_connectable: Option<ExternallyConnectable>,
 }
 
-/// Independently normalized host/match-pattern sets per MV3 category (C1).
+/// Independently normalized host/match-pattern & identity sets per MV3 category (C1, M6).
 /// Keeping categories separate ensures promotion from `optional_host_permissions` to
-/// `host_permissions`, or adding `content_scripts[].matches` on an existing host, is NEVER missed.
+/// `host_permissions`, adding `content_scripts[].matches`, removing `exclude_matches`,
+/// or expanding `externally_connectable.ids` is NEVER missed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategorizedHostPatterns {
     pub host_permissions: BTreeSet<String>,
     pub optional_host_permissions: BTreeSet<String>,
     pub content_script_matches: BTreeSet<String>,
+    pub content_script_exclude_matches: BTreeSet<String>,
     pub externally_connectable_matches: BTreeSet<String>,
+    pub externally_connectable_ids: BTreeSet<String>,
 }
 
 impl ExtensionManifest {
@@ -102,22 +109,36 @@ impl ExtensionManifest {
             optional_host_permissions.insert(normalize_match_pattern(p, true)?);
         }
         let mut content_script_matches = BTreeSet::new();
+        let mut content_script_exclude_matches = BTreeSet::new();
         for cs in &self.content_scripts {
             for m in &cs.matches {
                 content_script_matches.insert(normalize_match_pattern(m, false)?);
             }
+            for ex in &cs.exclude_matches {
+                content_script_exclude_matches.insert(normalize_match_pattern(ex, false)?);
+            }
         }
         let mut externally_connectable_matches = BTreeSet::new();
+        let mut externally_connectable_ids = BTreeSet::new();
         if let Some(ec) = &self.externally_connectable {
             for m in &ec.matches {
                 externally_connectable_matches.insert(normalize_match_pattern(m, false)?);
+            }
+            for id in &ec.ids {
+                let trimmed = id.trim();
+                if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(ManifestError::InvalidMatchPattern(id.clone()));
+                }
+                externally_connectable_ids.insert(trimmed.to_string());
             }
         }
         Ok(CategorizedHostPatterns {
             host_permissions,
             optional_host_permissions,
             content_script_matches,
+            content_script_exclude_matches,
             externally_connectable_matches,
+            externally_connectable_ids,
         })
     }
 }
@@ -209,7 +230,7 @@ pub fn is_sensitive_api_permission(perm: &str) -> bool {
     !is_low_risk_api_permission(perm)
 }
 
-/// Per-category permission expansion diff (C1).
+/// Per-category permission expansion diff (C1, M6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDiff {
     pub added_permissions: BTreeSet<String>,
@@ -217,7 +238,11 @@ pub struct PermissionDiff {
     pub added_host_permissions: BTreeSet<String>,
     pub added_optional_host_permissions: BTreeSet<String>,
     pub added_content_script_matches: BTreeSet<String>,
+    #[serde(default)]
+    pub removed_content_script_exclude_matches: BTreeSet<String>,
     pub added_externally_connectable_matches: BTreeSet<String>,
+    #[serde(default)]
+    pub added_externally_connectable_ids: BTreeSet<String>,
 }
 
 impl PermissionDiff {
@@ -262,21 +287,34 @@ impl PermissionDiff {
                 .difference(&old_c.content_script_matches)
                 .cloned()
                 .collect(),
+            removed_content_script_exclude_matches: old_c
+                .content_script_exclude_matches
+                .difference(&new_c.content_script_exclude_matches)
+                .cloned()
+                .collect(),
             added_externally_connectable_matches: new_c
                 .externally_connectable_matches
                 .difference(&old_c.externally_connectable_matches)
                 .cloned()
                 .collect(),
+            added_externally_connectable_ids: new_c
+                .externally_connectable_ids
+                .difference(&old_c.externally_connectable_ids)
+                .cloned()
+                .collect(),
         })
     }
 
-    /// Returns true if the update expands ANY host/content-script/externally-connectable category
-    /// OR adds ANY sensitive/unclassified API permission (including optional -> required promotion!).
+    /// Returns true if the update expands ANY host/content-script/externally-connectable category,
+    /// removes content-script exclusions, adds external connectable IDs, OR adds ANY
+    /// sensitive/unclassified API permission (including optional -> required promotion!).
     pub fn requires_human_reapproval(&self) -> bool {
         !self.added_host_permissions.is_empty()
             || !self.added_optional_host_permissions.is_empty()
             || !self.added_content_script_matches.is_empty()
+            || !self.removed_content_script_exclude_matches.is_empty()
             || !self.added_externally_connectable_matches.is_empty()
+            || !self.added_externally_connectable_ids.is_empty()
             || self
                 .added_permissions
                 .iter()
@@ -540,7 +578,10 @@ pub(crate) fn mkdirat_and_open_0700(
 }
 
 #[cfg(unix)]
-fn openat_create_new_file_0600(parent_fd: &OwnedFd, name: &str) -> Result<File, ManifestError> {
+pub(crate) fn openat_create_new_file_0600(
+    parent_fd: &OwnedFd,
+    name: &str,
+) -> Result<File, ManifestError> {
     let cname = validate_single_component(name)?;
     // SAFETY: valid parent directory FD and single component; mode cast to `c_uint` for C varargs.
     let fd = unsafe {
@@ -657,7 +698,7 @@ fn openat_entry_nofollow(
 }
 
 #[cfg(unix)]
-fn read_dir_entry_names(
+pub(crate) fn read_dir_entry_names(
     dir_fd: &OwnedFd,
     max_remaining: usize,
 ) -> Result<Vec<String>, ManifestError> {
@@ -673,6 +714,11 @@ fn read_dir_entry_names(
     }
     // RAII guard ensures `closedir` runs ONLY AFTER any borrowed error strings are owned.
     let guard = DirGuard(dirp);
+    // Rewind so reusing a pinned directory FD across empty-check and traversal always starts at offset 0.
+    // SAFETY: `guard.0` is a valid open `DIR*`.
+    unsafe {
+        libc::rewinddir(guard.0);
+    }
     let mut names = Vec::new();
     loop {
         clear_errno();
@@ -894,15 +940,15 @@ pub fn compute_extension_digest(ext_dir: &Path) -> Result<String, ManifestError>
     }
 }
 
-/// Single-pass descriptor-relative copy + stream-hash + manifest validation into a pinned
-/// destination directory descriptor (eliminates TOCTOU on BOTH source and destination — C2).
+/// Single-pass descriptor-relative copy + stream-hash + manifest validation from a pinned source
+/// directory descriptor into a pinned destination directory descriptor (eliminates TOCTOU on BOTH
+/// source and destination — C2, M3).
 #[cfg(unix)]
-pub(crate) fn stage_and_verify_copy_into_fd(
-    src_dir: &Path,
+pub(crate) fn stage_and_verify_copy_from_fd(
+    src_root_fd: &OwnedFd,
     dst_root_fd: &OwnedFd,
     policy: &ManifestPolicy,
 ) -> Result<(ExtensionManifest, String), ManifestError> {
-    let (src_root_fd, _) = open_dir_nofollow_fd(src_dir)?;
     let mut st = WalkState {
         hasher: Sha256::new(),
         entry_count: 0,
@@ -910,7 +956,7 @@ pub(crate) fn stage_and_verify_copy_into_fd(
         capture_manifest: true,
         manifest_bytes: None,
     };
-    traverse_dir_fd(&src_root_fd, Some(dst_root_fd), "", 0, &mut st)?;
+    traverse_dir_fd(src_root_fd, Some(dst_root_fd), "", 0, &mut st)?;
     let raw_manifest = st.manifest_bytes.ok_or_else(|| {
         ManifestError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -922,6 +968,18 @@ pub(crate) fn stage_and_verify_copy_into_fd(
     validate_manifest(&manifest, policy)?;
     fchmod_fd(dst_root_fd.as_raw_fd(), 0o500)?;
     Ok((manifest, digest))
+}
+
+/// Single-pass descriptor-relative copy + stream-hash + manifest validation into a pinned
+/// destination directory descriptor (eliminates TOCTOU on BOTH source and destination — C2).
+#[cfg(unix)]
+pub(crate) fn stage_and_verify_copy_into_fd(
+    src_dir: &Path,
+    dst_root_fd: &OwnedFd,
+    policy: &ManifestPolicy,
+) -> Result<(ExtensionManifest, String), ManifestError> {
+    let (src_root_fd, _) = open_dir_nofollow_fd(src_dir)?;
+    stage_and_verify_copy_from_fd(&src_root_fd, dst_root_fd, policy)
 }
 
 /// Descriptor-relative copy + simultaneous streaming SHA-256 verification from a pinned golden
@@ -1013,15 +1071,6 @@ pub(crate) fn copy_runtime_from_fd_and_digest(
     };
     copy_inner(src_root_fd, dst_root_fd, "", 0, &mut st)?;
     Ok(hex::encode(st.hasher.finalize()))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn copy_runtime_non_unix_and_digest(
-    src_dir: &Path,
-    dest_dir: &Path,
-) -> Result<String, ManifestError> {
-    fs::create_dir_all(dest_dir)?;
-    compute_or_stage_non_unix(src_dir, Some(dest_dir)).map(|(_, d)| d)
 }
 
 #[cfg(not(unix))]
@@ -1210,6 +1259,7 @@ mod tests {
             manifest_version: 3,
             name: "Ext".into(),
             version: "1.0.0".into(),
+            key: None,
             permissions: vec!["activeTab".into()],
             optional_permissions: vec![],
             host_permissions: vec![],
@@ -1237,8 +1287,12 @@ mod tests {
             version: "1.0.2".into(),
             content_scripts: vec![ContentScriptEntry {
                 matches: vec!["https://example.com/*".into()],
-                exclude_matches: vec![],
+                exclude_matches: vec!["https://example.com/admin/*".into()],
             }],
+            externally_connectable: Some(ExternallyConnectable {
+                matches: vec![],
+                ids: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
+            }),
             ..promoted.clone()
         };
         let diff_cs = PermissionDiff::between(&promoted, &added_cs).unwrap();
@@ -1248,6 +1302,43 @@ mod tests {
                 .contains("https://example.com/*")
         );
         assert!(diff_cs.requires_human_reapproval());
+
+        // Removing content_scripts[].exclude_matches MUST quarantine (M6)!
+        let dropped_excl = ExtensionManifest {
+            version: "1.0.3".into(),
+            content_scripts: vec![ContentScriptEntry {
+                matches: vec!["https://example.com/*".into()],
+                exclude_matches: vec![],
+            }],
+            ..added_cs.clone()
+        };
+        let diff_excl = PermissionDiff::between(&added_cs, &dropped_excl).unwrap();
+        assert!(
+            diff_excl
+                .removed_content_script_exclude_matches
+                .contains("https://example.com/admin/*")
+        );
+        assert!(diff_excl.requires_human_reapproval());
+
+        // Adding externally_connectable.ids MUST quarantine (M6)!
+        let added_ext_id = ExtensionManifest {
+            version: "1.0.4".into(),
+            externally_connectable: Some(ExternallyConnectable {
+                matches: vec![],
+                ids: vec![
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                ],
+            }),
+            ..added_cs.clone()
+        };
+        let diff_id = PermissionDiff::between(&added_cs, &added_ext_id).unwrap();
+        assert!(
+            diff_id
+                .added_externally_connectable_ids
+                .contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert!(diff_id.requires_human_reapproval());
 
         // Safe low-risk permission addition does NOT quarantine
         let safe = ExtensionManifest {

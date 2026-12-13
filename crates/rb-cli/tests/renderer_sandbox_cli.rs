@@ -93,7 +93,16 @@ fn live_kernel_pair_does_not_attest_cef() {
 fn changed_process_identity_fails_closed() {
     let target = StableProbeTarget::spawn();
     let pid = target.pid_string();
-    let mismatch = run(&["--pid", &pid, "--start-time", "0"], 2);
+    let identity = run(&["--pid", &pid, "--identity-only"], 0);
+    assert!(identity.get("sandbox_verified").is_none());
+    let start = identity["start_time"].as_u64().unwrap();
+    assert!(start > 0);
+    let result = run(&["--pid", &pid, "--start-time", &start.to_string()], 1);
+    assert_eq!(result["observation"]["start_time"], start);
+    let mismatch = run(
+        &["--pid", &pid, "--start-time", &(start + 1).to_string()],
+        2,
+    );
     assert_eq!(mismatch["error"], "process identity changed");
 }
 

@@ -205,7 +205,8 @@ def inspect_tree(browser, binary, negative):
                 require(obs["seatbelt_profile_applied"] is False, "Seatbelt remained active")
             if HOST == "linux":
                 status = obs["status"]
-                require(status["seccomp"] < 2 or not status["no_new_privs"],
+                require(status["seccomp"] == 0 or (status["seccomp"] in (1, 2)
+                        and status["no_new_privs"] is False),
                         "expected a control without the seccomp or NoNewPrivs restriction")
             if HOST == "windows":
                 require(obs["integrity_rid"] >= 0x2000, "expected Medium or higher control")
@@ -216,8 +217,10 @@ def inspect_tree(browser, binary, negative):
                 ns = obs["different_namespaces"]
                 require(ns["pid"] and ns["net"], "missing PID or network isolation")
             if HOST == "windows":
-                require(obs["app_container"] or obs["restricted_token"],
-                        "missing AppContainer or restricted renderer token")
+                require(obs["integrity_rid"] <= 0x1000 and obs["integrity_restricted"] is True
+                        and obs["token_restricted_or_app_container"] is True
+                        and (obs["app_container"] or obs["restricted_token"]),
+                        "missing Windows integrity or token restriction")
             if HOST == "macos":
                 require(any(t.startswith("--seatbelt-client=") for t in tree[pid]),
                         "missing Seatbelt client")
@@ -228,7 +231,8 @@ def inspect_tree(browser, binary, negative):
             and after_identities == identities
             and browser.poll() is None,
             "renderer tree changed during sampling")
-    return {"browser_pid": browser.pid, "no_sandbox": negative, "renderers": renderers,
+    return {"browser_pid": browser.pid, "browser_start_time": identities[browser.pid],
+            "no_sandbox": negative, "renderers": renderers,
             "cef_module_verified": True, "fixture_js_executed": True}
 
 
@@ -268,6 +272,10 @@ def verify(args):
         data = cli("--self-test")
         require(data["scope"] == "KernelHarnessOnly" and data["sandbox_verified"] is True
                 and data["negative_control_detected"] is True, "kernel controls failed")
+        if HOST == "linux":
+            require(data["positive"]["socket_denied"] is True
+                    and data["negative"]["socket_denied"] is False,
+                    "missing paired socket control")
         return data
     default = ROOT / ".cache/StageDChromeStyle.app/Contents/MacOS/StageDChromeStyle"
     binary = (args.cef_binary or default).resolve()

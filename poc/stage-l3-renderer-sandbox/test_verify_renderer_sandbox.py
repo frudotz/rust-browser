@@ -62,6 +62,41 @@ class NegativeControlTests(unittest.TestCase):
             with self.assertRaisesRegex(probe.ProbeError, "process tree changed during discovery"):
                 probe.inspect_tree(SimpleNamespace(pid=1), Path("/opt/cef/cefclient"), False)
 
+    def test_renderer_replacement_during_module_or_kernel_inspection(self):
+        tree = {1: ["cefclient"], 2: ["--type=renderer"]}
+        for starts, reason in [
+            ([20, 21], "during module inspection"),
+            ([20, 20, 21], "during kernel inspection"),
+        ]:
+            renderer_starts = iter(starts)
+
+            def identity(pid):
+                return 10 if pid == 1 else next(renderer_starts)
+
+            with self.subTest(reason=reason), patch.object(probe, "HOST", "linux"), \
+                 patch.object(probe, "process_tree", return_value=(tree, {1: 10, 2: 20})), \
+                 patch.object(probe, "process_identity", side_effect=identity), \
+                 patch.object(probe, "cef_library", return_value=Path("libcef.so")), \
+                 patch.object(probe, "verify_version"), \
+                 patch.object(probe, "cli", return_value={
+                     "observation": {"pid": 2, "start_time": 20},
+                 }) as cli:
+                with self.assertRaisesRegex(probe.ProbeError, reason):
+                    probe.inspect_tree(SimpleNamespace(pid=1), Path("cefclient"), False)
+                if cli.called:
+                    self.assertEqual(cli.call_args.args[-2:], ("--start-time", "20"))
+
+    def test_linux_kernel_control_requires_an_observed_denial(self):
+        data = {"scope": "KernelHarnessOnly", "sandbox_verified": True,
+                "negative_control_detected": True, "positive": {"socket_denied": False},
+                "negative": {"socket_denied": False}}
+        args = SimpleNamespace(mode="kernel-self-test", platform="auto")
+        with patch.object(probe, "HOST", "linux"), patch.object(probe, "cli", return_value=data):
+            with self.assertRaisesRegex(probe.ProbeError, "socket control"):
+                probe.verify(args)
+            data["positive"]["socket_denied"] = True
+            self.assertEqual(probe.verify(args), data)
+
     def test_invalid_cli_arguments_do_not_echo_paths(self):
         secret_path = "/private/user-data/cef-build"
         stream = io.StringIO()

@@ -202,8 +202,8 @@ pub fn verify_linux_renderer_pid(
 }
 
 // A small probe filter denies socket(2). This does not emulate Chromium's policy.
-fn install_probe_filter() -> std::io::Result<()> {
-    // Require the same harmless operation to succeed before installing our filter.
+fn probe_socket(sandboxed: bool) -> std::io::Result<()> {
+    // Both controls must allow a socket before the positive installs its filter.
     // SAFETY: socket takes integer arguments and we own any descriptor it returns.
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -211,6 +211,9 @@ fn install_probe_filter() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
         libc::close(fd);
+    }
+    if !sandboxed {
+        return Ok(());
     }
     let insn = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let mut filter = [
@@ -276,12 +279,10 @@ pub(super) fn controls() -> Result<(LinuxKernelControl, LinuxKernelControl), &'s
             if libc::geteuid() == 0 {
                 command.gid(65534).uid(65534);
             }
-            if sandboxed {
-                command.pre_exec(install_probe_filter);
-            }
+            command.pre_exec(move || probe_socket(sandboxed));
         }
         super::sample_child(command, |pid| {
-            // spawn succeeds only after the pre-exec control has observed EPERM.
+            // spawn succeeds only if the socket result matched the requested control.
             Ok::<_, &'static str>(LinuxKernelControl {
                 observation: inspect_pid(
                     pid,

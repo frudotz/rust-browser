@@ -219,3 +219,20 @@ pub(super) fn controls()
     }
     Ok((positive, negative))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_259_is_not_a_live_process() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        use std::os::windows::io::AsHandle;
+        let handle = child.as_handle().try_clone_to_owned().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(creation_time(&handle).is_err());
+    }
+}

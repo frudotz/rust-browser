@@ -287,7 +287,12 @@ fn main() {
         Some("verify-renderer-sandbox") => {
             let (mut out, code) = match renderer_probe(&args[2..]) {
                 Ok(out) => {
-                    let code = i32::from(out["sandbox_verified"] == false);
+                    let code = match out.get("sandbox_verified") {
+                        Some(serde_json::Value::Bool(true)) => 0,
+                        Some(serde_json::Value::Bool(false)) => 1,
+                        None if out["start_time"].is_u64() && out["pid"].is_u64() => 0,
+                        _ => 2,
+                    };
                     (out, code)
                 }
                 Err(error) => (

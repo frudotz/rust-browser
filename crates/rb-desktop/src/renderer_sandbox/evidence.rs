@@ -217,6 +217,7 @@ impl CrossPlatformRendererSandboxMatrix {
 #[derive(Debug, Deserialize)]
 struct Run<T> {
     browser_pid: u32,
+    browser_start_time: u64,
     no_sandbox: bool,
     cef_module_verified: bool,
     fixture_js_executed: bool,
@@ -266,6 +267,7 @@ impl<T> LiveCefRendererProof<T> {
             if !run.cef_module_verified
                 || !run.fixture_js_executed
                 || run.no_sandbox != negative
+                || run.browser_start_time == 0
                 || run.browser_pid == 0
                 || !seen.insert(run.browser_pid)
                 || run.renderers.is_empty()
@@ -332,14 +334,13 @@ pub fn verify_linux_renderer_proof(json: &str) -> Result<ValidatedSandboxCapture
         serde_json::from_str(json).map_err(|_| "invalid Linux proof")?;
     pair.validate("linux", |r, browser, negative| {
         let valid = if negative {
-            r.status.seccomp < 2 || (r.status.seccomp == 2 && !r.status.no_new_privs)
+            r.consistent_threads()
+                && (r.status.seccomp == 0
+                    || (matches!(r.status.seccomp, 1 | 2) && !r.status.no_new_privs))
         } else {
             r.verify().is_ok()
         };
-        (
-            r.pid,
-            r.start_time != 0 && r.parent_pid == browser && r.consistent_threads() && valid,
-        )
+        (r.pid, r.parent_pid == browser && valid)
     })
 }
 
@@ -372,7 +373,20 @@ mod tests {
                 .macos()
                 .verified("macos")
         );
+        // Start with a valid synthetic pair so each mutation tests its own invariant.
+        let mut baseline: serde_json::Value = serde_json::from_str(MACOS_CAPTURE).unwrap();
+        for run in ["positive", "negative"] {
+            baseline[run]["browser_start_time"] = 1.into();
+            for renderer in baseline[run]["renderers"].as_array_mut().unwrap() {
+                renderer["start_time"] = 2.into();
+            }
+        }
+        verify_macos_renderer_proof(&baseline.to_string()).unwrap();
+        assert!(!CrossPlatformRendererSandboxMatrix::reviewed().all_tier1_verified());
         for (pointer, replacement) in [
+            ("/positive/browser_start_time", "0"),
+            ("/positive/renderers/0/start_time", "0"),
+            ("/negative/renderers/0/start_time", "0"),
             ("/sandbox_verified", "false"),
             ("/negative_control_detected", "false"),
             ("/scope", "\"KernelHarnessOnly\""),
@@ -385,7 +399,7 @@ mod tests {
             ("/negative/renderers/0/seatbelt_profile_applied", "true"),
             ("/negative/fixture_js_executed", "false"),
         ] {
-            let mut doc: serde_json::Value = serde_json::from_str(MACOS_CAPTURE).unwrap();
+            let mut doc = baseline.clone();
             *doc.pointer_mut(pointer).unwrap() = serde_json::from_str(replacement).unwrap();
             assert!(
                 verify_macos_renderer_proof(&doc.to_string()).is_err(),

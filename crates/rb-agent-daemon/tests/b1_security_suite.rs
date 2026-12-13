@@ -171,6 +171,12 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     assert_eq!(report["subprocess_spawn_permission_denied"], true);
     assert_eq!(report["inherited_fd_closed"], true);
     assert_eq!(report["all_permission_denied"], true);
+    // Confirm the live listening socket received ZERO incoming connections from the sandboxed worker.
+    live_tcp.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(live_tcp.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "sandboxed worker must never complete a TCP connection to the live listener"
+    );
     #[cfg(target_os = "linux")]
     assert_eq!(report["seccomp_enforced"], true);
     #[cfg(windows)]

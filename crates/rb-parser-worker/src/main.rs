@@ -176,7 +176,22 @@ fn main() {
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
-        let net_err = std::net::TcpStream::connect(("127.0.0.1", port)).err();
+        let net_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let net_err =
+            std::net::TcpStream::connect_timeout(&net_addr, std::time::Duration::from_millis(750))
+                .err();
+        #[cfg(windows)]
+        let net_denied = net_err.as_ref().is_some_and(|e| {
+            // Windows zero-capability AppContainer WFP network isolation blocks loopback
+            // connections to a LIVE local TcpListener either synchronously (WSAEACCES /
+            // WSAECONNREFUSED) or by silently dropping SYN packets (FWPM_NET_EVENT_TYPE_CLASSIFY_DROP
+            // -> TimedOut against a live listener that accepts unsandboxed connections in <1ms).
+            matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::TimedOut | ErrorKind::ConnectionRefused
+            )
+        });
+        #[cfg(not(windows))]
         let net_denied = net_err
             .as_ref()
             .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);

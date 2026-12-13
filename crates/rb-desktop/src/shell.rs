@@ -3,6 +3,9 @@
 
 use rb_extensions::registry::{ExtensionRegistry, InstallState, InstalledExtension, RegistryError};
 use rb_storage::downloads::{OsDownloadMarking, SavedDownload};
+use rb_storage::session::{
+    ActiveSessionLease, RecoveryMode, SessionStartupDecision, SessionStore, sanitize_persisted_tab,
+};
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::VaultError;
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,8 @@ pub struct TabSummary {
     pub title: String,
     pub url: String,
     pub is_loading: bool,
+    /// Explicitly suspended (gated from navigation) until selected by the user (e.g. Safe Mode).
+    pub is_suspended: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_pinned: bool,
@@ -178,6 +183,58 @@ impl DownloadNotice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeModeNotice {
+    pub consecutive_unclean_exits: u32,
+    pub extensions_disabled: bool,
+    pub lazy_tabs_restored: usize,
+    pub title: String,
+    pub body: String,
+}
+
+impl SafeModeNotice {
+    pub fn from_startup(decision: &SessionStartupDecision, locale: Locale) -> Option<Self> {
+        if decision.recovery_mode != RecoveryMode::SafeModeLazyRestore {
+            return None;
+        }
+        let n = decision.consecutive_unclean_exits;
+        let tabs = decision.tabs.len();
+        let (title, body) = match (locale, n == 0) {
+            (Locale::En, true) => (
+                "Safe Mode active (explicitly requested)".to_string(),
+                format!(
+                    "Safe Mode was explicitly requested. Extensions are disabled for this session and {tabs} restored tab(s) remain suspended until selected."
+                ),
+            ),
+            (Locale::En, false) => (
+                "Safe Mode active after repeated crashes".to_string(),
+                format!(
+                    "Detected {n} consecutive unclean exits. Extensions are disabled for this session and {tabs} restored tab(s) remain suspended until selected."
+                ),
+            ),
+            (Locale::Tr, true) => (
+                "Güvenli Mod etkin (elle istendi)".to_string(),
+                format!(
+                    "Güvenli Mod elle etkinleştirildi. Bu oturumda uzantılar devre dışı bırakıldı ve geri yüklenen {tabs} sekme seçilene kadar askıda tutuluyor."
+                ),
+            ),
+            (Locale::Tr, false) => (
+                "Tekrarlanan çökmeler sonrası Güvenli Mod etkin".to_string(),
+                format!(
+                    "Art arda {n} beklenmedik kapanma algılandı. Bu oturumda uzantılar devre dışı bırakıldı ve geri yüklenen {tabs} sekme seçilene kadar askıda tutuluyor."
+                ),
+            ),
+        };
+        Some(Self {
+            consecutive_unclean_exits: n,
+            extensions_disabled: true,
+            lazy_tabs_restored: tabs,
+            title,
+            body,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionShellState {
     locale: Locale,
@@ -187,6 +244,7 @@ pub struct CompanionShellState {
     bookmarks: Vec<BookmarkEntry>,
     history: VecDeque<HistoryEntry>,
     quarantine_prompts: Vec<QuarantinePrompt>,
+    safe_mode_notice: Option<SafeModeNotice>,
 }
 
 impl CompanionShellState {
@@ -199,6 +257,7 @@ impl CompanionShellState {
             bookmarks: Vec::new(),
             history: VecDeque::new(),
             quarantine_prompts: Vec::new(),
+            safe_mode_notice: None,
         }
     }
 
@@ -220,6 +279,7 @@ impl CompanionShellState {
             title: title_s.clone(),
             url: url_s.clone(),
             is_loading: true,
+            is_suspended: false,
             can_go_back: false,
             can_go_forward: false,
             is_pinned: false,
@@ -248,6 +308,20 @@ impl CompanionShellState {
     pub fn active_tab(&self) -> Option<&TabSummary> {
         let id = self.active_tab_id?;
         self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Explicitly select a tab by ID; if the tab was suspended by crash-loop Safe Mode, wakes it
+    /// so navigation begins only after explicit human selection (MAJOR #2).
+    pub fn activate_tab(&mut self, id: u64) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.is_suspended {
+            tab.is_suspended = false;
+            tab.is_loading = true;
+        }
+        self.active_tab_id = Some(id);
+        true
     }
 
     pub fn tabs(&self) -> &[TabSummary] {
@@ -323,6 +397,68 @@ impl CompanionShellState {
         let max_bm = self.bookmarks.iter().map(|b| b.id).max().unwrap_or(0);
         self.next_id = self.next_id.max(max_bm.saturating_add(1));
         Ok(())
+    }
+
+    /// Restore open tabs from an authenticated `SessionStartupDecision`. In `SafeModeLazyRestore`,
+    /// restored tabs remain explicitly suspended (`is_suspended = true`, `is_loading = false`)
+    /// until woken via [`CompanionShellState::activate_tab`], and a localized TR/EN `SafeModeNotice`
+    /// is populated so crashing tabs/extensions do not loop automatically.
+    pub fn restore_from_session_startup(&mut self, decision: &SessionStartupDecision) {
+        self.tabs.clear();
+        self.active_tab_id = None;
+        let lazy = decision.recovery_mode == RecoveryMode::SafeModeLazyRestore;
+        for (idx, persisted) in decision.tabs.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.tabs.push(TabSummary {
+                id,
+                title: persisted.title.clone(),
+                url: persisted.url.clone(),
+                is_loading: !lazy,
+                is_suspended: lazy,
+                can_go_back: false,
+                can_go_forward: false,
+                is_pinned: persisted.is_pinned,
+                is_dirty_protected: false,
+            });
+            if decision.active_tab_index == Some(idx) {
+                self.active_tab_id = Some(id);
+            }
+        }
+        if self.active_tab_id.is_none() {
+            self.active_tab_id = self.tabs.first().map(|t| t.id);
+        }
+        self.safe_mode_notice = SafeModeNotice::from_startup(decision, self.locale);
+    }
+
+    pub fn safe_mode_notice(&self) -> Option<&SafeModeNotice> {
+        self.safe_mode_notice.as_ref()
+    }
+
+    /// Persist open HTTP/HTTPS tabs into an authenticated Human-profile `SessionStore` under the
+    /// active [`ActiveSessionLease`], deliberately skipping unsupported internal schemes
+    /// (`VaultError::InvalidOrigin`) while propagating quota/integrity failures (`QuotaExceeded`, etc.),
+    /// and recomputing `active_tab_index` over the persisted tabs.
+    pub fn save_to_session_store(
+        &self,
+        store: &SessionStore,
+        lease: &ActiveSessionLease,
+    ) -> Result<usize, VaultError> {
+        let mut persistable: Vec<(&str, &str, bool)> = Vec::new();
+        let mut active_idx: Option<usize> = None;
+        for tab in &self.tabs {
+            match sanitize_persisted_tab(tab.url.as_str(), tab.title.as_str(), tab.is_pinned) {
+                Ok(_) => {
+                    if self.active_tab_id == Some(tab.id) {
+                        active_idx = Some(persistable.len());
+                    }
+                    persistable.push((tab.url.as_str(), tab.title.as_str(), tab.is_pinned));
+                }
+                Err(VaultError::InvalidOrigin(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        store.save_tabs(lease, &persistable, active_idx)
     }
 
     /// Synchronize quarantined extension update prompts from a Human profile's `ExtensionRegistry`.
@@ -433,6 +569,49 @@ mod tests {
         let notice = DownloadNotice::from_saved(&dl, Locale::Tr);
         assert_eq!(notice.filename, "guide.pdf");
         assert!(notice.localized_status.contains("guide.pdf"));
+
+        // Exercise crash-loop safe mode, unsupported-scheme filtering, & TR SafeModeNotice!
+        let human3 = mgr.open_or_create(ProfileKind::Human, "shell").unwrap();
+        let sstore =
+            SessionStore::open(human3, &rb_storage::vault::ProfileKeyFileProvider).unwrap();
+        let (lease0, _) = sstore.begin_session().unwrap();
+        let _internal_tab = shell.open_tab("chrome://settings", "Settings");
+        assert_eq!(shell.save_to_session_store(&sstore, &lease0).unwrap(), 1);
+        // Oversized URL MUST propagate QuotaExceeded instead of being silently dropped (MINOR #7)!
+        let huge_id = shell.open_tab(
+            format!("https://docs.example/{}", "x".repeat(5000)),
+            "Too Long",
+        );
+        assert!(matches!(
+            shell.save_to_session_store(&sstore, &lease0),
+            Err(VaultError::QuotaExceeded)
+        ));
+        shell.close_tab(huge_id);
+        drop(lease0); // crash 1
+        let (lease1, _) = sstore.begin_session().unwrap();
+        drop(lease1); // crash 2
+        let (lease2, _) = sstore.begin_session().unwrap();
+        drop(lease2); // crash 3
+        let (lease3, safe_startup) = sstore.begin_session().unwrap();
+        assert_eq!(
+            safe_startup.recovery_mode,
+            RecoveryMode::SafeModeLazyRestore
+        );
+        shell.restore_from_session_startup(&safe_startup);
+        let sm = shell
+            .safe_mode_notice()
+            .expect("expected TR safe mode notice");
+        assert!(sm.extensions_disabled);
+        assert!(sm.title.contains("Güvenli Mod"));
+        assert!(shell.tabs()[0].is_suspended);
+        assert!(!shell.tabs()[0].is_loading);
+
+        // Explicit user selection wakes the suspended tab!
+        let restored_id = shell.tabs()[0].id;
+        assert!(shell.activate_tab(restored_id));
+        assert!(!shell.tabs()[0].is_suspended);
+        assert!(shell.tabs()[0].is_loading);
+        sstore.mark_clean_shutdown(lease3).unwrap();
     }
 
     #[test]

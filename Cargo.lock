@@ -964,6 +964,7 @@ name = "rb-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
  "hex",
+ "libc",
  "rb-agent-daemon",
  "rb-core",
  "rb-desktop",
@@ -972,6 +973,7 @@ dependencies = [
  "rb-mcp-server",
  "rb-parser-worker",
  "rb-storage",
+ "rb-updater",
  "serde_json",
 ]
 
@@ -1002,6 +1004,7 @@ dependencies = [
  "rb-net-proxy",
  "rb-storage",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "url",
@@ -1094,6 +1097,23 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "rb-updater"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64",
+ "hex",
+ "libc",
+ "p256",
+ "rb-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

@@ -591,29 +591,37 @@ pub(crate) mod win_file {
     }
 
     /// Mark the exact open file handle for deletion on close (never deletes an unchecked pathname).
-    pub(crate) fn mark_delete_on_close(file: &File) {
+    pub(crate) fn mark_delete_on_close(file: &File) -> io::Result<()> {
         let info = FileDispositionInfo { delete_file: 1 };
-        unsafe {
+        let rc = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle().cast::<c_void>(),
                 FILE_DISPOSITION_INFO_CLASS,
                 (&info as *const FileDispositionInfo).cast::<c_void>(),
                 core::mem::size_of::<FileDispositionInfo>() as u32,
-            );
+            )
+        };
+        if rc == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     /// Revoke a pending deletion disposition on an open handle (requires `DELETE` access).
-    pub(crate) fn clear_delete_on_close(file: &File) {
+    pub(crate) fn clear_delete_on_close(file: &File) -> io::Result<()> {
         let info = FileDispositionInfo { delete_file: 0 };
-        unsafe {
+        let rc = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle().cast::<c_void>(),
                 FILE_DISPOSITION_INFO_CLASS,
                 (&info as *const FileDispositionInfo).cast::<c_void>(),
                 core::mem::size_of::<FileDispositionInfo>() as u32,
-            );
+            )
+        };
+        if rc == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     /// Atomically rename the exact open file handle (`SetFileInformationByHandle(FileRenameInfo)`)
@@ -1164,7 +1172,7 @@ impl PinnedProfileDir {
         let dest = self.dir_path.join(final_name);
         let mut f = win_file::create_new_file(&tmp, win_file::GENERIC_WRITE | win_file::DELETE, 0)?;
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            win_file::mark_delete_on_close(&f);
+            let _ = win_file::mark_delete_on_close(&f);
             return Err(VaultError::Io(e));
         }
         match win_file::rename_open_handle(&f, &dest, false) {
@@ -1176,11 +1184,11 @@ impl PinnedProfileDir {
                         Some(win_file::ERROR_ALREADY_EXISTS | win_file::ERROR_FILE_EXISTS)
                     ) =>
             {
-                win_file::mark_delete_on_close(&f);
+                let _ = win_file::mark_delete_on_close(&f);
                 Ok(false)
             }
             Err(e) => {
-                win_file::mark_delete_on_close(&f);
+                let _ = win_file::mark_delete_on_close(&f);
                 Err(VaultError::Io(e))
             }
         }
@@ -1287,11 +1295,11 @@ impl PinnedProfileDir {
         let dest = self.dir_path.join(final_name);
         let mut f = win_file::create_new_file(&tmp, win_file::GENERIC_WRITE | win_file::DELETE, 0)?;
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            win_file::mark_delete_on_close(&f);
+            let _ = win_file::mark_delete_on_close(&f);
             return Err(VaultError::Io(e));
         }
         if let Err(e) = win_file::rename_open_handle(&f, &dest, true) {
-            win_file::mark_delete_on_close(&f);
+            let _ = win_file::mark_delete_on_close(&f);
             return Err(VaultError::Io(e));
         }
         Ok(())

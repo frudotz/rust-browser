@@ -11,10 +11,9 @@
 //!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`, held open with
 //!     `GENERIC_READ | GENERIC_WRITE | DELETE` and `FILE_SHARE_DELETE` only through publication,
 //!     denying concurrent ADS reads/writes and enforcing pre- and post-rename
-//!     `GetFileInformationByHandleEx(FileStandardInfo)` `DeletePending` fail-closed checks so a
-//!     marked-for-deletion ADS can never vanish silently) + zero-close handle-bound
-//!     `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication and
-//!     `FileDispositionInfo` cleanup on every failure path.
+//!     `GetFileInformationByHandleEx(FileStandardInfo)` `DeletePending` fail-closed checks with
+//!     verified `FileDispositionInfo` / zero-byte truncation & handle-eviction recovery) +
+//!     zero-close handle-bound `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)`.
 
 #[cfg(windows)]
 use crate::vault::win_file;
@@ -376,6 +375,38 @@ fn stream_into_file<R: Read>(
     }
     file.sync_all()?;
     Ok((total, hex::encode(hasher.finalize())))
+}
+
+#[cfg(windows)]
+fn dispose_published_windows_handle_with_recovery<F>(
+    file: &std::fs::File,
+    ads_f: &std::fs::File,
+    download_dir: &Path,
+    nonce_prefix: &str,
+    mut primary_dispose: F,
+) -> io::Result<()>
+where
+    F: FnMut(&std::fs::File) -> io::Result<()>,
+{
+    // First attempt to revoke any pending ADS deletion so the quarantine stream stays intact
+    // even if file disposal fails.
+    let clear_res = win_file::clear_delete_on_close(ads_f);
+    if primary_dispose(file).is_ok() {
+        return Ok(());
+    }
+    // Handle-bound recovery path when `FileDispositionInfo` fails after publication:
+    // 1. Truncate the open file handle to 0 bytes so zero untrusted payload bytes remain on disk.
+    let trunc_res = file.set_len(0).and_then(|()| file.sync_all());
+    // 2. Evict the handle out of the published filename to a hidden aborted name.
+    let aborted_path = download_dir.join(format!(".rb-dl-aborted-{nonce_prefix}.part"));
+    let rename_res = win_file::rename_open_handle(file, &aborted_path, true);
+    // 3. Retry disposal on the moved, zero-length handle.
+    let retry_dispose = win_file::mark_delete_on_close(file);
+    trunc_res?;
+    rename_res?;
+    retry_dispose?;
+    clear_res?;
+    Ok(())
 }
 
 /// Stream-save an untrusted download using the platform's default quarantine policy
@@ -846,14 +877,14 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         let part_info = match win_file::query_file_info(&file) {
             Ok(i) => i,
             Err(e) => {
-                win_file::mark_delete_on_close(&file);
+                let _ = win_file::mark_delete_on_close(&file);
                 return Err(DownloadError::Io(e));
             }
         };
         if (part_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || (part_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_DIRECTORY) != 0
         {
-            win_file::mark_delete_on_close(&file);
+            let _ = win_file::mark_delete_on_close(&file);
             return Err(DownloadError::UnsafeDownloadDirectory);
         }
 
@@ -905,7 +936,7 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         if os_marking == OsDownloadMarking::Failed
             || (policy.require_os_quarantine && os_marking != OsDownloadMarking::EnforcedQuarantine)
         {
-            win_file::mark_delete_on_close(&file);
+            let _ = win_file::mark_delete_on_close(&file);
             return Err(DownloadError::QuarantineRequiredFailed);
         }
 
@@ -917,23 +948,23 @@ pub fn save_quarantined_download_with_policy<R: Read>(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) => {
-                    win_file::mark_delete_on_close(&file);
+                    let _ = win_file::mark_delete_on_close(&file);
                     return Err(DownloadError::Io(e));
                 }
             };
             total = total.saturating_add(n as u64);
             if total > policy.max_bytes {
-                win_file::mark_delete_on_close(&file);
+                let _ = win_file::mark_delete_on_close(&file);
                 return Err(DownloadError::QuotaExceeded(policy.max_bytes));
             }
             if let Err(e) = file.write_all(&buf[..n]) {
-                win_file::mark_delete_on_close(&file);
+                let _ = win_file::mark_delete_on_close(&file);
                 return Err(DownloadError::Io(e));
             }
             hasher.update(&buf[..n]);
         }
         if let Err(e) = file.sync_all() {
-            win_file::mark_delete_on_close(&file);
+            let _ = win_file::mark_delete_on_close(&file);
             return Err(DownloadError::Io(e));
         }
 
@@ -943,7 +974,9 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             match win_file::is_delete_pending(ads_f) {
                 Ok(false) => {}
                 Ok(true) | Err(_) => {
-                    win_file::mark_delete_on_close(&file);
+                    let _ = win_file::clear_delete_on_close(ads_f);
+                    let _ = file.set_len(0);
+                    let _ = win_file::mark_delete_on_close(&file);
                     return Err(DownloadError::QuarantineRequiredFailed);
                 }
             }
@@ -955,7 +988,7 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             let name = match candidate_name(&base_name, attempt) {
                 Ok(n) => n,
                 Err(e) => {
-                    win_file::mark_delete_on_close(&file);
+                    let _ = win_file::mark_delete_on_close(&file);
                     return Err(e);
                 }
             };
@@ -975,25 +1008,30 @@ pub fn save_quarantined_download_with_policy<R: Read>(
                     continue;
                 }
                 Err(e) => {
-                    win_file::mark_delete_on_close(&file);
+                    let _ = win_file::mark_delete_on_close(&file);
                     return Err(DownloadError::Io(e));
                 }
             }
         }
         let Some((final_name, final_path)) = published else {
-            win_file::mark_delete_on_close(&file);
+            let _ = win_file::mark_delete_on_close(&file);
             return Err(DownloadError::FilenameCollisionExhausted);
         };
 
         // Post-publication check while `ads_guard` is STILL open: verify `:Zone.Identifier` was
-        // NOT marked `DeletePending` during rename (revoking any pending ADS deletion & discarding
-        // the file fail-closed if tampering occurred).
+        // NOT marked `DeletePending` during rename. On detection (or query failure), run verified
+        // handle-bound disposal with zero-byte truncation & eviction recovery if disposal fails!
         if let Some(ref ads_f) = ads_guard {
             match win_file::is_delete_pending(ads_f) {
                 Ok(false) => {}
                 Ok(true) | Err(_) => {
-                    win_file::clear_delete_on_close(ads_f);
-                    win_file::mark_delete_on_close(&file);
+                    dispose_published_windows_handle_with_recovery(
+                        &file,
+                        ads_f,
+                        download_dir,
+                        &nonce.as_str()[..16],
+                        win_file::mark_delete_on_close,
+                    )?;
                     return Err(DownloadError::QuarantineRequiredFailed);
                 }
             }
@@ -1349,5 +1387,61 @@ mod tests {
             leftovers.is_empty(),
             "expected no leftover staged files after fail-closed abort"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_post_rename_cleanup_failure_truncates_and_evicts_published_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let published_path = tmp.path().join("published.exe");
+        let mut file = win_file::create_new_file(
+            &published_path,
+            win_file::GENERIC_READ | win_file::GENERIC_WRITE | win_file::DELETE,
+            0,
+        )
+        .unwrap();
+        file.write_all(b"untrusted-published-payload").unwrap();
+        file.sync_all().unwrap();
+
+        let mut ads_os = published_path.as_os_str().to_os_string();
+        ads_os.push(":Zone.Identifier");
+        let ads_path = PathBuf::from(ads_os);
+        let mut ads_f = win_file::create_new_file(
+            &ads_path,
+            win_file::GENERIC_READ | win_file::GENERIC_WRITE | win_file::DELETE,
+            win_file::FILE_SHARE_DELETE,
+        )
+        .unwrap();
+        ads_f.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        ads_f.sync_all().unwrap();
+
+        // Simulate concurrent deletion marking ADS `DeletePending` right after rename.
+        let _ = std::fs::remove_file(&ads_path);
+        assert!(win_file::is_delete_pending(&ads_f).unwrap());
+
+        // Inject a primary `FileDispositionInfo` failure to exercise the handle-bound recovery path!
+        dispose_published_windows_handle_with_recovery(
+            &file,
+            &ads_f,
+            tmp.path(),
+            "deadbeef01234567",
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated FileDispositionInfo failure",
+                ))
+            },
+        )
+        .unwrap();
+
+        // ADS `DeletePending` must have been revoked AND payload truncated to 0 bytes!
+        assert!(!win_file::is_delete_pending(&ads_f).unwrap());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        drop(ads_f);
+        drop(file);
+
+        // Published filename MUST NOT exist and directory must be clean after handles close!
+        assert!(!published_path.exists());
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
     }
 }

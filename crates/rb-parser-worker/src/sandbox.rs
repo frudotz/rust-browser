@@ -199,7 +199,7 @@ unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
                 // Linux `struct linux_dirent64`: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name[...]
                 let reclen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
                 if reclen < 19 || offset + reclen > total {
-                    res = Err(std::io::Error::other("corrupt getdents64 record"));
+                    res = Err(std::io::Error::from_raw_os_error(libc::EIO));
                     break;
                 }
                 let name_slice = &buf[offset + 19..offset + reclen];
@@ -268,15 +268,19 @@ unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
                 buf_bytes as libc::c_int,
             )
         };
-        if actual < 0 {
-            return Err(std::io::Error::last_os_error());
+        // Apple's `proc_pidinfo` returns 0 on failure (and <= 0 cannot represent a valid process
+        // with stdio FDs 0..=2); fail closed using zero-allocation `from_raw_os_error`.
+        if actual <= 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(code) if code != 0 => std::io::Error::from_raw_os_error(code),
+                _ => std::io::Error::from_raw_os_error(libc::EIO),
+            });
         }
         let actual_usize = actual as usize;
         // Fail closed if the open FD list filled the buffer (truncation could miss FDs).
         if actual_usize >= buf_bytes {
-            return Err(std::io::Error::other(
-                "open descriptor count exceeded pre_exec enumeration buffer",
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
         }
         let count = actual_usize / std::mem::size_of::<ProcFdInfo>();
         for entry in &buf[..count] {
@@ -295,9 +299,7 @@ unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
         )
     )))]
     {
-        Err(std::io::Error::other(
-            "complete descriptor isolation unsupported on this target",
-        ))
+        Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
     }
 }
 
@@ -885,6 +887,12 @@ pub fn run_sandboxed_command_bounded(
                 let rev = pollfds[idx].revents;
                 if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                     loop {
+                        if Instant::now() >= deadline {
+                            drop(stdin_state);
+                            drop(stdout_opt);
+                            drop(guard);
+                            return Err(SandboxError::Timeout(timeout));
+                        }
                         match out.read(&mut chunk) {
                             Ok(0) => {
                                 stdout_opt = None;
@@ -1043,7 +1051,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(matches!(res, Err(SandboxError::Timeout(_))));
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(1),
             "bounded runner took too long ({elapsed:?}); pipe EOF hung past deadline"
         );
     }

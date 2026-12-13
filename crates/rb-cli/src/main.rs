@@ -21,7 +21,7 @@ use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
 use rb_storage::downloads::sanitize_download_filename;
-use rb_storage::session::SessionStore;
+use rb_storage::session::{RecoveryMode, SAFE_MODE_CRASH_THRESHOLD, SessionStore};
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::{CredentialVault, ProfileKeyFileProvider};
 use rb_updater::{
@@ -365,6 +365,24 @@ fn main() {
                         "prepared": prepared,
                     }))
                 } else {
+                    if kind == ProfileKind::Human {
+                        let summary = SessionStore::inspect_readonly_summary(
+                            &profile,
+                            &ProfileKeyFileProvider,
+                        )?;
+                        let projected_unclean = if summary.startup_in_progress {
+                            summary.consecutive_unclean_exits.saturating_add(1)
+                        } else {
+                            summary.consecutive_unclean_exits
+                        };
+                        if summary.safe_mode_active
+                            || projected_unclean >= SAFE_MODE_CRASH_THRESHOLD
+                        {
+                            cfg.recovery_mode = RecoveryMode::SafeModeLazyRestore;
+                        } else if projected_unclean > 0 {
+                            cfg.recovery_mode = RecoveryMode::CrashRestore;
+                        }
+                    }
                     let plan = build_cef_launch_plan(&profile, reg.as_ref(), &cfg)?;
                     Ok(serde_json::json!({
                         "ok": true,

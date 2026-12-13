@@ -11,7 +11,8 @@ use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_extensions::ExtensionRuntimeMode;
 use rb_extensions::registry::{ExtensionRegistry, RegistryError};
 use rb_net_proxy::LocalEnforcementProxy;
-use rb_storage::session::RecoveryMode;
+use rb_storage::session::{ActiveSessionLease, RecoveryMode, SessionStartupDecision, SessionStore};
+use rb_storage::vault::{ProfileKeyFileProvider, VaultError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +25,8 @@ pub enum DesktopLaunchError {
     Profile(#[from] ProfileError),
     #[error("extension registry error: {0}")]
     Registry(#[from] RegistryError),
+    #[error("session storage error: {0}")]
+    Storage(#[from] VaultError),
     #[error("extensions are strictly forbidden on {0:?} profiles (Human profiles only)")]
     ExtensionsForbiddenOnProfile(ProfileKind),
     #[error("extension registry profile does not match target launch profile")]
@@ -108,22 +111,58 @@ pub struct CefLaunchPlan {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 pub struct PreparedCefLaunch {
     pub plan: CefLaunchPlan,
     /// Per-session materialized runtime extensions directory (`0700` dirs / `0400` immutable files)
     /// isolating Chromium `_metadata/generated_indexed_rulesets/` writes from the immutable golden
     /// store. Note: writable by the same OS UID for Chromium `_metadata` creation.
     pub runtime_session_dir: Option<PathBuf>,
+    /// Authenticated crash-recovery startup decision from [`SessionStore::begin_session`]
+    /// (`Some` for `ProfileKind::Human`, `None` for non-Human profiles).
+    pub session_startup: Option<SessionStartupDecision>,
     /// Retained strong reference to the live enforcement proxy so it stays bound throughout
     /// browser execution until `PreparedCefLaunch` is dropped (M5).
     #[serde(skip)]
     _bound_proxy: Option<BoundEnforcementProxy>,
+    /// Exclusive live session lease held for the lifetime of a `Human` browser process.
+    /// Dropping without calling [`Self::mark_clean_shutdown`] records an unclean exit on next start.
+    #[serde(skip)]
+    session_lease: Option<ActiveSessionLease>,
+}
+
+impl std::fmt::Debug for PreparedCefLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedCefLaunch")
+            .field("plan", &self.plan)
+            .field("runtime_session_dir", &self.runtime_session_dir)
+            .field("session_startup", &self.session_startup)
+            .field("has_bound_proxy", &self._bound_proxy.is_some())
+            .field("has_session_lease", &self.session_lease.is_some())
+            .finish()
+    }
 }
 
 impl PreparedCefLaunch {
     pub fn bound_proxy(&self) -> Option<&LocalEnforcementProxy> {
         self._bound_proxy.as_ref().map(BoundEnforcementProxy::proxy)
+    }
+
+    pub fn session_lease(&self) -> Option<&ActiveSessionLease> {
+        self.session_lease.as_ref()
+    }
+
+    /// Persist a clean browser exit, resetting the crash-loop counter and releasing the exclusive
+    /// session lease. Must be called with the same `ProfileHandle` that prepared the launch.
+    pub fn mark_clean_shutdown(
+        mut self,
+        profile: &ProfileHandle,
+    ) -> Result<(), DesktopLaunchError> {
+        if let Some(lease) = self.session_lease.take() {
+            let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
+            store.mark_clean_shutdown(lease)?;
+        }
+        Ok(())
     }
     /// Explicitly remove the per-session materialized runtime extensions directory after CEF exits.
     pub fn cleanup(&self) -> std::io::Result<()> {
@@ -341,7 +380,24 @@ pub fn build_cef_launch_plan(
     )
 }
 
-/// Prepare a live CEF 158 Chrome Style launch session under `RecoveryMode::Normal`.
+fn combine_recovery_mode(authenticated: RecoveryMode, requested: RecoveryMode) -> RecoveryMode {
+    match (authenticated, requested) {
+        (RecoveryMode::SafeModeLazyRestore, _) | (_, RecoveryMode::SafeModeLazyRestore) => {
+            RecoveryMode::SafeModeLazyRestore
+        }
+        (RecoveryMode::CrashRestore, _) | (_, RecoveryMode::CrashRestore) => {
+            RecoveryMode::CrashRestore
+        }
+        (RecoveryMode::Normal, RecoveryMode::Normal) => RecoveryMode::Normal,
+    }
+}
+
+/// Prepare a live CEF 158 Chrome Style launch session:
+/// - For `ProfileKind::Human`, automatically opens [`SessionStore`] and invokes
+///   [`SessionStore::begin_session`] so the authenticated crash-loop circuit breaker cannot be
+///   bypassed by live callers (MAJOR #2).
+/// - Holds the exclusive [`ActiveSessionLease`] on [`PreparedCefLaunch`] until
+///   [`PreparedCefLaunch::mark_clean_shutdown`] is invoked (or drop records an unclean exit).
 pub fn prepare_verified_cef_launch(
     profile: &ProfileHandle,
     registry: Option<&ExtensionRegistry>,
@@ -359,19 +415,23 @@ pub fn prepare_verified_cef_launch(
     )
 }
 
-/// Prepare a live CEF 158 Chrome Style launch session with explicit [`RecoveryMode`]:
-/// - When `recovery_mode == RecoveryMode::SafeModeLazyRestore`, suppresses extension
-///   materialization and loading (`--disable-extensions`, `ExtensionRuntimeMode::Disabled`) and
-///   forces `start_url = "about:blank"` so crashed tabs/extensions cannot auto-loop.
+/// Prepare a live CEF 158 Chrome Style launch session with an optional explicit recovery floor:
+/// - For `ProfileKind::Human`, always executes [`SessionStore::begin_session`] and enforces the
+///   stricter of the authenticated recovery decision and `requested_recovery_mode` (so callers
+///   can request safe mode explicitly, e.g. via CLI/Shift, but can NEVER downgrade an
+///   authenticated `SafeModeLazyRestore` decision).
+/// - When effective recovery is `SafeModeLazyRestore`, suppresses extension materialization and
+///   loading (`--disable-extensions`, `ExtensionRuntimeMode::Disabled`) and forces
+///   `start_url = "about:blank"` so crashed tabs/extensions cannot auto-loop.
 pub fn prepare_verified_cef_launch_with_recovery(
     profile: &ProfileHandle,
     registry: Option<&ExtensionRegistry>,
     start_url_raw: &str,
     lang: Option<&str>,
     bound_proxy: Option<&BoundEnforcementProxy>,
-    recovery_mode: RecoveryMode,
+    requested_recovery_mode: RecoveryMode,
 ) -> Result<PreparedCefLaunch, DesktopLaunchError> {
-    // 1. Validate EVERY input BEFORE creating any session directory (MINOR #4).
+    // 1. Validate EVERY input BEFORE opening session state or creating any session directory (MINOR #4).
     profile.verify_directory_identity()?;
     let start_url = validate_start_url(start_url_raw)?;
     let user_data_str = validate_cli_path(profile.data_dir(), false)?;
@@ -402,15 +462,27 @@ pub fn prepare_verified_cef_launch_with_recovery(
         }
     }
 
-    // 2. Materialize verified runtime extensions (suppressed completely in SafeModeLazyRestore!).
-    let (session_dir, runtime_dirs) = match (profile.kind(), registry, recovery_mode) {
+    // 2. For Human profiles, acquire the exclusive authenticated SessionStore lease and enforce
+    //    the crash-loop circuit breaker (never downgrade SafeModeLazyRestore!).
+    let (session_lease, session_startup, effective_recovery) =
+        if profile.kind() == ProfileKind::Human {
+            let store = SessionStore::open(profile.clone(), &ProfileKeyFileProvider)?;
+            let (lease, decision) = store.begin_session()?;
+            let effective = combine_recovery_mode(decision.recovery_mode, requested_recovery_mode);
+            (Some(lease), Some(decision), effective)
+        } else {
+            (None, None, requested_recovery_mode)
+        };
+
+    // 3. Materialize verified runtime extensions (suppressed completely in SafeModeLazyRestore!).
+    let (session_dir, runtime_dirs) = match (profile.kind(), registry, effective_recovery) {
         (ProfileKind::Human, Some(reg), mode) if mode != RecoveryMode::SafeModeLazyRestore => {
             reg.materialize_verified_runtime_extensions()?
         }
         _ => (None, Vec::new()),
     };
 
-    // 3. Build final plan; clean up session directory if any post-materialization check fails.
+    // 4. Build final plan; clean up session directory if any post-materialization check fails.
     match build_plan_from_validated(
         profile,
         &user_data_str,
@@ -418,19 +490,21 @@ pub fn prepare_verified_cef_launch_with_recovery(
         safe_lang,
         proxy_port,
         runtime_dirs,
-        recovery_mode,
+        effective_recovery,
     ) {
         Ok(plan) => Ok(PreparedCefLaunch {
             plan,
             runtime_session_dir: session_dir,
+            session_startup,
             _bound_proxy: bound_proxy.cloned(),
+            session_lease,
         }),
         Err(e) => {
             if let Some(dir) = session_dir {
                 let dummy = PreparedCefLaunch {
                     plan: CefLaunchPlan {
                         runtime_mode: ExtensionRuntimeMode::Disabled,
-                        recovery_mode,
+                        recovery_mode: effective_recovery,
                         profile_kind: profile.kind(),
                         user_data_dir: profile.data_dir().to_path_buf(),
                         start_url: String::new(),
@@ -438,7 +512,9 @@ pub fn prepare_verified_cef_launch_with_recovery(
                         args: Vec::new(),
                     },
                     runtime_session_dir: Some(dir),
+                    session_startup: None,
                     _bound_proxy: None,
+                    session_lease: None,
                 };
                 let _ = dummy.cleanup();
             }
@@ -620,6 +696,7 @@ mod tests {
             assert_eq!(reg.verified_active_dirs().unwrap(), vec![installed.dir]);
             prepared.cleanup().unwrap();
             assert!(!prepared.runtime_session_dir.as_ref().unwrap().exists());
+            prepared.mark_clean_shutdown(&human).unwrap();
         }
 
         // 8. SafeModeLazyRestore MUST suppress Human extension loading and force about:blank (MAJOR #2)!
@@ -657,6 +734,7 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("--load-extension="))
         );
+        safe_prepared.mark_clean_shutdown(&human).unwrap();
 
         // On non-Unix, live runtime materialization fails closed explicitly (M4)!
         #[cfg(not(unix))]
@@ -674,5 +752,99 @@ mod tests {
                 ))
             ));
         }
+    }
+
+    #[test]
+    fn live_prepare_automatically_enters_safe_mode_after_three_crashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "crash-e2e").unwrap();
+        let key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let mut reg = ExtensionRegistry::open(human.clone(), key).unwrap();
+
+        let ext_src = tmp.path().join("crash-ext");
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::write(
+            ext_src.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"CrashExt","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
+        )
+        .unwrap();
+        reg.install("crash-ext", &ext_src, &ManifestPolicy::default())
+            .unwrap();
+
+        // Simulate 3 consecutive crashes on live Human launches (dropping PreparedCefLaunch
+        // without calling mark_clean_shutdown).
+        for attempt in 1..=3 {
+            let launched = prepare_verified_cef_launch(
+                &human,
+                None,
+                "https://crashing.example/",
+                Some("en"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                launched
+                    .session_startup
+                    .as_ref()
+                    .unwrap()
+                    .consecutive_unclean_exits,
+                attempt - 1
+            );
+            assert!(launched.session_lease().is_some());
+            // Concurrent second live launch on the SAME profile MUST fail closed with SessionAlreadyActive!
+            assert!(matches!(
+                prepare_verified_cef_launch(&human, None, "https://example.com/", None, None),
+                Err(DesktopLaunchError::Storage(
+                    VaultError::SessionAlreadyActive
+                ))
+            ));
+            // Drop without clean shutdown -> simulates sudden crash.
+            drop(launched);
+        }
+
+        // 4th live launch via standard prepare_verified_cef_launch (even with an active extension
+        // registry AND a non-blank URL!) MUST automatically escalate to SafeModeLazyRestore,
+        // suppress extension materialization & loading, and force start_url = "about:blank"!
+        let fourth = prepare_verified_cef_launch(
+            &human,
+            Some(&reg),
+            "https://crashing.example/",
+            Some("tr"),
+            None,
+        )
+        .unwrap();
+        let startup = fourth.session_startup.as_ref().unwrap();
+        assert_eq!(startup.consecutive_unclean_exits, 3);
+        assert_eq!(startup.recovery_mode, RecoveryMode::SafeModeLazyRestore);
+        assert_eq!(fourth.plan.recovery_mode, RecoveryMode::SafeModeLazyRestore);
+        assert_eq!(fourth.plan.runtime_mode, ExtensionRuntimeMode::Disabled);
+        assert_eq!(fourth.plan.start_url, "about:blank");
+        assert!(fourth.plan.verified_extension_dirs.is_empty());
+        assert!(fourth.runtime_session_dir.is_none());
+        assert!(fourth.plan.args.iter().any(|a| a == "--disable-extensions"));
+        assert!(
+            !fourth
+                .plan
+                .args
+                .iter()
+                .any(|a| a.starts_with("--load-extension="))
+        );
+
+        // Clean shutdown resets the crash counter so the subsequent launch returns to Normal.
+        fourth.mark_clean_shutdown(&human).unwrap();
+        let recovered =
+            prepare_verified_cef_launch(&human, None, "https://example.com/", Some("tr"), None)
+                .unwrap();
+        assert_eq!(recovered.plan.recovery_mode, RecoveryMode::Normal);
+        assert_eq!(
+            recovered
+                .session_startup
+                .as_ref()
+                .unwrap()
+                .consecutive_unclean_exits,
+            0
+        );
+        recovered.mark_clean_shutdown(&human).unwrap();
     }
 }

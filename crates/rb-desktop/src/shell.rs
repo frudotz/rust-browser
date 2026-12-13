@@ -424,8 +424,9 @@ impl CompanionShellState {
     }
 
     /// Persist open HTTP/HTTPS tabs into an authenticated Human-profile `SessionStore` under the
-    /// active [`ActiveSessionLease`], deliberately filtering unsupported internal schemes (such as
-    /// `about:blank`, `chrome://`, `file://`) and recomputing `active_tab_index` over persisted tabs.
+    /// active [`ActiveSessionLease`], deliberately skipping unsupported internal schemes
+    /// (`VaultError::InvalidOrigin`) while propagating quota/integrity failures (`QuotaExceeded`, etc.),
+    /// and recomputing `active_tab_index` over the persisted tabs.
     pub fn save_to_session_store(
         &self,
         store: &SessionStore,
@@ -434,14 +435,16 @@ impl CompanionShellState {
         let mut persistable: Vec<(&str, &str, bool)> = Vec::new();
         let mut active_idx: Option<usize> = None;
         for tab in &self.tabs {
-            if sanitize_persisted_tab(tab.url.as_str(), tab.title.as_str(), tab.is_pinned).is_err()
-            {
-                continue;
+            match sanitize_persisted_tab(tab.url.as_str(), tab.title.as_str(), tab.is_pinned) {
+                Ok(_) => {
+                    if self.active_tab_id == Some(tab.id) {
+                        active_idx = Some(persistable.len());
+                    }
+                    persistable.push((tab.url.as_str(), tab.title.as_str(), tab.is_pinned));
+                }
+                Err(VaultError::InvalidOrigin(_)) => continue,
+                Err(e) => return Err(e),
             }
-            if self.active_tab_id == Some(tab.id) {
-                active_idx = Some(persistable.len());
-            }
-            persistable.push((tab.url.as_str(), tab.title.as_str(), tab.is_pinned));
         }
         store.save_tabs(lease, &persistable, active_idx)
     }
@@ -562,6 +565,16 @@ mod tests {
         let (lease0, _) = sstore.begin_session().unwrap();
         let _internal_tab = shell.open_tab("chrome://settings", "Settings");
         assert_eq!(shell.save_to_session_store(&sstore, &lease0).unwrap(), 1);
+        // Oversized URL MUST propagate QuotaExceeded instead of being silently dropped (MINOR #7)!
+        let huge_id = shell.open_tab(
+            format!("https://docs.example/{}", "x".repeat(5000)),
+            "Too Long",
+        );
+        assert!(matches!(
+            shell.save_to_session_store(&sstore, &lease0),
+            Err(VaultError::QuotaExceeded)
+        ));
+        shell.close_tab(huge_id);
         drop(lease0); // crash 1
         let (lease1, _) = sstore.begin_session().unwrap();
         drop(lease1); // crash 2

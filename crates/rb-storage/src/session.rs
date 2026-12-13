@@ -28,7 +28,7 @@ use crate::vault::{
 };
 use rb_core::crypto::{ct_eq, hmac_sha256_hex};
 use rb_core::net_policy::NetworkPolicy;
-use rb_core::profile::{ProfileHandle, ProfileKind};
+use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
@@ -71,17 +71,23 @@ pub struct SessionStateData {
     pub tabs: Vec<PersistedTab>,
 }
 
-/// Exclusive lifetime lease proving ownership of the active profile session.
-/// Dropping this lease without calling [`SessionStore::mark_clean_shutdown`] simulates an unclean
-/// exit so the next session detects the crash accurately.
+/// Exclusive lifetime lease proving ownership of the active profile session, cryptographically
+/// and structurally bound to its originating [`ProfileHandle`] identity `(kind, id, data_dir, dev, ino)`
+/// and monotonic `generation`. Dropping this lease without calling [`SessionStore::mark_clean_shutdown`]
+/// simulates an unclean exit so the next session detects the crash accurately.
 pub struct ActiveSessionLease {
     _live_lock: StorageLockGuard,
+    profile: ProfileHandle,
     generation: u64,
 }
 
 impl ActiveSessionLease {
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn profile(&self) -> &ProfileHandle {
+        &self.profile
     }
 }
 
@@ -339,7 +345,10 @@ impl SessionStore {
         if data.startup_in_progress {
             data.consecutive_unclean_exits = data.consecutive_unclean_exits.saturating_add(1);
         }
-        data.session_generation = data.session_generation.saturating_add(1);
+        data.session_generation = data
+            .session_generation
+            .checked_add(1)
+            .ok_or(VaultError::QuotaExceeded)?;
         data.startup_in_progress = true;
         let generation = data.session_generation;
         self.persist_locked(&dir, &salt, &data)?;
@@ -353,6 +362,7 @@ impl SessionStore {
         };
         let lease = ActiveSessionLease {
             _live_lock: live_lock,
+            profile: self.profile.clone(),
             generation,
         };
         let decision = SessionStartupDecision {
@@ -373,6 +383,8 @@ impl SessionStore {
         raw_tabs: &[(&str, &str, bool)],
         active_tab_index: Option<usize>,
     ) -> Result<usize, VaultError> {
+        // Enforce strict profile-ownership binding on the lease (prevents cross-profile transfer!).
+        ProfileManager::authorize_access(&lease.profile, &self.profile)?;
         if raw_tabs.len() > MAX_SESSION_TABS {
             return Err(VaultError::QuotaExceeded);
         }
@@ -402,6 +414,8 @@ impl SessionStore {
     /// Mark clean shutdown consuming the active [`ActiveSessionLease`]: clears dirty-exit marker
     /// and resets crash-loop counter to 0 before releasing exclusive session ownership.
     pub fn mark_clean_shutdown(&self, lease: ActiveSessionLease) -> Result<(), VaultError> {
+        // Enforce strict profile-ownership binding on the lease (prevents cross-profile transfer!).
+        ProfileManager::authorize_access(&lease.profile, &self.profile)?;
         let dir = PinnedProfileDir::open(&self.profile)?;
         let _lock = dir.acquire_lock(SESSION_LOCK_NAME)?;
         let (salt, mut data) = load_and_verify_session(&dir, &self.profile, &self.master_key)?;
@@ -451,6 +465,20 @@ mod tests {
         assert!(matches!(
             store.begin_session(),
             Err(VaultError::SessionAlreadyActive)
+        ));
+
+        // Cross-profile lease transfer MUST fail closed even at identical generation (NEW MAJOR)!
+        let human2 = mgr.open_or_create(ProfileKind::Human, "h2").unwrap();
+        let store2 = SessionStore::open(human2, &ProfileKeyFileProvider).unwrap();
+        let (lease_h2, _) = store2.begin_session().unwrap();
+        assert_eq!(lease1.generation(), lease_h2.generation());
+        assert!(matches!(
+            store2.save_tabs(&lease1, &[("https://evil.example/", "X", false)], Some(0)),
+            Err(VaultError::Profile(_))
+        ));
+        assert!(matches!(
+            store.mark_clean_shutdown(lease_h2),
+            Err(VaultError::Profile(_))
         ));
 
         // Reject `blob:`, `javascript:`, and oversized raw URL BEFORE parsing (MINOR #6)

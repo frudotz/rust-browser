@@ -418,13 +418,15 @@ fn validate_sha256_hex(hex_str: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Strictly parse and canonicalize a download allowlist hostname (rejecting option-like strings,
-/// schemes, paths, ports, userinfo, control chars, or IP literals that fail WHATWG host parsing).
+/// Strictly parse and canonicalize a download allowlist DNS hostname (rejecting option-like
+/// strings, schemes, paths, ports, userinfo, control chars, IP literals, and malformed DNS labels
+/// per RFC 1035/1123).
 pub fn parse_canonical_allowlist_host(raw: &str) -> Result<String, UpdateError> {
     if raw.is_empty()
         || raw.len() > 253
         || raw != raw.trim()
         || raw.starts_with('-')
+        || raw.starts_with('.')
         || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || raw.contains(['/', '\\', '@', '?', '#', ':'])
     {
@@ -434,12 +436,37 @@ pub fn parse_canonical_allowlist_host(raw: &str) -> Result<String, UpdateError> 
     }
     let parsed = Host::parse(raw)
         .map_err(|_| UpdateError::InvalidTrustPolicy("unparseable allowlist hostname"))?;
-    match parsed {
-        Host::Domain(d) if !d.is_empty() => Ok(d),
-        _ => Err(UpdateError::InvalidTrustPolicy(
+    let Host::Domain(d) = parsed else {
+        return Err(UpdateError::InvalidTrustPolicy(
             "allowlist host must be a valid DNS domain",
-        )),
+        ));
+    };
+    if d.is_empty() || d.len() > 253 {
+        return Err(UpdateError::InvalidTrustPolicy(
+            "malformed allowlist hostname",
+        ));
     }
+    let check_domain = d.strip_suffix('.').unwrap_or(&d);
+    if check_domain.is_empty() {
+        return Err(UpdateError::InvalidTrustPolicy(
+            "malformed allowlist hostname",
+        ));
+    }
+    for label in check_domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(UpdateError::InvalidTrustPolicy(
+                "malformed DNS label in allowlist hostname",
+            ));
+        }
+    }
+    Ok(d)
 }
 
 fn validate_advisory(adv: &SecurityAdvisory) -> Result<(), UpdateError> {
@@ -1003,12 +1030,88 @@ mod tests {
             );
         }
 
-        // 6. Malformed allowlist hosts rejected (MINOR #8)
-        assert!(parse_canonical_allowlist_host("--evil").is_err());
-        assert!(parse_canonical_allowlist_host("https://a.example").is_err());
-        assert!(parse_canonical_allowlist_host("a.example:443").is_err());
+        // 6. Malformed allowlist hosts & DNS labels rejected (MINOR #8)
+        for bad_host in [
+            "--evil",
+            "https://a.example",
+            "a.example:443",
+            "a..b.example",
+            "foo.-bar.example",
+            "foo.bar-.example",
+            "foo_bar.example",
+            ".leading.example",
+        ] {
+            assert!(
+                parse_canonical_allowlist_host(bad_host).is_err(),
+                "expected invalid host rejection for {bad_host}"
+            );
+        }
 
-        // 7. Expired manifest & tampered stream rejected
+        // 7. Duplicate signature key_id, insufficient threshold, equal epoch, and Chromium major
+        // downgrade ALL fail closed!
+        let dup_sig_id = SignedUpdateManifest {
+            payload: payload.clone(),
+            signatures: vec![sig1.clone(), sig1.clone()],
+        };
+        assert!(matches!(
+            verify_signed_manifest(
+                &dup_sig_id,
+                &policy,
+                &current,
+                TargetPlatform::MacOsArm64,
+                now
+            ),
+            Err(UpdateError::SignatureVerificationFailed)
+        ));
+        let single_sig = SignedUpdateManifest {
+            payload: payload.clone(),
+            signatures: vec![sig1],
+        };
+        assert!(matches!(
+            verify_signed_manifest(
+                &single_sig,
+                &policy,
+                &current,
+                TargetPlatform::MacOsArm64,
+                now
+            ),
+            Err(UpdateError::SignatureVerificationFailed)
+        ));
+        let equal_epoch = InstalledReleaseState {
+            manifest_epoch: 2,
+            ..current
+        };
+        assert!(matches!(
+            verify_signed_manifest(
+                &valid,
+                &policy,
+                &equal_epoch,
+                TargetPlatform::MacOsArm64,
+                now
+            ),
+            Err(UpdateError::RollbackDetected)
+        ));
+        let higher_major = InstalledReleaseState {
+            chromium_version: ChromiumVersion {
+                major: 159,
+                minor: 0,
+                build: 0,
+                patch: 0,
+            },
+            ..current
+        };
+        assert!(matches!(
+            verify_signed_manifest(
+                &valid,
+                &policy,
+                &higher_major,
+                TargetPlatform::MacOsArm64,
+                now
+            ),
+            Err(UpdateError::RollbackDetected)
+        ));
+
+        // 8. Expired manifest & tampered stream rejected
         assert!(matches!(
             verify_signed_manifest(
                 &valid,

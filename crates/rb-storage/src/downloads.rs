@@ -7,10 +7,11 @@
 //! - **macOS:** Private `0700` staging dir + open-FD `com.apple.quarantine` via `fsetxattr`
 //!   (`EnforcedQuarantine`) + `renameatx_np(RENAME_EXCL)` with pre/post `(st_dev, st_ino)` and
 //!   `st_nlink == 1` verification.
-//! - **Windows:** Exclusive-delete-locked open handle (`FILE_SHARE_WRITE` only, `FILE_FLAG_OPEN_REPARSE_POINT`)
-//!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`) + zero-close
-//!     handle-bound `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication
-//!     and `FileDispositionInfo` cleanup on every failure path.
+//! - **Windows:** Exclusive-locked open handle (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`)
+//!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`, held open with
+//!     `FILE_SHARE_DELETE` only through publication so neither payload nor ADS can be modified
+//!     concurrently) + zero-close handle-bound `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)`
+//!     publication and `FileDispositionInfo` cleanup on every failure path.
 
 #[cfg(windows)]
 use crate::vault::win_file;
@@ -831,13 +832,13 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             return Err(DownloadError::UnsafeDownloadDirectory);
         }
 
-        // Create private `.part` file with `FILE_SHARE_READ = 0` and `FILE_SHARE_DELETE = 0` so
-        // no concurrent process can read, rename, delete, or substitute `.part` while open!
+        // Create private `.part` file with `dwShareMode = 0` so NO concurrent process can read,
+        // write, rename, delete, or substitute the payload stream while open!
         let part_path = download_dir.join(format!(".rb-dl-{}.part", &nonce.as_str()[..16]));
         let mut file = win_file::create_new_file(
             &part_path,
             win_file::GENERIC_READ | win_file::GENERIC_WRITE | win_file::DELETE,
-            win_file::FILE_SHARE_WRITE,
+            0,
         )?;
         let part_info = match win_file::query_file_info(&file) {
             Ok(i) => i,
@@ -853,15 +854,18 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             return Err(DownloadError::UnsafeDownloadDirectory);
         }
 
-        // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes while verifying
-        // the ADS handle resolves to the EXACT SAME NTFS `(volume_serial, file_index)`!
+        // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes, verifying identical
+        // NTFS `(volume_serial, file_index)` and keeping `_ads_guard` OPEN with `FILE_SHARE_DELETE`
+        // only (denying all concurrent ADS reads/writes through publication while permitting our
+        // already-DELETE-owning `file` handle to rename or dispose atomically).
         let mut ads_os = part_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(ads_os);
+        let mut _ads_guard: Option<std::fs::File> = None;
         let os_marking = match win_file::create_new_file(
             &ads_path,
             win_file::GENERIC_WRITE,
-            win_file::FILE_SHARE_READ | win_file::FILE_SHARE_WRITE,
+            win_file::FILE_SHARE_DELETE,
         ) {
             Ok(mut ads_f) => match win_file::query_file_info(&ads_f) {
                 Ok(ads_info)
@@ -879,6 +883,7 @@ pub fn save_quarantined_download_with_policy<R: Read>(
                         .and_then(|()| ads_f.sync_all())
                         .is_ok()
                     {
+                        _ads_guard = Some(ads_f);
                         OsDownloadMarking::EnforcedQuarantine
                     } else {
                         OsDownloadMarking::Failed
@@ -1177,5 +1182,79 @@ mod tests {
                 "unexpected quarantine xattr: {s}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staged_download_blocks_concurrent_payload_and_ads_writes_through_publication() {
+        struct ConcurrentTamperReader {
+            dir: PathBuf,
+            data: io::Cursor<Vec<u8>>,
+            checked: bool,
+        }
+
+        impl Read for ConcurrentTamperReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.checked {
+                    self.checked = true;
+                    let part_path = std::fs::read_dir(&self.dir)?
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(".rb-dl-") && n.ends_with(".part"))
+                        })
+                        .expect("expected active .rb-dl-*.part staging file mid-stream");
+
+                    // 1. Concurrent write to staged payload stream MUST be denied!
+                    assert!(
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&part_path)
+                            .is_err(),
+                        "concurrent write to staged payload stream must fail with sharing violation"
+                    );
+
+                    // 2. Concurrent write to `:Zone.Identifier` ADS MUST be denied!
+                    let mut ads_os = part_path.as_os_str().to_os_string();
+                    ads_os.push(":Zone.Identifier");
+                    assert!(
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(PathBuf::from(ads_os))
+                            .is_err(),
+                        "concurrent write to staged Zone.Identifier ADS must fail with sharing violation"
+                    );
+                }
+                self.data.read(buf)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = ConcurrentTamperReader {
+            dir: tmp.path().to_path_buf(),
+            data: io::Cursor::new(b"windows-quarantined-payload".to_vec()),
+            checked: false,
+        };
+        let saved = save_quarantined_download(
+            tmp.path(),
+            "installer.exe",
+            "https://files.example/installer.exe?token=secret99",
+            reader,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(saved.os_marking, OsDownloadMarking::EnforcedQuarantine);
+        assert_eq!(
+            std::fs::read(&saved.path).unwrap(),
+            b"windows-quarantined-payload"
+        );
+        // Positively verify `:Zone.Identifier` ADS survived atomic handle rename!
+        let mut ads_os = saved.path.as_os_str().to_os_string();
+        ads_os.push(":Zone.Identifier");
+        let ads_content = std::fs::read_to_string(PathBuf::from(ads_os)).unwrap();
+        assert!(ads_content.contains("ZoneId=3"));
+        assert!(!ads_content.contains("secret99"));
     }
 }

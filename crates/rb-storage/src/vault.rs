@@ -442,6 +442,7 @@ pub(crate) mod win_file {
     pub(crate) const DELETE: u32 = 0x0001_0000;
     pub(crate) const FILE_SHARE_READ: u32 = 0x0000_0001;
     pub(crate) const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub(crate) const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     pub(crate) const CREATE_NEW: u32 = 1;
     pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -815,7 +816,7 @@ impl PinnedProfileDir {
                 if ent.is_null() {
                     break;
                 }
-                let cname_ptr = (*ent).d_name.as_ptr();
+                let cname_ptr = (&raw const (*ent).d_name).cast::<libc::c_char>();
                 let name_bytes = std::ffi::CStr::from_ptr(cname_ptr).to_bytes();
                 if let Ok(name_str) = std::str::from_utf8(name_bytes)
                     && name_str.starts_with(MASTER_KEY_TMP_PREFIX)

@@ -397,9 +397,9 @@ where
     // Handle-bound recovery path when `FileDispositionInfo` fails after publication:
     // 1. Truncate the open file handle to 0 bytes so zero untrusted payload bytes remain on disk.
     let trunc_res = file.set_len(0).and_then(|()| file.sync_all());
-    // 2. Evict the handle out of the published filename to a hidden aborted name.
+    // 2. Evict the handle out of the published filename to a fresh hidden aborted name (no-replace).
     let aborted_path = download_dir.join(format!(".rb-dl-aborted-{nonce_prefix}.part"));
-    let rename_res = win_file::rename_open_handle(file, &aborted_path, true);
+    let rename_res = win_file::rename_open_handle(file, &aborted_path, false);
     // 3. Retry disposal on the moved, zero-length handle.
     let retry_dispose = win_file::mark_delete_on_close(file);
     trunc_res?;
@@ -892,8 +892,8 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         // NTFS `(volume_serial, file_index)` and keeping `ads_guard` OPEN with `DELETE` access and
         // `FILE_SHARE_DELETE` only (denying all concurrent ADS reads/writes; NTFS requires
         // `FILE_SHARE_DELETE` while our primary `file` handle owns `DELETE`, so we additionally
-        // enforce `FileStandardInfo.DeletePending == 0` both before and after atomic rename and
-        // fail closed if any concurrent caller marks `:Zone.Identifier` for deletion!).
+        // perform point-in-time `FileStandardInfo.DeletePending == 0` checks both before and after
+        // atomic rename and fail closed if concurrent ADS deletion is detected).
         let mut ads_os = part_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(ads_os);
@@ -1434,9 +1434,11 @@ mod tests {
         )
         .unwrap();
 
-        // ADS `DeletePending` must have been revoked AND payload truncated to 0 bytes!
-        assert!(!win_file::is_delete_pending(&ads_f).unwrap());
+        // Recovery must have evicted `published.exe` BEFORE handle closure, truncated payload to
+        // 0 bytes, and marked the evicted file handle for deletion on close!
+        assert!(!published_path.exists());
         assert_eq!(file.metadata().unwrap().len(), 0);
+        assert!(win_file::is_delete_pending(&file).unwrap());
         drop(ads_f);
         drop(file);
 

@@ -362,6 +362,7 @@ impl PermissionDiff {
         for new_cs in &new_c.content_scripts {
             // Scoped per `new_cs` and storing only `old_idx` so auxiliary memory is strictly O(|old|).
             let mut reported_old_indices: BTreeSet<usize> = BTreeSet::new();
+            let mut reported_scope_fields = [false; 7];
             for m in &new_cs.matches {
                 let Some(old_indices) = old_by_match.get(m.as_str()) else {
                     added_content_script_matches.insert(m.clone());
@@ -386,44 +387,57 @@ impl PermissionDiff {
                 }
                 for &old_idx in old_indices {
                     let old_scope = &old_c.content_scripts[old_idx];
-                    if old_scope.all_frames != new_cs.all_frames {
+                    if !reported_scope_fields[0] && old_scope.all_frames != new_cs.all_frames {
+                        reported_scope_fields[0] = true;
                         content_script_scope_changes.insert(format!(
                             "all_frames: {} -> {}",
                             old_scope.all_frames, new_cs.all_frames
                         ));
                     }
-                    if old_scope.match_about_blank != new_cs.match_about_blank {
+                    if !reported_scope_fields[1]
+                        && old_scope.match_about_blank != new_cs.match_about_blank
+                    {
+                        reported_scope_fields[1] = true;
                         content_script_scope_changes.insert(format!(
                             "match_about_blank: {} -> {}",
                             old_scope.match_about_blank, new_cs.match_about_blank
                         ));
                     }
-                    if old_scope.match_origin_as_fallback != new_cs.match_origin_as_fallback {
+                    if !reported_scope_fields[2]
+                        && old_scope.match_origin_as_fallback != new_cs.match_origin_as_fallback
+                    {
+                        reported_scope_fields[2] = true;
                         content_script_scope_changes.insert(format!(
                             "match_origin_as_fallback: {} -> {}",
                             old_scope.match_origin_as_fallback, new_cs.match_origin_as_fallback
                         ));
                     }
-                    if old_scope.world != new_cs.world {
+                    if !reported_scope_fields[3] && old_scope.world != new_cs.world {
+                        reported_scope_fields[3] = true;
                         content_script_scope_changes.insert(format!(
                             "world: {} -> {}",
                             world_label(old_scope.world),
                             world_label(new_cs.world)
                         ));
                     }
-                    if old_scope.run_at != new_cs.run_at {
+                    if !reported_scope_fields[4] && old_scope.run_at != new_cs.run_at {
+                        reported_scope_fields[4] = true;
                         content_script_scope_changes.insert(format!(
                             "run_at: {:?} -> {:?}",
                             old_scope.run_at, new_cs.run_at
                         ));
                     }
-                    if old_scope.include_globs != new_cs.include_globs {
+                    if !reported_scope_fields[5] && old_scope.include_globs != new_cs.include_globs
+                    {
+                        reported_scope_fields[5] = true;
                         content_script_scope_changes.insert(format!(
                             "include_globs: {:?} -> {:?}",
                             old_scope.include_globs, new_cs.include_globs
                         ));
                     }
-                    if old_scope.exclude_globs != new_cs.exclude_globs {
+                    if !reported_scope_fields[6] && old_scope.exclude_globs != new_cs.exclude_globs
+                    {
+                        reported_scope_fields[6] = true;
                         content_script_scope_changes.insert(format!(
                             "exclude_globs: {:?} -> {:?}",
                             old_scope.exclude_globs, new_cs.exclude_globs
@@ -1665,6 +1679,43 @@ mod tests {
             parse_and_validate_manifest(tmp.path(), &ManifestPolicy::default()),
             Err(ManifestError::UnknownContentScriptField(field)) if field == "future_scope_flag"
         ));
+    }
+
+    #[test]
+    fn overlapping_content_scripts_have_linear_scope_diff_output() {
+        let old = ExtensionManifest {
+            manifest_version: 3,
+            name: "Ext".into(),
+            version: "1".into(),
+            key: None,
+            permissions: vec![],
+            optional_permissions: vec![],
+            host_permissions: vec![],
+            optional_host_permissions: vec![],
+            content_scripts: (0..50)
+                .map(|_| ContentScriptEntry {
+                    matches: vec!["https://example.com/*".into()],
+                    exclude_globs: vec!["*admin*".into()],
+                    ..Default::default()
+                })
+                .collect(),
+            externally_connectable: None,
+        };
+        let new = ExtensionManifest {
+            version: "2".into(),
+            content_scripts: (0..50)
+                .map(|_| ContentScriptEntry {
+                    matches: vec!["https://example.com/*".into()],
+                    all_frames: true,
+                    world: ContentScriptWorld::Main,
+                    ..Default::default()
+                })
+                .collect(),
+            ..old.clone()
+        };
+
+        let diff = PermissionDiff::between(&old, &new).unwrap();
+        assert!(diff.content_script_scope_changes.len() <= 7 * 50);
     }
 
     #[cfg(unix)]

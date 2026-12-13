@@ -267,19 +267,73 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let events = self.engine.drain();
         let changed = !events.is_empty();
         let mut persist = false;
+        let mut state_removed = false;
+        let mut errors = Vec::new();
+
+        // Apply every infallible close before processing operations that can fail.
+        for (id, event) in &events {
+            if matches!(event, Event::Closed) && self.session.shell_mut().close_tab(*id) {
+                state_removed = true;
+                persist = true;
+            }
+        }
+
         for (id, event) in events {
+            if matches!(event, Event::Closed) {
+                continue;
+            }
             if let Event::QueueOverflow = &event {
                 self.notice = Some("CEF event queue overflow; browser state may be stale".into());
-                if let Ok(open) = self.engine.list_open_tabs() {
-                    let stale: Vec<u64> = self
-                        .shell()
-                        .tabs()
-                        .iter()
-                        .filter(|tab| !open.contains(&tab.id))
-                        .map(|tab| tab.id)
-                        .collect();
-                    for id in stale {
-                        self.session.shell_mut().close_tab(id);
+                match self.engine.list_open_tabs() {
+                    Ok(open) => {
+                        let stale: Vec<u64> = self
+                            .shell()
+                            .tabs()
+                            .iter()
+                            .filter(|tab| !tab.is_suspended && !open.contains(&tab.id))
+                            .map(|tab| tab.id)
+                            .collect();
+                        for stale_id in stale {
+                            state_removed |= self.session.shell_mut().close_tab(stale_id);
+                            persist = true;
+                        }
+                        let awaiting_reset: Vec<u64> = self
+                            .shell()
+                            .tabs()
+                            .iter()
+                            .filter(|tab| {
+                                !tab.is_suspended
+                                    && tab.awaiting_safe_reset
+                                    && open.contains(&tab.id)
+                            })
+                            .map(|tab| tab.id)
+                            .collect();
+                        for reset_id in awaiting_reset {
+                            if let Err(err) = self.engine.send(reset_id, Command::Navigate(BLANK)) {
+                                errors.push(format!(
+                                    "tab {reset_id}: could not reissue safe reset: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "could not reconcile CEF tabs after overflow: {err}"
+                        ));
+                        let awaiting_reset: Vec<u64> = self
+                            .shell()
+                            .tabs()
+                            .iter()
+                            .filter(|tab| !tab.is_suspended && tab.awaiting_safe_reset)
+                            .map(|tab| tab.id)
+                            .collect();
+                        for reset_id in awaiting_reset {
+                            if let Err(err) = self.engine.send(reset_id, Command::Navigate(BLANK)) {
+                                errors.push(format!(
+                                    "tab {reset_id}: could not reissue safe reset: {err}"
+                                ));
+                            }
+                        }
                     }
                 }
                 continue;
@@ -291,9 +345,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 continue;
             }
             match event {
-                Event::Closed => {
-                    let _ = self.remove(id);
-                }
+                Event::Closed => unreachable!("closed events are handled in the first pass"),
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
                 Event::InvalidNavigation => {
                     tab.url = BLANK.into();
@@ -303,14 +355,22 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                     tab.can_go_back = false;
                     tab.can_go_forward = false;
                     self.notice = Some(crate::ui_state::BLOCKED.into());
-                    self.engine.send(id, Command::Navigate(BLANK))?;
+                    if let Err(err) = self.engine.send(id, Command::Navigate(BLANK)) {
+                        errors.push(format!(
+                            "tab {id}: could not reset blocked navigation: {err}"
+                        ));
+                    }
                     persist = true;
                 }
                 Event::QueueOverflow => {
                     self.notice =
                         Some("CEF event queue overflow; browser state may be stale".into())
                 }
-                Event::Download { name, source, file } => self.download(&name, &source, file)?,
+                Event::Download { name, source, file } => {
+                    if let Err(err) = self.download(&name, &source, file) {
+                        errors.push(format!("tab {id}: could not save download: {err}"));
+                    }
+                }
                 Event::Loading {
                     busy,
                     back,
@@ -337,7 +397,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                         tab.can_go_back = false;
                         tab.can_go_forward = false;
                         self.notice = Some(crate::ui_state::BLOCKED.into());
-                        self.engine.send(id, Command::Navigate(BLANK))?;
+                        if let Err(err) = self.engine.send(id, Command::Navigate(BLANK)) {
+                            errors
+                                .push(format!("tab {id}: could not reset invalid address: {err}"));
+                        }
                         persist = true;
                         continue;
                     };
@@ -347,15 +410,38 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                     }
                     if address != BLANK
                         && let Session::Human(rt) = &self.session
+                        && let Err(err) = rt.browsing_state().record_visit(&address, "")
                     {
-                        rt.browsing_state().record_visit(&address, "")?;
+                        errors.push(format!("tab {id}: could not record visit: {err}"));
                     }
                     persist = true;
                 }
             }
         }
-        if persist {
-            self.checkpoint()?;
+
+        if state_removed {
+            if self.shell().tabs().is_empty() {
+                let id = self.session.shell_mut().open_tab(BLANK, "New tab");
+                if let Err(err) = self.engine.send(id, Command::Open(BLANK)) {
+                    self.session.shell_mut().close_tab(id);
+                    let shell = self.session.shell_mut();
+                    let retry_id = shell.open_tab(BLANK, "Retry");
+                    let tab = shell.tab_mut(retry_id).unwrap();
+                    tab.is_suspended = true;
+                    tab.is_loading = false;
+                    errors.push(format!("could not open replacement tab: {err}"));
+                }
+            } else if let Err(err) = self.focus_active() {
+                errors.push(format!("could not focus active tab after close: {err}"));
+            }
+        }
+        if persist && let Err(err) = self.checkpoint() {
+            errors.push(format!("could not persist browser state: {err}"));
+        }
+        if !errors.is_empty() {
+            let message = errors.join("; ");
+            self.notice = Some(message.clone());
+            return Err(message.into());
         }
         Ok(changed)
     }
@@ -432,7 +518,11 @@ mod tests {
     use std::{collections::VecDeque, io};
 
     #[derive(Default)]
-    struct ScriptedEngine(VecDeque<(u64, Event)>);
+    struct ScriptedEngine {
+        events: VecDeque<(u64, Event)>,
+        open: Vec<u64>,
+        fail_navigate: bool,
+    }
 
     impl BrowserEngineAdapter for ScriptedEngine {
         fn start(&mut self, _: &PreparedCefLaunch) -> io::Result<()> {
@@ -440,14 +530,34 @@ mod tests {
         }
 
         fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
-            if let Command::Open(url) | Command::Navigate(url) = command {
-                self.0.push_back((tab, Event::Address(url.into())));
+            match command {
+                Command::Open(url) => {
+                    if !self.open.contains(&tab) {
+                        self.open.push(tab);
+                    }
+                    self.events.push_back((tab, Event::Address(url.into())));
+                }
+                Command::Navigate(url) => {
+                    if self.fail_navigate {
+                        return Err(io::Error::other("scripted navigation failure"));
+                    }
+                    self.events.push_back((tab, Event::Address(url.into())));
+                }
+                Command::Close => {
+                    self.open.retain(|open_tab| *open_tab != tab);
+                    self.events.push_back((tab, Event::Closed));
+                }
+                _ => {}
             }
             Ok(())
         }
 
         fn drain(&mut self) -> Vec<(u64, Event)> {
-            self.0.drain(..).collect()
+            self.events.drain(..).collect()
+        }
+
+        fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
+            Ok(self.open.clone())
         }
 
         fn shutdown(&mut self) -> io::Result<()> {
@@ -468,13 +578,104 @@ mod tests {
         app.navigate("https://example.com/previous").unwrap();
         let id = app.active().id;
         app.engine
-            .0
+            .events
             .push_back((id, Event::Address("javascript:alert(1)".into())));
 
         app.poll().unwrap();
 
         assert_eq!(app.active().url, BLANK);
         assert_eq!(app.notice.as_deref(), Some(crate::ui_state::BLOCKED));
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn overflow_reissues_a_pending_reset_until_blank_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let id = app.active().id;
+        app.engine.events.push_back((id, Event::InvalidNavigation));
+        app.engine.events.push_back((0, Event::QueueOverflow));
+
+        app.poll().unwrap();
+        assert!(app.active().awaiting_safe_reset);
+        app.poll().unwrap();
+        assert!(!app.active().awaiting_safe_reset);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn overflow_reconciliation_keeps_suspended_tabs_without_native_browsers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let suspended_id = app.session.shell_mut().open_tab(BLANK, "Suspended");
+        let suspended = app.session.shell_mut().tab_mut(suspended_id).unwrap();
+        suspended.is_suspended = true;
+        suspended.is_loading = false;
+        app.engine.events.push_back((0, Event::QueueOverflow));
+
+        app.poll().unwrap();
+
+        assert!(
+            app.shell()
+                .tabs()
+                .iter()
+                .any(|tab| tab.id == suspended_id && tab.is_suspended)
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn secondary_event_errors_do_not_drop_later_closed_events() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let first = app.active().id;
+        let second = app.open_tab("https://example.com/second").unwrap();
+        let third = app.open_tab("https://example.com/third").unwrap();
+        let download_file = root.path().join("partial");
+        std::fs::write(&download_file, b"download").unwrap();
+        app.engine.fail_navigate = true;
+        app.engine
+            .events
+            .push_back((first, Event::InvalidNavigation));
+        app.engine.events.push_back((
+            first,
+            Event::Download {
+                name: "../escape".into(),
+                source: "https://example.com/file".into(),
+                file: std::fs::File::open(download_file).unwrap(),
+            },
+        ));
+        app.engine.events.push_back((second, Event::Closed));
+        app.engine.events.push_back((third, Event::Closed));
+
+        let result = app.poll();
+
+        assert!(result.is_err());
+        assert!(
+            app.shell()
+                .tabs()
+                .iter()
+                .all(|tab| tab.id != second && tab.id != third)
+        );
+        assert!(app.shell().tabs().iter().any(|tab| tab.id == first));
         app.shutdown().unwrap();
     }
 }

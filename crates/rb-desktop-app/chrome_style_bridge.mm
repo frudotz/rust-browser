@@ -6,6 +6,7 @@
 #include "include/capi/cef_request_handler_capi.h"
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <vector>
 #include <cstdio>
@@ -22,9 +23,11 @@ struct Tab {
   cef_browser_view_t* view = nullptr;
   cef_window_t* window = nullptr;
   cef_browser_t* browser = nullptr;
+  bool pending_close_for_download = false;
 };
 std::map<uint64_t, Tab> tabs;
 std::map<int, cef_browser_t*> unassigned_browsers;
+std::map<int, cef_browser_t*> closing_browsers;
 uint64_t creating = 0;
 cef_client_t client;
 cef_display_handler_t display;
@@ -85,6 +88,30 @@ std::string take(cef_string_userfree_t str) {
   if (str) cef_string_userfree_free(str);
   return copy;
 }
+void discard_download(std::map<unsigned, ActiveDownload>::iterator it, bool remove_file = true) {
+  auto download = it->second;
+  staged_bytes = std::max<int64_t>(0, staged_bytes - download.received);
+  if (remove_file) std::remove(download.path.c_str());
+  if (download.callback) release(download.callback);
+  active_downloads.erase(it);
+}
+bool has_download_waiting_for_first_update(uint64_t tab) {
+  return std::any_of(active_downloads.begin(), active_downloads.end(),
+      [tab](const auto& entry) {
+        return entry.second.tab == tab && !entry.second.callback;
+      });
+}
+void maybe_close_pending_tab(uint64_t tab_id) {
+  auto it = tabs.find(tab_id);
+  if (it == tabs.end() || !it->second.pending_close_for_download ||
+      has_download_waiting_for_first_update(tab_id)) return;
+  it->second.pending_close_for_download = false;
+  auto* host = it->second.browser ? it->second.browser->get_host(it->second.browser) : nullptr;
+  if (host) {
+    host->close_browser(host, 1);
+    release(host);
+  }
+}
 void cancel_tab_downloads(uint64_t tab) {
   std::vector<unsigned> ids;
   for (const auto& [id, download] : active_downloads)
@@ -92,13 +119,23 @@ void cancel_tab_downloads(uint64_t tab) {
   for (auto id : ids) {
     auto it = active_downloads.find(id);
     if (it == active_downloads.end()) continue;
-    auto download = it->second;
-    if (download.callback) {
-      download.callback->cancel(download.callback);
-    } else {
-      it->second.cancel_requested = true;
+    it->second.cancel_requested = true;
+    if (!it->second.callback) continue;
+    it->second.callback->cancel(it->second.callback);
+    discard_download(it);
+  }
+}
+void cleanup_staging() {
+  if (staging.empty()) return;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(staging, ec), end; !ec && it != end; it.increment(ec)) {
+    std::filesystem::remove_all(it->path(), ec);
+    if (ec) {
+      fprintf(stderr, "Could not remove CEF download staging entry: %s\n", ec.message().c_str());
+      ec.clear();
     }
   }
+  if (ec) fprintf(stderr, "Could not enumerate CEF download staging: %s\n", ec.message().c_str());
 }
 struct Text {
   cef_string_t value{};
@@ -130,6 +167,20 @@ void init_handlers() {
       if (host) { host->close_browser(host, 1); release(host); }
     }
   };
+  life.do_close = [](auto*, cef_browser_t* b) {
+    auto id = lookup(b);
+    bool waiting_for_download = id && has_download_waiting_for_first_update(id);
+    if (waiting_for_download) {
+      auto tab = tabs.find(id);
+      if (tab != tabs.end()) {
+        tab->second.pending_close_for_download = true;
+        if (tab->second.window) tab->second.window->hide(tab->second.window);
+        cancel_tab_downloads(id);
+      }
+    }
+    release(b);
+    return int(waiting_for_download);
+  };
   life.on_before_close = [](auto*, cef_browser_t* b) {
     auto id = lookup(b);
     if (id) {
@@ -141,10 +192,17 @@ void init_handlers() {
       release(t.view);
       rb_event(id, 3, "", 0);
     } else {
-      auto it = unassigned_browsers.find(b->get_identifier(b));
-      if (it != unassigned_browsers.end()) {
-        release(it->second);
-        unassigned_browsers.erase(it);
+      auto browser_id = b->get_identifier(b);
+      auto unassigned = unassigned_browsers.find(browser_id);
+      if (unassigned != unassigned_browsers.end()) {
+        release(unassigned->second);
+        unassigned_browsers.erase(unassigned);
+      } else {
+        auto closing = closing_browsers.find(browser_id);
+        if (closing != closing_browsers.end()) {
+          release(closing->second);
+          closing_browsers.erase(closing);
+        }
       }
     }
     release(b);
@@ -237,33 +295,33 @@ void init_handlers() {
     auto it = active_downloads.find(id);
     if (it != active_downloads.end()) {
       auto& download = it->second;
-      auto received = std::max<int64_t>(0, item->get_received_bytes(item));
-      auto next_total = staged_bytes - download.received + received;
-      if (received > kDownloadLimit || next_total > kSessionStagingLimit) {
-        auto cancelled = download;
-        active_downloads.erase(it);
-        staged_bytes -= cancelled.received;
-        std::remove(cancelled.path.c_str());
+      auto owner_tab = download.tab;
+      if (download.cancel_requested) {
         cb->cancel(cb);
-        if (cancelled.callback) release(cancelled.callback);
+        discard_download(it);
+        maybe_close_pending_tab(owner_tab);
       } else {
-        if (!download.callback) {
-          cb->base.add_ref(&cb->base);
-          download.callback = cb;
-        }
-        if (download.cancel_requested) {
+        auto received = std::max<int64_t>(0, item->get_received_bytes(item));
+        auto next_total = staged_bytes - download.received + received;
+        if (received > kDownloadLimit || next_total > kSessionStagingLimit) {
           cb->cancel(cb);
-        }
-        staged_bytes = next_total;
-        download.received = received;
-        if (item->is_complete(item)) {
-          rb_download(download.tab, id, download.name.c_str(), download.source.c_str());
-        }
-        if (!item->is_in_progress(item)) {
-          if (!item->is_complete(item)) std::remove(download.path.c_str());
-          staged_bytes -= download.received;
-          if (download.callback) release(download.callback);
-          active_downloads.erase(it);
+          discard_download(it);
+          maybe_close_pending_tab(owner_tab);
+        } else {
+          if (!download.callback) {
+            cb->base.add_ref(&cb->base);
+            download.callback = cb;
+          }
+          staged_bytes = next_total;
+          download.received = received;
+          if (item->is_complete(item)) {
+            rb_download(download.tab, id, download.name.c_str(), download.source.c_str());
+          }
+          if (!item->is_in_progress(item)) {
+            bool complete = item->is_complete(item);
+            discard_download(it, !complete);
+            maybe_close_pending_tab(owner_tab);
+          }
         }
       }
     }
@@ -344,12 +402,13 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     release(created_window);
     creating = 0;
     if (!t.window || !t.browser || t.view->get_runtime_style(t.view) != CEF_RUNTIME_STYLE_CHROME) {
+      if (t.browser)
+        closing_browsers[t.browser->get_identifier(t.browser)] = t.browser;
       if (t.window) t.window->close(t.window);
       if (t.browser) {
         auto* host = t.browser->get_host(t.browser);
         if (host) { host->close_browser(host, 1); release(host); }
       }
-      release(t.browser);
       release(t.window);
       release(t.view);
       tabs.erase(id);
@@ -375,7 +434,19 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
         if (key != id && other.window) other.window->hide(other.window);
       t.window->show(t.window);
       break;
-    case 3: t.window->close(t.window); break;
+    case 3: {
+      t.window->hide(t.window);
+      bool waiting_for_download =
+          has_download_waiting_for_first_update(id);
+      if (waiting_for_download) t.pending_close_for_download = true;
+      cancel_tab_downloads(id);
+      if (waiting_for_download) {
+        maybe_close_pending_tab(id);
+      } else {
+        t.window->close(t.window);
+      }
+      break;
+    }
     case 4: b->go_back(b); break;
     case 5: b->go_forward(b); break;
     case 6: b->reload(b); break;
@@ -389,25 +460,46 @@ extern "C" int rb_shutdown() {
   if (stopped) return 1;
   [timer invalidate];
   timer = nil;
+  std::vector<unsigned> download_ids;
+  for (const auto& [id, _] : active_downloads) download_ids.push_back(id);
+  for (auto id : download_ids) {
+    auto it = active_downloads.find(id);
+    if (it == active_downloads.end()) continue;
+    if (it->second.callback) it->second.callback->cancel(it->second.callback);
+    discard_download(it);
+  }
+  staged_bytes = 0;
+  cleanup_staging();
+
   std::vector<uint64_t> ids;
   for (auto& [id,t] : tabs) ids.push_back(id);
-  for (auto& [browser_id,browser] : unassigned_browsers) {
+  std::vector<cef_browser_t*> detached_browsers;
+  for (const auto& [browser_id,browser] : unassigned_browsers)
+    detached_browsers.push_back(browser);
+  for (const auto& [browser_id,browser] : closing_browsers)
+    detached_browsers.push_back(browser);
+  for (auto* browser : detached_browsers) {
     auto* host = browser->get_host(browser);
     if (host) { host->close_browser(host, 1); release(host); }
   }
   for (auto id : ids) {
     auto* b = tabs.at(id).browser;
     if (!b) return 0;
+    tabs.at(id).pending_close_for_download = false;
     auto* host = b->get_host(b);
-    host->close_browser(host, 1);
-    release(host);
+    if (host) { host->close_browser(host, 1); release(host); }
   }
-  for (int i = 0; (!tabs.empty() || !unassigned_browsers.empty()) && i < 200; ++i) {
+  for (int i = 0; (!tabs.empty() || !unassigned_browsers.empty() ||
+                    !closing_browsers.empty()) && i < 200; ++i) {
     cef_do_message_loop_work();
     usleep(1000);
   }
-  if (!tabs.empty() || !unassigned_browsers.empty()) return 0;
+  if (!tabs.empty() || !unassigned_browsers.empty() || !closing_browsers.empty()) {
+    cleanup_staging();
+    return 0;
+  }
   cef_shutdown();
+  cleanup_staging();
   stopped = true;
   return 1;
 }

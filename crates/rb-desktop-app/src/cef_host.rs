@@ -52,7 +52,8 @@ const MAX_EVENT_TEXT_BYTES: usize = 4096;
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
 fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
     let update_kind = |event: &Event| match event {
-        Event::Address(_) => Some(0),
+        Event::Address(url) if url != "about:blank" => Some(0),
+        Event::Address(_) => None,
         Event::Title(_) => Some(1),
         Event::Loading { .. } => Some(2),
         _ => None,
@@ -138,6 +139,32 @@ mod tests {
         );
         assert!(matches!(drained.last(), Some((0, Event::QueueOverflow))));
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn native_event_queue_never_evicts_blank_reset_confirmation() {
+        let mut events = Vec::new();
+        let mut overflowed = false;
+        for index in 0..MAX_PENDING_EVENTS {
+            overflowed |= !enqueue_event(
+                &mut events,
+                index as u64 + 1,
+                Event::Title(index.to_string()),
+            );
+        }
+        overflowed |= !enqueue_event(&mut events, 1, Event::Address("about:blank".into()));
+        for index in 0..MAX_PENDING_EVENTS {
+            overflowed |= !enqueue_event(
+                &mut events,
+                index as u64 + 1,
+                Event::Title(format!("replacement-{index}")),
+            );
+        }
+
+        let drained = drain_events(&mut events, overflowed);
+        assert!(drained.iter().any(|(id, event)| {
+            *id == 1 && matches!(event, Event::Address(url) if url == "about:blank")
+        }));
     }
 }
 

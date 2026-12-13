@@ -16,6 +16,16 @@ PERMITTED = {
     "0BSD", "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "BSL-1.0", "CC0-1.0",
     "ISC", "MIT", "MIT-0", "MPL-2.0", "NCSA", "UNICODE-3.0", "UNLICENSE", "ZLIB",
 }
+KNOWN_SPDX_DISALLOWED = {
+    "GPL-2.0-ONLY", "GPL-2.0-OR-LATER", "GPL-3.0-ONLY", "GPL-3.0-OR-LATER",
+    "AGPL-3.0-ONLY", "AGPL-3.0-OR-LATER", "LGPL-2.1-ONLY", "LGPL-2.1-OR-LATER",
+    "LGPL-3.0-ONLY", "LGPL-3.0-OR-LATER", "CDDL-1.0", "EPL-1.0", "EPL-2.0",
+    "CC-BY-4.0", "OPENSSL",
+}
+KNOWN_SPDX_EXCEPTIONS = {
+    "APACHE-2.0", "CLASSPATH-EXCEPTION-2.0", "GCC-EXCEPTION-2.0",
+    "GCC-EXCEPTION-3.1", "LLVM-EXCEPTION", "LINUX-SYSCALL-NOTE",
+}
 PERMITTED_EXCEPTIONS = {"APACHE-2.0": {"LLVM-EXCEPTION"}}
 
 
@@ -102,6 +112,11 @@ def permitted_choice(expression):
                 identifier in {"UNKNOWN", "NONE", "NOASSERTION"}
                 or "LICENSEREF-" in identifier
                 or "DOCUMENTREF-" in identifier
+                or identifier not in PERMITTED | KNOWN_SPDX_DISALLOWED
+                or (
+                    node[2] is not None
+                    and node[2].upper() not in KNOWN_SPDX_EXCEPTIONS
+                )
             )
         return any(contains_unknown(term) for term in node[1])
 
@@ -133,9 +148,12 @@ def self_test():
         "(MIT OR Apache-2.0) AND NCSA": True,
         "Apache-2.0 OR GPL-2.0-only": True,
         "MIT OR GPL-3.0-only": True,
+        "MIT OR Apache-2.0 OR LGPL-2.1-or-later": True,
         "GPL-3.0-only OR AGPL-3.0-only": False,
         "FakeLicense-1.0": False,
         "FakeLicense-1.0 AND MIT": False,
+        "FakeLicense-1.0 OR MIT": False,
+        "MIT WITH Fake-Exception OR Apache-2.0": False,
         "MIT WITH Unknown-Exception": False,
         "Apache-2.0 WITH LLVM-exception": True,
         "(GPL-3.0-only OR AGPL-3.0-only)": False,

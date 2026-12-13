@@ -259,23 +259,35 @@ fn empty_baseline(manifest: &ExtensionManifest) -> ExtensionManifest {
     }
 }
 
-fn quarantine_unapproved_active(entries: &mut BTreeMap<String, InstalledExtension>) -> bool {
+fn quarantine_unapproved_active(
+    entries: &mut BTreeMap<String, InstalledExtension>,
+) -> Result<bool, RegistryError> {
     let mut migrated = false;
     for extension in entries.values_mut() {
         if matches!(extension.state, InstallState::Active)
             && extension.approved_digest.as_deref() != Some(extension.sha256_digest.as_str())
         {
+            let manifest = parse_and_validate_manifest(
+                &extension.dir,
+                &ManifestPolicy {
+                    allow_native_messaging: true,
+                    allow_broad_host_permissions: true,
+                    allow_debugger: true,
+                    allow_privileged_network_or_scripts: true,
+                },
+            )?;
+            extension.manifest = manifest.clone();
             extension.state =
                 InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
                     staged_digest: extension.sha256_digest.clone(),
-                    staged_manifest: extension.manifest.clone(),
+                    staged_manifest: manifest,
                     staged_dir: extension.dir.clone(),
                     diff: PermissionDiff::default(),
                 }));
             migrated = true;
         }
     }
-    migrated
+    Ok(migrated)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,7 +602,7 @@ impl ExtensionRegistry {
         let store_root = profile.data_dir().join("extensions_store");
         let store_root_id = ensure_non_symlink_store_root(&store_root)?;
         let mut entries = Self::load_entries_locked(&profile, &lockfile_path, &mac_key)?;
-        let migrated = quarantine_unapproved_active(&mut entries);
+        let migrated = quarantine_unapproved_active(&mut entries)?;
         let registry = Self {
             profile,
             lockfile_path,
@@ -1865,9 +1877,10 @@ mod tests {
         fs::create_dir_all(&ext_dir).unwrap();
         fs::write(
             ext_dir.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"Legacy","version":"1.0.0","permissions":["activeTab"]}"#,
+            r#"{"manifest_version":3,"name":"Legacy","version":"1.0.0","permissions":["activeTab"],"content_scripts":[{"matches":["https://example.com/*"],"js":["content.js"]}]}"#,
         )
         .unwrap();
+        fs::write(ext_dir.join("content.js"), "console.log('legacy');").unwrap();
         let digest = crate::manifest::compute_extension_digest(&ext_dir).unwrap();
 
         let mut v1_entries = BTreeMap::new();
@@ -1904,17 +1917,24 @@ mod tests {
         fs::write(&lock_path, serde_json::to_vec_pretty(&signed_v1).unwrap()).unwrap();
 
         // Opening an authenticated PR #3 v1 lockfile MUST succeed cleanly!
-        let reg = ExtensionRegistry::open(human, mac_key).unwrap();
+        let mut reg = ExtensionRegistry::open(human, mac_key).unwrap();
         assert_eq!(reg.entries().len(), 1);
         assert_eq!(
             reg.entries()["legacy-ext"].provenance,
             InstallProvenance::UnpackedLocal
         );
-        assert!(matches!(
-            reg.entries()["legacy-ext"].state,
-            InstallState::QuarantinedPendingHumanApproval(_)
-        ));
+        let approval_digest = match &reg.entries()["legacy-ext"].state {
+            InstallState::QuarantinedPendingHumanApproval(q) => {
+                assert_eq!(q.staged_manifest.content_scripts[0].js, ["content.js"]);
+                q.staged_digest.clone()
+            }
+            other => panic!("expected legacy extension quarantine, got {other:?}"),
+        };
         assert!(reg.verified_active_dirs().unwrap().is_empty());
+        let approved = reg
+            .approve_quarantined_update("legacy-ext", &approval_digest)
+            .unwrap();
+        assert_eq!(approved.state, InstallState::Active);
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
         assert_eq!(persisted["version"], LOCKFILE_VERSION);

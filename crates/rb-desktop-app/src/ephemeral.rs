@@ -35,8 +35,9 @@ impl EphemeralSessionDir {
     }
 
     pub(crate) fn close(mut self) -> io::Result<()> {
+        let result = self.dir.take().expect("live ephemeral directory").close();
         self.lease.take();
-        self.dir.take().expect("live ephemeral directory").close()
+        result
     }
 }
 

@@ -26,6 +26,8 @@ pub struct TabSummary {
     pub title: String,
     pub url: String,
     pub is_loading: bool,
+    #[serde(default)]
+    pub awaiting_safe_reset: bool,
     /// Explicitly suspended (gated from navigation) until selected by the user (e.g. Safe Mode).
     pub is_suspended: bool,
     pub can_go_back: bool,
@@ -280,6 +282,7 @@ impl CompanionShellState {
             title: title_s.clone(),
             url: url_s.clone(),
             is_loading: true,
+            awaiting_safe_reset: false,
             is_suspended: false,
             can_go_back: false,
             can_go_forward: false,
@@ -421,6 +424,7 @@ impl CompanionShellState {
                 title: persisted.title.clone(),
                 url: persisted.url.clone(),
                 is_loading: !lazy,
+                awaiting_safe_reset: false,
                 is_suspended: lazy,
                 can_go_back: false,
                 can_go_forward: false,

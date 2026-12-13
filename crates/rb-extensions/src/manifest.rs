@@ -1185,10 +1185,15 @@ pub(crate) fn stage_and_verify_copy_from_fd(
         ))
     })?;
     let digest = hex::encode(st.hasher.finalize());
-    let manifest: ExtensionManifest = serde_json::from_slice(&raw_manifest)?;
+    let manifest = parse_manifest_bytes(&raw_manifest)?;
     validate_manifest(&manifest, policy)?;
     fchmod_fd(dst_root_fd.as_raw_fd(), 0o500)?;
     Ok((manifest, digest))
+}
+
+fn parse_manifest_bytes(bytes: &[u8]) -> Result<ExtensionManifest, ManifestError> {
+    reject_unknown_content_script_fields(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Single-pass descriptor-relative copy + stream-hash + manifest validation into a pinned
@@ -1308,7 +1313,7 @@ pub(crate) fn stage_and_verify_copy_non_unix(
             "manifest.json missing from extension directory",
         ))
     })?;
-    let manifest: ExtensionManifest = serde_json::from_slice(&raw_manifest)?;
+    let manifest = parse_manifest_bytes(&raw_manifest)?;
     validate_manifest(&manifest, policy)?;
     Ok((manifest, digest))
 }

@@ -237,8 +237,12 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         self.control(Command::Navigate(&address))
     }
     pub fn control(&mut self, command: Command<'_>) -> Result<()> {
+        self.poll()?;
         if self.active().is_suspended {
             return Err("Select this suspended tab first".into());
+        }
+        if self.active().awaiting_safe_reset {
+            return Err("Tab is resetting after blocked navigation".into());
         }
         match command {
             Command::Navigate(url) => {
@@ -266,6 +270,18 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         for (id, event) in events {
             if let Event::QueueOverflow = &event {
                 self.notice = Some("CEF event queue overflow; browser state may be stale".into());
+                if let Ok(open) = self.engine.list_open_tabs() {
+                    let stale: Vec<u64> = self
+                        .shell()
+                        .tabs()
+                        .iter()
+                        .filter(|tab| !open.contains(&tab.id))
+                        .map(|tab| tab.id)
+                        .collect();
+                    for id in stale {
+                        self.session.shell_mut().close_tab(id);
+                    }
+                }
                 continue;
             }
             let Some(tab) = self.session.shell_mut().tab_mut(id) else {
@@ -275,10 +291,13 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 continue;
             }
             match event {
-                Event::Closed => self.remove(id)?,
+                Event::Closed => {
+                    let _ = self.remove(id);
+                }
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
                 Event::InvalidNavigation => {
                     tab.url = BLANK.into();
+                    tab.awaiting_safe_reset = true;
                     tab.title.clear();
                     tab.is_loading = false;
                     tab.can_go_back = false;
@@ -312,6 +331,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 Event::Address(url) => {
                     let Ok(address) = normalize_address(&url) else {
                         tab.url = BLANK.into();
+                        tab.awaiting_safe_reset = true;
                         tab.title.clear();
                         tab.is_loading = false;
                         tab.can_go_back = false;
@@ -322,6 +342,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                         continue;
                     };
                     tab.url = address.clone();
+                    if address == BLANK {
+                        tab.awaiting_safe_reset = false;
+                    }
                     if address != BLANK
                         && let Session::Human(rt) = &self.session
                     {

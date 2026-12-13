@@ -14,6 +14,7 @@ extern "C" int rb_allowed(const char* url);
 extern "C" void rb_download(uint64_t tab, unsigned id, const char* name, const char* url);
 
 extern "C" int rb_shutdown();
+extern "C" size_t rb_list_open_tabs(uint64_t* out, size_t capacity);
 
 namespace {
 struct Tab {
@@ -55,6 +56,7 @@ struct ActiveDownload {
   uint64_t tab = 0;
   std::string name, path, source;
   cef_download_item_callback_t* callback = nullptr;
+  bool cancel_requested = false;
   int64_t received = 0;
 };
 std::map<unsigned, ActiveDownload> active_downloads;
@@ -89,12 +91,10 @@ void cancel_tab_downloads(uint64_t tab) {
     auto it = active_downloads.find(id);
     if (it == active_downloads.end()) continue;
     auto download = it->second;
-    active_downloads.erase(it);
-    staged_bytes -= download.received;
-    std::remove(download.path.c_str());
     if (download.callback) {
       download.callback->cancel(download.callback);
-      release(download.callback);
+    } else {
+      it->second.cancel_requested = true;
     }
   }
 }
@@ -203,7 +203,7 @@ void init_handlers() {
     if (owner_tab && rb_allowed(source.c_str())) {
       auto path = staging + "/" + std::to_string(download_id);
       active_downloads[download_id] =
-          ActiveDownload{owner_tab, utf8(name), path, source, nullptr, 0};
+          ActiveDownload{owner_tab, utf8(name), path, source, nullptr, false, 0};
       Text target(path);
       cb->cont(cb, &target.value, 0);
     }
@@ -229,6 +229,9 @@ void init_handlers() {
         if (!download.callback) {
           cb->base.add_ref(&cb->base);
           download.callback = cb;
+        }
+        if (download.cancel_requested) {
+          cb->cancel(cb);
         }
         staged_bytes = next_total;
         download.received = received;
@@ -387,3 +390,12 @@ extern "C" int rb_shutdown() {
   return 1;
 }
 extern "C" int rb_terminating() { return terminating; }
+extern "C" size_t rb_list_open_tabs(uint64_t* out, size_t capacity) {
+  if (!out || capacity == 0) return tabs.size();
+  size_t written = 0;
+  for (const auto& [id, _] : tabs) {
+    if (written == capacity) break;
+    out[written++] = id;
+  }
+  return written;
+}

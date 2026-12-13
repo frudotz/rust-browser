@@ -12,6 +12,11 @@ IDENTIFIER = (
     r"(?:LicenseRef-[A-Za-z0-9.-]+|[A-Za-z0-9][A-Za-z0-9.+-]*)"
 )
 TOKEN = re.compile(rf"{IDENTIFIER}|[()]")
+PERMITTED = {
+    "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "BSL-1.0", "CC0-1.0",
+    "ISC", "MIT", "MPL-2.0", "UNICODE-3.0", "ZLIB",
+}
+PERMITTED_EXCEPTIONS = {"APACHE-2.0": {"LLVM-EXCEPTION"}}
 
 
 class ExpressionError(ValueError):
@@ -97,6 +102,8 @@ def permitted_choice(expression):
                 identifier in {"UNKNOWN", "NONE", "NOASSERTION"}
                 or "LICENSEREF-" in identifier
                 or "DOCUMENTREF-" in identifier
+                or identifier not in PERMITTED
+                or (node[2] is not None and node[2].upper() not in PERMITTED_EXCEPTIONS.get(identifier, set()))
             )
         return any(contains_unknown(term) for term in node[1])
 
@@ -121,12 +128,16 @@ def self_test():
     cases = {
         "MIT OR Apache-2.0": True,
         "MIT/Apache-2.0": True,
-        "MIT OR GPL-3.0-only": True,
+        "MIT OR GPL-3.0-only": False,
+        "GPL-3.0-only OR AGPL-3.0-only": False,
+        "FakeLicense-1.0": False,
+        "MIT WITH Unknown-Exception": False,
+        "Apache-2.0 WITH LLVM-exception": True,
         "(GPL-3.0-only OR AGPL-3.0-only)": False,
         "UNKNOWN": False,
         "UNKNOWN OR MIT": False,
         "MIT AND GPL-3.0-only": False,
-        "MIT WITH Classpath-exception-2.0": True,
+        "MIT WITH Classpath-exception-2.0": False,
         "MIT OR": False,
         "MIT:malformed": False,
     }

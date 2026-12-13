@@ -38,6 +38,9 @@ pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
     fn drain(&mut self) -> Vec<(u64, Event)>;
+    fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
+        Err(io::Error::other("authoritative tab listing unavailable"))
+    }
     fn shutdown(&mut self) -> io::Result<()>;
 }
 
@@ -197,6 +200,9 @@ impl BrowserEngineAdapter for MockEngineAdapter {
     fn drain(&mut self) -> Vec<(u64, Event)> {
         std::mem::take(&mut self.events)
     }
+    fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
+        Ok(self.history.keys().copied().collect())
+    }
     fn shutdown(&mut self) -> io::Result<()> {
         *self = Self::default();
         Ok(())
@@ -234,6 +240,7 @@ pub(crate) mod native {
         ) -> i32;
         fn rb_command(id: u64, op: i32, url: *const c_char) -> i32;
         fn rb_shutdown() -> i32;
+        fn rb_list_open_tabs(out: *mut u64, capacity: usize) -> usize;
     }
     // All C strings are borrowed from the bridge for the duration of a callback.
     unsafe fn text(ptr: *const c_char, max_bytes: usize) -> String {
@@ -391,6 +398,13 @@ pub(crate) mod native {
         fn drain(&mut self) -> Vec<(u64, Event)> {
             if unsafe { rb_terminating() } != 0 {
                 return Vec::new();
+            }
+            fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
+                let count = unsafe { rb_list_open_tabs(std::ptr::null_mut(), 0) };
+                let mut ids = vec![0; count];
+                let written = unsafe { rb_list_open_tabs(ids.as_mut_ptr(), ids.len()) };
+                ids.truncate(written);
+                Ok(ids)
             }
             let overflowed = EVENT_OVERFLOW.replace(false);
             EVENTS.with_borrow_mut(|events| drain_events(events, overflowed))

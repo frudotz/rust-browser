@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rb_cdp::CdpPipeTransport;
 use rb_core::crypto::SecretToken;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind, ProfileManager};
@@ -24,6 +25,14 @@ pub struct AgentWorkflowRequest {
     pub profile_path: Option<PathBuf>,
     #[serde(default)]
     pub previous_hash: Option<String>,
+    #[serde(default)]
+    pub cdp_pipe: Option<CdpPipeRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpPipeRequest {
+    pub transport: String,
+    pub endpoint: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +119,8 @@ pub enum AgentWorkflowError {
     ProfileFailed,
     #[error("ephemeral profile cleanup failed")]
     CleanupFailed,
+    #[error("CDP pipe exchange failed")]
+    CdpPipeFailed,
 }
 
 impl AgentWorkflowError {
@@ -123,6 +134,7 @@ impl AgentWorkflowError {
             Self::SandboxExecutionFailed => "sandbox_execution_failed",
             Self::ProfileFailed => "profile_failed",
             Self::CleanupFailed => "cleanup_failed",
+            Self::CdpPipeFailed => "cdp_pipe_failed",
         }
     }
 }
@@ -160,6 +172,7 @@ pub struct AgentWorkflowOrchestrator {
     worker_bin: Option<PathBuf>,
     net_policy: NetworkPolicy,
     policy: WorkflowPolicy,
+    runtime_root: PathBuf,
 }
 
 impl AgentWorkflowOrchestrator {
@@ -173,6 +186,7 @@ impl AgentWorkflowOrchestrator {
             worker_bin,
             net_policy: NetworkPolicy::default(),
             policy: WorkflowPolicy::default(),
+            runtime_root: runtime_root.as_ref().to_path_buf(),
         })
     }
 
@@ -187,6 +201,23 @@ impl AgentWorkflowOrchestrator {
             })
         {
             return Err(AgentWorkflowError::InvalidRequest);
+        }
+        let cdp_pipe = request.cdp_pipe.clone();
+        if let Some(cdp) = cdp_pipe.as_ref() {
+            if cdp.transport != "pipe" {
+                return Err(AgentWorkflowError::InvalidRequest);
+            }
+            let endpoint = Path::new(&cdp.endpoint);
+            if !endpoint.is_absolute()
+                || cdp.endpoint.to_ascii_lowercase().contains("://")
+                || cdp.endpoint.contains("remote-debugging-port")
+            {
+                return Err(AgentWorkflowError::InvalidRequest);
+            }
+            let cdp_root = self.runtime_root.join("cdp-pipes");
+            if !endpoint.starts_with(&cdp_root) {
+                return Err(AgentWorkflowError::InvalidRequest);
+            }
         }
         let target = self
             .net_policy
@@ -218,6 +249,23 @@ impl AgentWorkflowOrchestrator {
             .handle()
             .verify_directory_identity()
             .map_err(|_| AgentWorkflowError::ProfileFailed)?;
+        let mut cdp_mode = CdpMode::Tier0Only;
+        if let Some(cdp) = cdp_pipe.as_ref() {
+            #[cfg(unix)]
+            {
+                let mut transport = CdpPipeTransport::connect_ipc(&cdp.endpoint)
+                    .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
+                transport
+                    .inspect_and_navigate(&fetch_url)
+                    .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
+                cdp_mode = CdpMode::Pipe;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = cdp;
+                return Err(AgentWorkflowError::CdpPipeFailed);
+            }
+        }
         audit_events.push(WorkflowAuditEvent {
             stage: WorkflowAuditStage::ProfileCreated,
             allowed: true,
@@ -314,7 +362,7 @@ impl AgentWorkflowOrchestrator {
                 sanitized_reader_bytes,
                 compression_ratio,
             },
-            cdp_mode: self.policy.cdp_mode,
+            cdp_mode,
             profile_cleanup_completed: true,
             audit_events,
         })

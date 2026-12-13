@@ -160,6 +160,7 @@ fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() 
             profile_kind: rb_core::profile::ProfileKind::Ephemeral,
             profile_path: None,
             previous_hash: None,
+            cdp_pipe: None,
         });
     assert!(matches!(
         oversized_request,
@@ -218,4 +219,114 @@ fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() 
     );
     let serialized_audit = serde_json::to_string(&*audit).unwrap();
     assert!(!serialized_audit.contains(&token_string));
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_runs_typed_cdp_pipe_exchange_and_rejects_tcp_cdp() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cdp_root = tmp.path().join("cdp-pipes");
+    std::fs::create_dir_all(&cdp_root).unwrap();
+    let endpoint = cdp_root.join("mock-cdp.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    let target_url = "https://example.com/cdp-page";
+
+    let responder = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut frame = Vec::new();
+            if reader.read_until(0, &mut frame).unwrap() == 0 {
+                break;
+            }
+            if frame.last() == Some(&0) {
+                frame.pop();
+            }
+            let request: Value = serde_json::from_slice(&frame).unwrap();
+            let id = request["id"].as_u64().unwrap();
+            let method = request["method"].as_str().unwrap();
+            let result = match method {
+                "Target.getTargets" => json!({
+                    "targetInfos": [{ "type": "page", "targetId": "page-1" }]
+                }),
+                "Target.attachToTarget" => json!({ "sessionId": "page-session-1" }),
+                "Page.navigate" => json!({ "frameId": "frame-1" }),
+                "Runtime.evaluate" => json!({
+                    "result": { "type": "string", "value": target_url }
+                }),
+                other => panic!("unexpected CDP method: {other}"),
+            };
+            let response = serde_json::to_vec(&json!({ "id": id, "result": result })).unwrap();
+            stream.write_all(&response).unwrap();
+            stream.write_all(&[0]).unwrap();
+            stream.flush().unwrap();
+            if method == "Runtime.evaluate" {
+                break;
+            }
+        }
+    });
+
+    let token = SecretToken::generate().unwrap();
+    let token_string = token.as_str().to_string();
+    let auth = AuthContext::new(token, [Capability::WorkflowRun]);
+    let state = Arc::new(
+        DaemonState::new(
+            auth,
+            tmp.path().join("profiles"),
+            Some(worker_binary_path()),
+        )
+        .unwrap(),
+    );
+
+    let socket = tmp.path().join("runtime").join("daemon.sock");
+    let bound = bind_private_unix_socket(&socket).unwrap();
+    let server_state = Arc::clone(&state);
+    let server = thread::spawn(move || bind_and_serve_unix_socket(bound, server_state, Some(1)));
+    let mut client = DaemonClient::connect(&socket, token_string).unwrap();
+
+    let workflow = response(
+        &mut client,
+        Capability::WorkflowRun,
+        "workflow.run",
+        json!({
+            "target_url": target_url,
+            "html":"<html><body><h1>Pipe fixture</h1></body></html>",
+            "profile_kind":"Ephemeral",
+            "cdp_pipe":{
+                "transport":"pipe",
+                "endpoint":endpoint.to_string_lossy()
+            }
+        }),
+    );
+    assert_eq!(workflow["cdp_mode"], "pipe");
+
+    for endpoint in [
+        "tcp://127.0.0.1:9222",
+        "--remote-debugging-port=9222",
+        "http://127.0.0.1:9222",
+    ] {
+        let rejected = client
+            .call(
+                Capability::WorkflowRun,
+                "workflow.run",
+                json!({
+                    "target_url": target_url,
+                    "html":"<p>no</p>",
+                    "profile_kind":"Ephemeral",
+                    "cdp_pipe":{
+                        "transport":"pipe",
+                        "endpoint":endpoint
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(!rejected.ok, "TCP CDP endpoint was accepted: {endpoint}");
+    }
+
+    drop(client);
+    responder.join().unwrap();
+    server.join().unwrap().unwrap();
 }

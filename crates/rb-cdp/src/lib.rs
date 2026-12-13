@@ -35,6 +35,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::path::Path;
@@ -53,6 +55,7 @@ use rb_governor::{SignalState, TabLiveProbe};
 use rb_net_proxy::ProxyConfig;
 use rb_net_proxy::filter::ContentFilter;
 use rb_net_proxy::{LocalEnforcementProxy, ProxyError, ProxyStats};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use url::Host;
@@ -82,6 +85,153 @@ pub enum CdpError {
     Protocol(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpPipeFrame {
+    pub id: u64,
+    pub method: String,
+    pub params: Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpPipeResponse {
+    pub id: u64,
+    #[serde(default)]
+    pub result: Value,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+/// A strictly IPC/pipe-backed CDP transport. This type has no TCP constructor or endpoint.
+#[cfg(unix)]
+pub struct CdpPipeTransport {
+    stream: UnixStream,
+    next_id: u64,
+}
+
+#[cfg(unix)]
+impl CdpPipeTransport {
+    pub fn connect_ipc(endpoint: &str) -> Result<Self, CdpError> {
+        let lower = endpoint.to_ascii_lowercase();
+        if lower.contains("remote-debugging-port")
+            || lower.contains("://")
+            || lower.starts_with("tcp:")
+            || lower.starts_with("http:")
+            || lower.starts_with("https:")
+        {
+            return Err(CdpError::Protocol(
+                "TCP CDP endpoints and remote-debugging-port are forbidden".into(),
+            ));
+        }
+        let stream = UnixStream::connect(endpoint)
+            .map_err(|e| CdpError::Protocol(format!("CDP IPC connect failed: {e}")))?;
+        Ok(Self { stream, next_id: 1 })
+    }
+
+    pub fn from_stream(stream: UnixStream) -> Self {
+        Self { stream, next_id: 1 }
+    }
+
+    pub fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let frame = CdpPipeFrame {
+            id,
+            method: method.to_string(),
+            params,
+            session_id: session_id.map(str::to_string),
+        };
+        let mut wire = serde_json::to_vec(&frame).map_err(|e| CdpError::Protocol(e.to_string()))?;
+        if wire.len() > MAX_CDP_MSG_BYTES {
+            return Err(CdpError::MessageTooLarge);
+        }
+        wire.push(0);
+        self.stream
+            .write_all(&wire)
+            .and_then(|_| self.stream.flush())?;
+
+        let mut reader = BufReader::new(&self.stream);
+        loop {
+            let mut buf = Vec::new();
+            let n = reader
+                .by_ref()
+                .take((MAX_CDP_MSG_BYTES + 1) as u64)
+                .read_until(0, &mut buf)?;
+            if n == 0 {
+                return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
+            }
+            if buf.len() > MAX_CDP_MSG_BYTES {
+                return Err(CdpError::MessageTooLarge);
+            }
+            if buf.last() == Some(&0) {
+                buf.pop();
+            }
+            let val: Value =
+                serde_json::from_slice(&buf).map_err(|e| CdpError::Protocol(e.to_string()))?;
+            if val.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = val.get("error") {
+                return Err(CdpError::Protocol(error.to_string()));
+            }
+            return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    pub fn inspect_and_navigate(&mut self, target_url: &str) -> Result<Value, CdpError> {
+        let targets = self.exchange("Target.getTargets", json!({}), None)?;
+        let page_id = targets["targetInfos"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["type"] == "page")
+                    .and_then(|item| item["targetId"].as_str())
+            })
+            .ok_or_else(|| CdpError::Protocol("no CDP page target".into()))?;
+        let attached = self.exchange(
+            "Target.attachToTarget",
+            json!({ "targetId": page_id, "flatten": true }),
+            None,
+        )?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("missing CDP sessionId".into()))?;
+        let navigation = self.exchange(
+            "Page.navigate",
+            json!({ "url": target_url }),
+            Some(session_id),
+        )?;
+        if navigation.get("frameId").is_none() {
+            return Err(CdpError::Protocol(
+                "Page.navigate response did not verify a frameId".into(),
+            ));
+        }
+        let dom = self.exchange(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.location.href",
+                "returnByValue": true
+            }),
+            Some(session_id),
+        )?;
+        if dom["result"]["value"].as_str().is_none() {
+            return Err(CdpError::Protocol(
+                "Runtime.evaluate response did not verify DOM location".into(),
+            ));
+        }
+        Ok(dom)
+    }
 }
 
 pub struct CdpLaunchConfig {

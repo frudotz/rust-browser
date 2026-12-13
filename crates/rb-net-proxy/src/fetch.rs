@@ -212,6 +212,28 @@ pub fn fetch_html_via_proxy(
 }
 
 #[cfg(test)]
+pub fn fetch_html_via_test_fixture(
+    raw_url: &str,
+    net_policy: &NetworkPolicy,
+    fixture_html: &str,
+) -> Result<String, FetchError> {
+    if net_policy.allow_loopback_for_tests || net_policy.allow_http {
+        return Err(FetchError::PolicyRejected);
+    }
+    let url = net_policy
+        .validate_url_syntax(raw_url)
+        .map_err(|_| FetchError::PolicyRejected)?;
+    if url.scheme() != "https" {
+        return Err(FetchError::PolicyRejected);
+    }
+    let bytes = fixture_html.as_bytes();
+    if bytes.len() > MAX_AGENT_FETCH_BYTES {
+        return Err(FetchError::TooLarge);
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| FetchError::InvalidUtf8)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -252,5 +274,34 @@ mod tests {
             ),
             Err(FetchError::PolicyRejected)
         ));
+    }
+
+    #[test]
+    fn controlled_fixture_fetch_is_bounded_and_stays_fail_closed() {
+        let policy = NetworkPolicy::default();
+        let html = "<html><body><h1>Fixture</h1></body></html>";
+        assert_eq!(
+            fetch_html_via_test_fixture("https://example.com/fixture", &policy, html).unwrap(),
+            html
+        );
+        assert!(matches!(
+            fetch_html_via_test_fixture(
+                "https://example.com/fixture",
+                &policy,
+                &"x".repeat(MAX_AGENT_FETCH_BYTES + 1),
+            ),
+            Err(FetchError::TooLarge)
+        ));
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1/",
+            "https://127.0.0.1/",
+            "file:///etc/passwd",
+        ] {
+            assert!(matches!(
+                fetch_html_via_test_fixture(url, &policy, html),
+                Err(FetchError::PolicyRejected)
+            ));
+        }
     }
 }

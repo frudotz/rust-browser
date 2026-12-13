@@ -7,6 +7,7 @@ description = "Authenticated capability-scoped Agent Daemon supervising sandboxe
 
 [dependencies]
 parking_lot.workspace = true
+rb-cdp.workspace = true
 rb-core.workspace = true
 rb-governor.workspace = true
 rb-mcp-server.workspace = true

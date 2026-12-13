@@ -112,14 +112,20 @@ impl Companion {
                     app.approve_extension(id, digest)?;
                     self.message = "Approved for next launch".into();
                 }
-                Action::Reject(id) => app.reject_extension(id)?,
+                Action::Reject(id) => {
+                    app.reject_extension(id)?;
+                    if !app.launch().plan.verified_extension_dirs.is_empty() {
+                        self.restart.replace(Some(ProfileKind::Human));
+                        cx.quit();
+                    }
+                }
                 Action::Revoke(id) => {
                     app.revoke_extension(id)?;
                     self.restart.replace(Some(ProfileKind::Human));
                     cx.quit();
                 }
                 Action::Preview(i) => self.message = app.downloads.open(*i)?,
-                Action::Reveal(i) => self.message = app.downloads.reveal(*i)?.display().to_string(),
+                Action::Reveal(i) => cx.reveal_path(&app.downloads.reveal(*i)?),
                 Action::Clear => app.downloads.clear(),
                 Action::Quit => cx.quit(),
             }
@@ -322,8 +328,15 @@ impl Render for Companion {
                 page = page
                     .child(format!("Added capabilities {:?}", e.additions))
                     .child(format!("SHA-256 {}", e.digest));
-                let mut decisions =
-                    row().child(button("Reject".into(), Action::Reject(id.clone())));
+                let mut decisions = row().child(button(
+                    if app.launch().plan.verified_extension_dirs.is_empty() {
+                        "Reject"
+                    } else {
+                        "Reject and restart"
+                    }
+                    .into(),
+                    Action::Reject(id.clone()),
+                ));
                 if !app.safe_mode() {
                     decisions = decisions.child(button(
                         "Approve this version".into(),
@@ -340,7 +353,7 @@ impl Render for Companion {
             page = page.child(d.localized_status).child(
                 row()
                     .child(button("Open as text".into(), Action::Preview(i)))
-                    .child(button("Reveal path".into(), Action::Reveal(i))),
+                    .child(button("Show in Finder".into(), Action::Reveal(i))),
             );
         }
         page.child(button("Clear download list".into(), Action::Clear))

@@ -243,3 +243,63 @@ fn cli_smoke_is_isolated_and_structured() {
     assert_eq!(summary["safe_mode_recovered"], true);
     assert_eq!(summary["ok"], true);
 }
+
+#[test]
+fn repl_switches_sessions_and_resumes_after_explicit_safe_mode() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempdir().unwrap();
+    let mut child = Process::new(env!("CARGO_BIN_EXE_rb-desktop-app"))
+        .args(["--interactive-repl", "--profile-root"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"go https://example.org/\nephemeral\nhuman\nsafe\nresume\nquit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .skip(1)
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows[2]["profile"], "Ephemeral");
+    assert_eq!(rows[2]["tabs"][0]["url"], BLANK);
+    assert_eq!(rows[3]["tabs"][0]["url"], "https://example.org/");
+    assert_eq!(rows[4]["tabs"][0]["is_suspended"], true);
+    assert_eq!(rows[5]["safe_mode"], false);
+    boot(&dir).shutdown().unwrap();
+}
+
+#[test]
+fn escalation_and_stale_approval_are_bound_to_the_reviewed_candidate() {
+    let dir = tempdir().unwrap();
+    let mut app = boot(&dir);
+    let src = candidate();
+    app.stage_extension("example", src.path()).unwrap();
+    let digest = app.extensions()[0].digest.to_string();
+    app.approve_extension("example", &digest).unwrap();
+    fs::write(src.path().join("manifest.json"),r#"{"manifest_version":3,"name":"Example","version":"2","permissions":["storage","tabs"],"host_permissions":["https://example.org/*","https://other.example/*"]}"#).unwrap();
+    app.stage_extension("example", src.path()).unwrap();
+    let row = &app.extensions()[0];
+    assert_eq!(
+        row.additions,
+        ["permission:tabs", "host:https://other.example/*"]
+    );
+    assert!(app.approve_extension("example", &digest).is_err());
+    app.shutdown().unwrap();
+    let app = boot(&dir);
+    assert!(app.launch().plan.verified_extension_dirs.is_empty());
+    app.shutdown().unwrap();
+}

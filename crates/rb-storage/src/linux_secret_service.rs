@@ -92,9 +92,9 @@ impl LinuxSecretServiceKeyProvider {
             return parse_unix_dbus_address(explicit);
         }
         if let Ok(env_addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            && !env_addr.trim().is_empty()
+            && !env_addr.is_empty()
         {
-            return parse_unix_dbus_address(env_addr.trim());
+            return parse_unix_dbus_address(&env_addr);
         }
         // Standard Freedesktop fallback when `DBUS_SESSION_BUS_ADDRESS` is unset: `$XDG_RUNTIME_DIR/bus`.
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -426,21 +426,113 @@ fn connect_verified_unix_socket(
     Ok(stream)
 }
 
-fn read_crlf_line_bounded(stream: &mut UnixStream, max_len: usize) -> Result<String, VaultError> {
+fn read_exact_before(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    err_tag: &'static str,
+) -> Result<(), VaultError> {
+    while !buf.is_empty() {
+        let rem = remaining_timeout(deadline)?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(VaultError::OsKeychainUnavailable(err_tag)),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(VaultError::OsKeychainUnavailable(
+                    "linux_dbus_deadline_exceeded",
+                ));
+            }
+            Err(_) => return Err(VaultError::OsKeychainUnavailable(err_tag)),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_before(
+    stream: &mut UnixStream,
+    mut buf: &[u8],
+    deadline: Instant,
+    err_tag: &'static str,
+) -> Result<(), VaultError> {
+    while !buf.is_empty() {
+        let rem = remaining_timeout(deadline)?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+        match stream.write(buf) {
+            Ok(0) => return Err(VaultError::OsKeychainUnavailable(err_tag)),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(VaultError::OsKeychainUnavailable(
+                    "linux_dbus_deadline_exceeded",
+                ));
+            }
+            Err(_) => return Err(VaultError::OsKeychainUnavailable(err_tag)),
+        }
+    }
+    let rem = remaining_timeout(deadline)?;
+    stream
+        .set_write_timeout(Some(rem))
+        .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+    stream
+        .flush()
+        .map_err(|_| VaultError::OsKeychainUnavailable(err_tag))
+}
+
+fn read_crlf_line_bounded(
+    stream: &mut UnixStream,
+    max_len: usize,
+    deadline: Instant,
+) -> Result<String, VaultError> {
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     while buf.len() < max_len {
-        let n = stream
-            .read(&mut byte)
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_auth_io_failed"))?;
-        if n == 0 {
-            return Err(VaultError::OsKeychainUnavailable("linux_dbus_auth_eof"));
-        }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n") {
-            buf.truncate(buf.len() - 2);
-            return String::from_utf8(buf)
-                .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_auth_non_utf8"));
+        let rem = remaining_timeout(deadline)?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+        match stream.read(&mut byte) {
+            Ok(0) => return Err(VaultError::OsKeychainUnavailable("linux_dbus_auth_eof")),
+            Ok(_) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return String::from_utf8(buf).map_err(|_| {
+                        VaultError::OsKeychainUnavailable("linux_dbus_auth_non_utf8")
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(VaultError::OsKeychainUnavailable(
+                    "linux_dbus_deadline_exceeded",
+                ));
+            }
+            Err(_) => {
+                return Err(VaultError::OsKeychainUnavailable(
+                    "linux_dbus_auth_io_failed",
+                ));
+            }
         }
     }
     Err(VaultError::OsKeychainUnavailable(
@@ -480,19 +572,25 @@ impl Drop for SecretServiceClient {
 
 impl SecretServiceClient {
     fn connect(addr: &UnixBusAddress) -> Result<Self, VaultError> {
-        let deadline = Instant::now() + DBUS_OPERATION_DEADLINE;
+        Self::connect_with_timeout(addr, DBUS_OPERATION_DEADLINE)
+    }
+
+    fn connect_with_timeout(addr: &UnixBusAddress, timeout: Duration) -> Result<Self, VaultError> {
+        let deadline = Instant::now() + timeout;
         let mut stream = connect_verified_unix_socket(addr, deadline)?;
 
         // D-Bus SASL EXTERNAL authentication with hex-encoded decimal effective UID.
         let uid_str = unsafe { libc::geteuid() }.to_string();
         let uid_hex = hex::encode(uid_str.as_bytes());
         let auth_cmd = format!("\0AUTH EXTERNAL {uid_hex}\r\n");
-        stream
-            .write_all(auth_cmd.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_auth_write_failed"))?;
+        write_all_before(
+            &mut stream,
+            auth_cmd.as_bytes(),
+            deadline,
+            "linux_dbus_auth_write_failed",
+        )?;
 
-        let resp = read_crlf_line_bounded(&mut stream, 1024)?;
+        let resp = read_crlf_line_bounded(&mut stream, 1024, deadline)?;
         // Per D-Bus SASL specification, `OK <guid>` carries a 16-byte (32 ASCII hex digit) GUID.
         let Some(guid) = resp.strip_prefix("OK ") else {
             return Err(VaultError::OsKeychainUnavailable(
@@ -505,10 +603,12 @@ impl SecretServiceClient {
             ));
         }
 
-        stream
-            .write_all(b"BEGIN\r\n")
-            .and_then(|_| stream.flush())
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_begin_failed"))?;
+        write_all_before(
+            &mut stream,
+            b"BEGIN\r\n",
+            deadline,
+            "linux_dbus_begin_failed",
+        )?;
 
         let mut client = Self {
             stream,
@@ -522,17 +622,6 @@ impl SecretServiceClient {
         Ok(client)
     }
 
-    fn refresh_timeouts(&mut self) -> Result<(), VaultError> {
-        let rem = remaining_timeout(self.deadline)?;
-        self.stream
-            .set_read_timeout(Some(rem))
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
-        self.stream
-            .set_write_timeout(Some(rem))
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
-        Ok(())
-    }
-
     fn alloc_serial(&mut self) -> u32 {
         let s = self.next_serial;
         self.next_serial = self.next_serial.saturating_add(1).max(1);
@@ -540,11 +629,13 @@ impl SecretServiceClient {
     }
 
     fn read_message(&mut self) -> Result<DbusMessage, VaultError> {
-        self.refresh_timeouts()?;
         let mut prefix = [0u8; 16];
-        self.stream
-            .read_exact(&mut prefix)
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_read_failed"))?;
+        read_exact_before(
+            &mut self.stream,
+            &mut prefix,
+            self.deadline,
+            "linux_dbus_read_failed",
+        )?;
         let (_, _, _, body_len, fields_len) = parse_message_header_prefix(&prefix)?;
         if fields_len > DBUS_MAX_FIELDS_BYTES || (body_len as usize) > DBUS_MAX_BODY_BYTES {
             return Err(VaultError::IntegrityCheckFailed);
@@ -556,16 +647,22 @@ impl SecretServiceClient {
         let mut header_bytes = vec![0u8; header_total];
         header_bytes[..16].copy_from_slice(&prefix);
         if header_total > 16 {
-            self.stream
-                .read_exact(&mut header_bytes[16..])
-                .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_read_header_failed"))?;
+            read_exact_before(
+                &mut self.stream,
+                &mut header_bytes[16..],
+                self.deadline,
+                "linux_dbus_read_header_failed",
+            )?;
         }
 
         let mut body = Zeroizing::new(vec![0u8; body_len as usize]);
         if !body.is_empty() {
-            self.stream
-                .read_exact(&mut body)
-                .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_read_body_failed"))?;
+            read_exact_before(
+                &mut self.stream,
+                &mut body,
+                self.deadline,
+                "linux_dbus_read_body_failed",
+            )?;
         }
         decode_dbus_message(&header_bytes, body)
     }
@@ -581,7 +678,6 @@ impl SecretServiceClient {
         body: &[u8],
         expected_reply_sig: &str,
     ) -> Result<DbusMessage, VaultError> {
-        self.refresh_timeouts()?;
         let serial = self.alloc_serial();
         let frame = encode_method_call(
             serial,
@@ -592,10 +688,12 @@ impl SecretServiceClient {
             signature,
             body,
         )?;
-        self.stream
-            .write_all(&frame)
-            .and_then(|_| self.stream.flush())
-            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_write_failed"))?;
+        write_all_before(
+            &mut self.stream,
+            &frame,
+            self.deadline,
+            "linux_dbus_write_failed",
+        )?;
         drop(frame);
 
         for _ in 0..=MAX_SKIPPED_SIGNALS {
@@ -967,12 +1065,13 @@ mod tests {
                 if stream.read_exact(&mut nul).is_err() || nul[0] != 0 {
                     continue;
                 }
-                let Ok(auth_line) = read_crlf_line_bounded(&mut stream, 512) else {
+                let test_deadline = Instant::now() + Duration::from_secs(5);
+                let Ok(auth_line) = read_crlf_line_bounded(&mut stream, 512, test_deadline) else {
                     continue;
                 };
                 assert!(auth_line.starts_with("AUTH EXTERNAL "));
                 let _ = stream.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
-                let Ok(begin_line) = read_crlf_line_bounded(&mut stream, 128) else {
+                let Ok(begin_line) = read_crlf_line_bounded(&mut stream, 128, test_deadline) else {
                     continue;
                 };
                 assert_eq!(begin_line, "BEGIN");
@@ -1308,5 +1407,41 @@ mod tests {
         let _ = UnixStream::connect(&sock_path);
         srv.join().unwrap();
         assert!(state.lock().unwrap().closed_sessions >= 8);
+    }
+
+    #[test]
+    fn slow_drip_peer_hits_absolute_operation_deadline_during_partial_io() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("slow-drip.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind slow-drip socket");
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut drain = [0u8; 64];
+                let _ = stream.read(&mut drain);
+                // Drip 1 byte every 60ms (never completing a CRLF within the 250ms absolute deadline).
+                for &b in b"OK 0123456789abcdef0123456789abcdef\r\n" {
+                    thread::sleep(Duration::from_millis(60));
+                    if stream.write_all(&[b]).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let addr = UnixBusAddress::Path(sock_path.to_string_lossy().into_owned());
+        let start = Instant::now();
+        let res = SecretServiceClient::connect_with_timeout(&addr, Duration::from_millis(250));
+        let elapsed = start.elapsed();
+        assert!(matches!(
+            res,
+            Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_deadline_exceeded"
+            ))
+        ));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "slow-drip peer stretched past absolute deadline ({elapsed:?})"
+        );
+        let _ = srv.join();
     }
 }

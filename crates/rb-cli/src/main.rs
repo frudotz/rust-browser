@@ -368,26 +368,44 @@ fn main() {
                 eprintln!("error: unexpected extra arguments for storage-status");
                 std::process::exit(2);
             }
-            let res = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-                let mgr = ProfileManager::new(PathBuf::from(profiles_root))?;
-                let profile = mgr.open_or_create(ProfileKind::Human, profile_name)?;
-                let vault = CredentialVault::open(profile.clone(), &ProfileKeyFileProvider)?;
-                let store = BrowsingStateStore::open(profile, &ProfileKeyFileProvider)?;
-                let creds = vault.list_metadata()?;
-                let snap = store.snapshot()?;
+            // Genuinely read-only inspection: never creates directories, keys, or lockfiles,
+            // and only prints stable redacted error categories on failure (M8, m6).
+            let res: Result<serde_json::Value, &'static str> = (|| {
+                let profile_opt = ProfileManager::open_existing_readonly(
+                    PathBuf::from(profiles_root),
+                    ProfileKind::Human,
+                    profile_name,
+                )
+                .map_err(|_| "profile_boundary_violation")?;
+                let Some(profile) = profile_opt else {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "profile_exists": false,
+                        "credential_count": 0,
+                        "bookmark_count": 0,
+                        "history_count": 0,
+                    }));
+                };
+                let cred_count =
+                    CredentialVault::inspect_readonly_count(&profile, &ProfileKeyFileProvider)
+                        .map_err(|e| e.redacted_category())?;
+                let (bm_count, hist_count) =
+                    BrowsingStateStore::inspect_readonly_counts(&profile, &ProfileKeyFileProvider)
+                        .map_err(|e| e.redacted_category())?;
                 Ok(serde_json::json!({
                     "ok": true,
-                    "credential_count": creds.len(),
-                    "bookmark_count": snap.bookmarks.len(),
-                    "history_count": snap.history.len(),
+                    "profile_exists": true,
+                    "credential_count": cred_count,
+                    "bookmark_count": bm_count,
+                    "history_count": hist_count,
                 }))
             })();
             match res {
                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
-                Err(e) => {
+                Err(category) => {
                     println!(
                         "{}",
-                        serde_json::json!({"ok": false, "error": e.to_string()})
+                        serde_json::json!({"ok": false, "error_category": category})
                     );
                     std::process::exit(1);
                 }

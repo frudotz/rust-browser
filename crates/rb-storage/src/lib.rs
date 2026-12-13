@@ -1,10 +1,14 @@
 //! Stage E secure storage & credential subsystem (`rb-storage`):
-//! - [`vault`]: Per-profile `XChaCha20-Poly1305` AEAD credential vault with HKDF-SHA256 subkey
-//!   derivation, exact-origin `(scheme, host, port)` isolation, and zeroized secrets.
-//! - [`state`]: HMAC-SHA256-authenticated, `File::lock()`-serialized bookmarks & sanitized history
-//!   with instant origin/all privacy wipe.
-//! - [`downloads`]: RTLO/traversal/reserved-name-proof filename sanitizer, non-overwriting atomic
-//!   streaming save with SHA-256 verification, and OS quarantine / Mark-of-the-Web tagging.
+//! - [`vault`]: Per-profile `XChaCha20-Poly1305` AEAD credential vault with `HKDF-SHA256` subkey
+//!   derivation, WHATWG exact-origin `(scheme, host, port)` isolation, full-envelope HMAC-SHA256
+//!   tamper/truncation detection, descriptor-pinned storage operations, and zeroized secrets.
+//!   (Note: whole-file rollback/replay, file deletion, and same-UID key compromise require an
+//!   external OS/TPM monotonic counter and are explicitly documented as limitations.)
+//! - [`state`]: `HMAC-SHA256`-authenticated, `File::lock()`-serialized bookmarks & sanitized
+//!   history with instant origin/all privacy wipe (`BrowsingOrigin` supporting both HTTP and HTTPS).
+//! - [`downloads`]: RTLO/bidi/traversal/Windows-reserved-name filename sanitizer, private staged
+//!   streaming with SHA-256 digest computation, OS quarantine / provenance marking applied prior to
+//!   atomic no-replace publication.
 
 pub mod downloads;
 pub mod state;

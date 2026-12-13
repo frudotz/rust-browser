@@ -66,18 +66,42 @@ impl ProfileHandle {
 
     #[cfg(unix)]
     pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
-        let meta = fs::symlink_metadata(&self.data_dir)
+        let _fd = self.open_verified_dir_fd()?;
+        Ok(())
+    }
+
+    /// Open and pin the profile directory descriptor on Unix (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
+    /// and verify `fstat` ownership and `(dev, ino)` identity against this handle.
+    #[cfg(unix)]
+    pub fn open_verified_dir_fd(&self) -> Result<std::os::fd::OwnedFd, ProfileError> {
+        use std::os::fd::FromRawFd;
+        let cpath = CString::new(self.data_dir.as_os_str().as_bytes())
             .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let raw_fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let euid = unsafe { libc::geteuid() };
-        if meta.file_type().is_symlink()
-            || !meta.file_type().is_dir()
-            || meta.uid() != euid
-            || meta.dev() != self.dev
-            || meta.ino() != self.ino
+        if unsafe { libc::fstat(raw_fd, &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != euid
+            || (st.st_dev as u64) != self.dev
+            || (st.st_ino as u64) != self.ino
         {
             return Err(ProfileError::PathBoundaryViolation);
         }
-        Ok(())
+        Ok(fd)
     }
 
     #[cfg(not(unix))]
@@ -268,6 +292,134 @@ impl ProfileManager {
         })
     }
 
+    /// Genuinely read-only lookup for an existing profile without creating directories,
+    /// modifying permissions, or acquiring locks. Returns `Ok(None)` if `root` or the profile
+    /// directory does not exist.
+    #[cfg(unix)]
+    pub fn open_existing_readonly(
+        root: impl AsRef<Path>,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<Option<ProfileHandle>, ProfileError> {
+        Self::validate_id(id)?;
+        let root_path = root.as_ref();
+        let root_c = CString::new(root_path.as_os_str().as_bytes())
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let root_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+        let euid = unsafe { libc::geteuid() };
+        if unsafe { libc::fstat(root_fd, &mut root_st) } != 0
+            || (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || root_st.st_uid != euid
+        {
+            unsafe { libc::close(root_fd) };
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+
+        let folder = Self::folder_name(kind, id);
+        let folder_c =
+            CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let dir_fd = unsafe {
+            libc::openat(
+                root_fd,
+                folder_c.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        unsafe { libc::close(root_fd) };
+        if dir_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::fstat(dir_fd, &mut dir_st) } == 0
+            && (dir_st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && dir_st.st_uid == euid;
+        unsafe { libc::close(dir_fd) };
+        if !ok {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let canonical_root =
+            fs::canonicalize(root_path).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let handle = ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: canonical_root.join(&folder),
+            dev: dir_st.st_dev as u64,
+            ino: dir_st.st_ino as u64,
+        };
+        handle.verify_directory_identity()?;
+        Ok(Some(handle))
+    }
+
+    /// Genuinely read-only lookup for an existing profile without creating directories
+    /// or modifying permissions. Returns `Ok(None)` if `root` or the profile directory does not exist.
+    #[cfg(not(unix))]
+    pub fn open_existing_readonly(
+        root: impl AsRef<Path>,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<Option<ProfileHandle>, ProfileError> {
+        Self::validate_id(id)?;
+        let root_path = root.as_ref();
+        match fs::symlink_metadata(root_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ProfileError::PathBoundaryViolation);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProfileError::PathBoundaryViolation),
+        }
+        let canonical_root =
+            fs::canonicalize(root_path).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let folder = Self::folder_name(kind, id);
+        let dir = canonical_root.join(&folder);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ProfileError::PathBoundaryViolation);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProfileError::PathBoundaryViolation),
+        }
+        let canon = fs::canonicalize(&dir).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        if !canon.starts_with(&canonical_root) || canon == canonical_root {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        Ok(Some(ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: canon,
+            dev: 0,
+            ino: 0,
+        }))
+    }
+
     pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
         if handle.kind != ProfileKind::Ephemeral {
             return Err(ProfileError::PathBoundaryViolation);
@@ -328,5 +480,30 @@ mod tests {
                 Err(ProfileError::PathBoundaryViolation)
             );
         }
+    }
+
+    #[test]
+    fn open_existing_readonly_has_zero_filesystem_side_effects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_root = tmp.path().join("does-not-exist");
+        assert_eq!(
+            ProfileManager::open_existing_readonly(&missing_root, ProfileKind::Human, "alice")
+                .unwrap(),
+            None
+        );
+        assert!(!missing_root.exists());
+
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        assert_eq!(
+            ProfileManager::open_existing_readonly(tmp.path(), ProfileKind::Human, "bob").unwrap(),
+            None
+        );
+        assert!(!tmp.path().join("human-bob").exists());
+
+        let created = mgr.open_or_create(ProfileKind::Human, "alice").unwrap();
+        let found = ProfileManager::open_existing_readonly(tmp.path(), ProfileKind::Human, "alice")
+            .unwrap()
+            .expect("existing profile should be found");
+        assert_eq!(found, created);
     }
 }

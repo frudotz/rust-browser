@@ -34,7 +34,7 @@ rb-agent-daemon = { path = "crates/rb-agent-daemon" }
 
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 base64 = "0.23"
-chacha20poly1305 = "0.11"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.3"
 hex = "0.4"
 hkdf = "0.13"

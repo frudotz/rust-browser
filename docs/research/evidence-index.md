@@ -11,3 +11,6 @@
 |Tasarım|[Kaynaklar](../../design/evidence.json), [kontrast](../../design/contrast.csv), [taslaklar](../../design/index.html)|[11 UX](11-ui-ux-and-design-system.md)|
 |Sıralama|[13 plan](13-roadmap-and-costs.md), [14 riskler](14-risk-register.md)|[Backlog](backlog.md), [17 deney](performance-backlog.md)|
 |Yürütme|[Dashboard](../../knowledge/00%20-%20Home/Home.md)|[Görevler](../../knowledge/08%20-%20Task%20Management/Tasks.md)|
+
+## Phase 0 mimari itirazı · 13.12.2026
+[Debloat ve yeniden inşa karar matrisi](debloat-vs-rebuild.md) · [Chrome 159, Brave ve Rust kontrol deneyleri](../../benchmarks/challenge/results.md) · [yöntem](../../benchmarks/challenge/README.md). Chrome 158 bulguları ayrı korunur.

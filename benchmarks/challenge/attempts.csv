@@ -1,0 +1,13 @@
+arm,rep,attempt,stage,outcome
+brave,1,1,Target.createTarget,timeout
+brave,2,1,Target.createTarget,timeout
+brave,1,2,Target.getTargets,timeout
+brave,2,2,Target.getTargets,timeout
+brave,1,3,Target.getTargets,timeout
+brave,2,3,Target.getTargets,timeout
+brave,1,4,Browser.getVersion,multiple-targets-invalid-diagnostic
+brave,2,4,Target.getTargets,timeout
+brave,1,5,Target.getTargets,isolated-home-timeout
+brave,3,1,all,complete
+brave,4,1,all,complete
+brave,5,1,all,complete

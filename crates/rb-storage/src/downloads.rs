@@ -9,9 +9,10 @@
 //!   `st_nlink == 1` verification.
 //! - **Windows:** Exclusive-locked open handle (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`)
 //!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`, held open with
-//!     `FILE_SHARE_DELETE` only through publication so neither payload nor ADS can be modified
-//!     concurrently) + zero-close handle-bound `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)`
-//!     publication and `FileDispositionInfo` cleanup on every failure path.
+//!     `dwShareMode = 0` through publication so neither payload nor ADS can be read, modified, or
+//!     deleted concurrently) + zero-close handle-bound
+//!     `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication and
+//!     `FileDispositionInfo` cleanup on every failure path.
 
 #[cfg(windows)]
 use crate::vault::win_file;
@@ -855,17 +856,17 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         }
 
         // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes, verifying identical
-        // NTFS `(volume_serial, file_index)` and keeping `_ads_guard` OPEN with `FILE_SHARE_DELETE`
-        // only (denying all concurrent ADS reads/writes through publication while permitting our
-        // already-DELETE-owning `file` handle to rename or dispose atomically).
+        // NTFS `(volume_serial, file_index)` (requiring `GENERIC_READ` for `FILE_READ_ATTRIBUTES`)
+        // and keeping `_ads_guard` OPEN with `dwShareMode = 0` through publication so NO concurrent
+        // process can read, modify, or delete `:Zone.Identifier` while streaming or publishing!
         let mut ads_os = part_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(ads_os);
         let mut _ads_guard: Option<std::fs::File> = None;
         let os_marking = match win_file::create_new_file(
             &ads_path,
-            win_file::GENERIC_WRITE,
-            win_file::FILE_SHARE_DELETE,
+            win_file::GENERIC_READ | win_file::GENERIC_WRITE,
+            0,
         ) {
             Ok(mut ads_f) => match win_file::query_file_info(&ads_f) {
                 Ok(ads_info)
@@ -1219,12 +1220,19 @@ mod tests {
                     // 2. Concurrent write to `:Zone.Identifier` ADS MUST be denied!
                     let mut ads_os = part_path.as_os_str().to_os_string();
                     ads_os.push(":Zone.Identifier");
+                    let ads_path = PathBuf::from(ads_os);
                     assert!(
                         std::fs::OpenOptions::new()
                             .write(true)
-                            .open(PathBuf::from(ads_os))
+                            .open(&ads_path)
                             .is_err(),
                         "concurrent write to staged Zone.Identifier ADS must fail with sharing violation"
+                    );
+
+                    // 3. Concurrent deletion of `:Zone.Identifier` ADS MUST be denied!
+                    assert!(
+                        std::fs::remove_file(&ads_path).is_err(),
+                        "concurrent deletion of staged Zone.Identifier ADS must fail with sharing violation"
                     );
                 }
                 self.data.read(buf)

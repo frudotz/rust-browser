@@ -442,7 +442,6 @@ pub(crate) mod win_file {
     pub(crate) const DELETE: u32 = 0x0001_0000;
     pub(crate) const FILE_SHARE_READ: u32 = 0x0000_0001;
     pub(crate) const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    pub(crate) const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     pub(crate) const CREATE_NEW: u32 = 1;
     pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;

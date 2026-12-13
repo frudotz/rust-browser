@@ -7,6 +7,7 @@ description = "CLI and Rust SDK entry point for rust-browser Agent Daemon, Tier 
 
 [dependencies]
 hex.workspace = true
+rb-agent-daemon.workspace = true
 rb-core.workspace = true
 rb-desktop.workspace = true
 rb-extensions.workspace = true
@@ -19,4 +20,6 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rb-agent-daemon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -14,26 +14,36 @@ use std::os::unix::fs::PermissionsExt;
     )
 ))]
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::thread;
 
+#[cfg(windows)]
+use rb_agent_daemon::bind_and_serve_windows_pipe;
 #[cfg(unix)]
-use rb_agent_daemon::{DaemonClient, DaemonState, serve_unix_socket};
+use rb_agent_daemon::serve_unix_socket;
+#[cfg(any(unix, windows))]
+use rb_agent_daemon::{AuditPeerIdentity, AuditReason, DaemonClient, DaemonState};
 #[cfg(target_os = "macos")]
 use rb_cdp::{CdpError, CdpLaunchConfig, CdpPipeClient};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rb_core::crypto::SecretToken;
-#[cfg(unix)]
+#[cfg(windows)]
+use rb_core::ipc::IpcError;
+#[cfg(any(unix, windows))]
 use rb_core::ipc::{AuthContext, Capability};
 #[cfg(target_os = "macos")]
 use rb_core::net_policy::NetworkPolicy;
 #[cfg(target_os = "macos")]
 use rb_core::profile::{ProfileKind, ProfileManager};
+#[cfg(windows)]
+use rb_core::win_ipc::{
+    BoundPrivateRuntimeDir, bind_private_named_pipe, verify_private_file_handle,
+};
 #[cfg(target_os = "macos")]
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rb_governor::{SignalState, TabLiveProbe};
 #[cfg(any(
     target_os = "macos",
@@ -57,7 +67,7 @@ use rb_parser_worker::ParseRequest;
     )
 ))]
 use rb_parser_worker::sandbox::{run_sandboxed_escape_probe, run_sandboxed_parse};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use serde_json::json;
 
 #[cfg(any(
@@ -277,12 +287,17 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
     assert_eq!(dir_mode, 0o700);
     assert_eq!(sock_mode, 0o600);
 
-    // Conn 1: wrong bearer token rejected
+    // Conn 1: wrong bearer token rejected AND connection immediately closed (M6)!
     let mut bad = DaemonClient::connect(&sock_path, "wrong-token").unwrap();
     assert!(
         !bad.call(Capability::GovernorRead, "daemon.invariants", json!({}))
             .unwrap()
             .ok
+    );
+    assert!(
+        bad.call(Capability::GovernorRead, "daemon.invariants", json!({}))
+            .is_err(),
+        "daemon must close connection immediately after AuthFailed"
     );
     drop(bad);
 
@@ -408,8 +423,271 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
 
     handle.join().unwrap().unwrap();
 
-    // Audit log is bounded & enum-only (zero raw token or arbitrary strings!)
-    let dumped = serde_json::to_string(&*state.audit_log.lock()).unwrap();
+    // Audit log is non-empty, typed, bounded & enum-only (zero raw token or arbitrary strings!)
+    let audit = state.audit_log.lock();
+    assert!(audit.len() >= 9, "audit log must record all IPC decisions");
+    assert!(
+        audit
+            .iter()
+            .all(|e| matches!(e.peer, AuditPeerIdentity::UnixUid(_)))
+    );
+    assert!(audit.iter().any(|e| e.reason == AuditReason::AuthFailed));
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.reason == AuditReason::CapabilityMismatch)
+    );
+    let dumped = serde_json::to_string(&*audit).unwrap();
+    assert!(!dumped.contains(&valid_token));
+}
+
+#[cfg(windows)]
+#[test]
+fn b1_authenticated_windows_named_pipe_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpressure()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let prof_dir = tmp.path().join("profiles");
+
+    let tok = SecretToken::generate().unwrap();
+    let valid_token = tok.as_str().to_string();
+    let nonce = SecretToken::generate().unwrap();
+    let pipe_name = format!(r"\\.\pipe\rust-browser-b1-{}", &nonce.as_str()[..16]);
+
+    // Provision pinned, non-deletable protected runtime directory & exclusive `daemon.lock` lease
+    // (`SE_DACL_PROTECTED`, explicit `TokenUser` owner, single `TokenUser`-only `FILE_ALL_ACCESS` ACE).
+    let runtime_dir = tmp.path().join("runtime");
+    let bound_runtime = BoundPrivateRuntimeDir::open_or_create(&runtime_dir).unwrap();
+    // Duplicate runtime-directory lease MUST fail closed with AlreadyRunning even for another pipe!
+    assert!(
+        matches!(
+            BoundPrivateRuntimeDir::open_or_create(&runtime_dir),
+            Err(IpcError::AlreadyRunning)
+        ),
+        "second daemon on the same runtime directory must fail closed with AlreadyRunning"
+    );
+    // Pinned runtime directory MUST resist rename/replacement while held!
+    assert!(
+        std::fs::rename(&runtime_dir, tmp.path().join("runtime-hijacked")).is_err(),
+        "pinned runtime directory must not be renamable while bound"
+    );
+    // Default inherited-ACL directory (or Administrators-owned dir on elevated runners) MUST be rejected!
+    let loose_dir = tmp.path().join("loose-inherited");
+    std::fs::create_dir(&loose_dir).unwrap();
+    assert!(
+        matches!(
+            BoundPrivateRuntimeDir::open_or_create(&loose_dir),
+            Err(IpcError::UnsafeSocketPath(_) | IpcError::PeerUidMismatch { .. })
+        ),
+        "runtime directory with inherited ACLs or non-TokenUser owner must be rejected"
+    );
+    let token_file = bound_runtime
+        .write_token_file("daemon.token", &valid_token)
+        .unwrap();
+    // Verify the provisioned token file's actual handle security descriptor (`TokenUser` owner,
+    // `SE_DACL_PROTECTED`, single `NO_INHERITANCE` `FILE_ALL_ACCESS` ACE, link count 1)!
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x8000_0000 | 0x0002_0000)
+            .custom_flags(0x0020_0000)
+            .open(&token_file)
+            .unwrap();
+        verify_private_file_handle(f.as_raw_handle()).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), valid_token);
+
+    let auth = AuthContext::new(
+        tok,
+        [
+            Capability::GovernorRead,
+            Capability::GovernorEvict,
+            Capability::ParseSemantic,
+            Capability::SessionManage,
+        ],
+    );
+    // Deliberately set worker_bin = None to prove parse.semantic FAILS CLOSED (no in-process fallback!)
+    let state = Arc::new(DaemonState::new(auth, &prof_dir, None).unwrap());
+
+    // Bind first instance BEFORE spawning server thread so pipe is live and anti-squatting can be verified!
+    let bound = bind_private_named_pipe(&pipe_name).expect("bind private Windows named pipe");
+    assert!(
+        matches!(
+            bind_private_named_pipe(&pipe_name),
+            Err(IpcError::AlreadyRunning)
+        ),
+        "FILE_FLAG_FIRST_PIPE_INSTANCE must reject duplicate/squatter pipe creation"
+    );
+
+    let srv_state = Arc::clone(&state);
+    let handle = thread::spawn(move || bind_and_serve_windows_pipe(bound, srv_state, Some(3)));
+
+    // Conn 1: wrong bearer token rejected AND connection immediately closed (M6)!
+    let mut bad = DaemonClient::connect_named_pipe(&pipe_name, "wrong-token").unwrap();
+    assert!(
+        !bad.call(Capability::GovernorRead, "daemon.invariants", json!({}))
+            .unwrap()
+            .ok
+    );
+    assert!(
+        bad.call(Capability::GovernorRead, "daemon.invariants", json!({}))
+            .is_err(),
+        "daemon must close connection immediately after AuthFailed"
+    );
+    drop(bad);
+
+    // Conn 2: missing worker fails closed, human profile rejected, ephemeral session created & destroyed,
+    // read-only governor.evaluate vs authenticated governor.apply_backpressure!
+    let mut client = DaemonClient::connect_named_pipe(&pipe_name, &valid_token).unwrap();
+
+    let no_worker = client
+        .call(
+            Capability::ParseSemantic,
+            "parse.semantic",
+            json!({"url": "https://example.com/", "html": "<h1>x</h1>"}),
+        )
+        .unwrap();
+    assert!(
+        !no_worker.ok,
+        "parse.semantic must fail closed without sandboxed worker"
+    );
+
+    let human_denied = client
+        .call(
+            Capability::SessionManage,
+            "session.create",
+            json!({"id": "main", "kind": "Human"}),
+        )
+        .unwrap();
+    assert!(!human_denied.ok);
+
+    let created = client
+        .call(
+            Capability::SessionManage,
+            "session.create",
+            json!({"kind": "Ephemeral"}),
+        )
+        .unwrap();
+    assert!(created.ok);
+    let sid = created.result.as_ref().unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(sid.starts_with("sess-"));
+    let eph_dir = prof_dir.join(format!("ephemeral-{sid}"));
+    assert!(eph_dir.is_dir());
+
+    let closed = client
+        .call(
+            Capability::SessionManage,
+            "session.close",
+            json!({"session_id": sid}),
+        )
+        .unwrap();
+    assert!(closed.ok);
+    assert_eq!(closed.result.unwrap()["ephemeral_destroyed"], true);
+    assert!(
+        !eph_dir.exists(),
+        "ephemeral directory must be removed on close"
+    );
+
+    let mut big_protected = TabLiveProbe::all_unknown();
+    big_protected.form_dirty = SignalState::Active;
+    let gov_resp = client
+        .call(
+            Capability::GovernorRead,
+            "governor.evaluate",
+            json!({
+                "pressure": "Critical",
+                "tabs": [{
+                    "tab_id": "t1",
+                    "origin": "https://a.example",
+                    "footprint_mib": 600.0,
+                    "last_used_epoch_sec": 1,
+                    "live_probe": big_protected
+                }]
+            }),
+        )
+        .unwrap();
+    assert!(gov_resp.ok);
+    assert_eq!(gov_resp.result.unwrap()["queue_new_work"], true);
+    assert!(
+        !state
+            .admission_backpressure
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "read-only GovernorRead must NOT mutate admission_backpressure"
+    );
+
+    let applied = client
+        .call(
+            Capability::GovernorEvict,
+            "governor.apply_backpressure",
+            json!({"queue_new_work": true}),
+        )
+        .unwrap();
+    assert!(applied.ok);
+
+    let queued = client
+        .call(
+            Capability::SessionManage,
+            "session.create",
+            json!({"kind": "Ephemeral"}),
+        )
+        .unwrap();
+    assert!(
+        !queued.ok,
+        "admission backpressure must block new session creation"
+    );
+    drop(client);
+
+    // Conn 3: method/capability mismatch rejected
+    let mut c3 = DaemonClient::connect_named_pipe(&pipe_name, &valid_token).unwrap();
+    let mis = c3
+        .call(
+            Capability::GovernorRead,
+            "session.create",
+            json!({"kind": "Ephemeral"}),
+        )
+        .unwrap();
+    assert!(!mis.ok);
+    drop(c3);
+
+    handle.join().unwrap().unwrap();
+    drop(bound_runtime);
+
+    // Audit log is non-empty, explicitly typed with WindowsSameUserPid, and zero raw token leakage!
+    let audit = state.audit_log.lock();
+    assert!(
+        audit.len() >= 9,
+        "audit log must record all Windows IPC decisions (got {})",
+        audit.len()
+    );
+    let my_pid = std::process::id();
+    assert!(
+        audit
+            .iter()
+            .all(|e| e.peer == AuditPeerIdentity::WindowsSameUserPid(my_pid)),
+        "every Windows audit entry must record the verified client PID"
+    );
+    assert!(audit.iter().any(|e| e.reason == AuditReason::AuthFailed));
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.reason == AuditReason::HumanProfileForbidden)
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.reason == AuditReason::BackpressureQueued)
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.reason == AuditReason::CapabilityMismatch)
+    );
+    assert!(audit.iter().any(|e| e.reason == AuditReason::Ok));
+    let dumped = serde_json::to_string(&*audit).unwrap();
     assert!(!dumped.contains(&valid_token));
 }
 

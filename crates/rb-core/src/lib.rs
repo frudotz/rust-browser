@@ -6,6 +6,8 @@ pub mod ipc;
 pub mod net_policy;
 pub mod policy;
 pub mod profile;
+#[cfg(windows)]
+pub mod win_ipc;
 
 use serde::{Deserialize, Serialize};
 

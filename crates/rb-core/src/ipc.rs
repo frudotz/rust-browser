@@ -25,6 +25,31 @@ use thiserror::Error;
 use crate::crypto::SecretToken;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\rust-browser-";
+
+/// Validate a local Windows Named Pipe path under `\\.\pipe\rust-browser-<suffix>` (strict ASCII
+/// `[A-Za-z0-9._-]`, 1..=64 suffix chars, no remote host names, no traversal or control bytes).
+pub fn validate_windows_pipe_name(pipe_name: &str) -> Result<(), IpcError> {
+    let Some(suffix) = pipe_name.strip_prefix(WINDOWS_PIPE_PREFIX) else {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows pipe name must start with `\\\\.\\pipe\\rust-browser-`".into(),
+        ));
+    };
+    if suffix.is_empty()
+        || suffix.len() > 64
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(IpcError::UnsafeSocketPath(
+            "invalid Windows named pipe suffix".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
@@ -126,17 +151,34 @@ pub fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), Ipc
     Ok(())
 }
 
-/// Read a bounded length-prefixed JSON frame (checks length BEFORE allocating buffer).
-pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T, IpcError> {
+/// Read and bounds-check ONLY the 4-byte length prefix of a frame (zero heap allocation).
+pub fn read_frame_len<R: Read>(r: &mut R) -> Result<usize, IpcError> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge { len });
     }
+    Ok(len)
+}
+
+/// Read and deserialize a frame body whose length was already validated by `read_frame_len`.
+pub fn read_frame_body<R: Read, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    len: usize,
+) -> Result<T, IpcError> {
+    if len > MAX_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge { len });
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Read a bounded length-prefixed JSON frame (checks length BEFORE allocating buffer).
+pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T, IpcError> {
+    let len = read_frame_len(r)?;
+    read_frame_body(r, len)
 }
 
 /// Bound private Unix listener holding an exclusive runtime directory flock until dropped.
@@ -374,5 +416,39 @@ mod tests {
         let mut cursor = std::io::Cursor::new(fake);
         let res: Result<IpcEnvelope, _> = read_frame(&mut cursor);
         assert!(matches!(res, Err(IpcError::FrameTooLarge { .. })));
+    }
+
+    #[test]
+    fn validates_windows_named_pipe_namespace_and_rejects_remote_or_traversal() {
+        assert!(validate_windows_pipe_name(r"\\.\pipe\rust-browser-daemon-01").is_ok());
+        assert!(validate_windows_pipe_name(r"\\.\pipe\rust-browser-test_a.1").is_ok());
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\remote-host\pipe\rust-browser-daemon"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\other-daemon"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-..\escape"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-a\b"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-.leading"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-trailing."),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
     }
 }

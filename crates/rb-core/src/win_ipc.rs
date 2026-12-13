@@ -1,35 +1,50 @@
 //! Hardened, pure-Win32 authenticated Named Pipe IPC (`rb-core::win_ipc`).
 //!
-//! Security guarantees:
-//! 1. Strict local namespace allowlist (`\\.\pipe\rust-browser-<suffix>`), rejecting remote pipes.
-//! 2. `FILE_FLAG_FIRST_PIPE_INSTANCE` on initial server bind (blocks pipe-squatting / MitM).
+//! Security guarantees & trust boundary:
+//! - Same-user trust boundary: matches Unix `0600` UDS (`uid == geteuid()`). Any non-AppContainer
+//!   process running as the exact same Windows `TokenUser` SID shares the OS user boundary; remote
+//!   SMB clients, other local users, shared `BUILTIN\Administrators` ownership, and AppContainer
+//!   sandboxes are unconditionally blocked.
+//! 1. Strict local namespace allowlist (`\\.\pipe\rust-browser-<suffix>`), rejecting remote pipes,
+//!    leading/trailing dots, traversal, and control bytes.
+//! 2. `FILE_FLAG_FIRST_PIPE_INSTANCE` on initial server bind (blocks pipe-squatting / MitM) and
+//!    continuous >= 1 server handle ownership across early disconnects and accept cycles.
 //! 3. `PIPE_REJECT_REMOTE_CLIENTS` on every instance (kernel blocks all SMB/remote network clients).
-//! 4. Atomic `SE_DACL_PROTECTED` `SECURITY_DESCRIPTOR` granting `GENERIC_ALL` solely to `TokenUser`
-//!    (zero inherited ACEs, zero `Everyone`/`Authenticated Users`).
-//! 5. Client opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` (prevents malicious
-//!    server impersonation) and verifies server owner SID, `SE_DACL_PROTECTED`, non-null DACL,
-//!    and exact `TokenUser`-only ACEs BEFORE sending any bearer token bytes.
-//! 6. Server verifies connected client's exact kernel token SID (`TokenUser`) and rejects
-//!    AppContainer tokens (`TokenIsAppContainer == 0`) via `ImpersonateNamedPipeClient` +
-//!    `OpenThreadToken` + fail-abort `RevertToSelf` (zero PID-reuse race).
-//! 7. Overlapped bounded I/O with per-frame absolute deadlines (`CancelIoEx` + mandatory
-//!    `GetOverlappedResult(..., TRUE)` wait before returning so kernel IRPs never touch freed
-//!    stack buffers; zero blocking `FlushFileBuffers` in `Drop`).
+//! 4. Atomic `SE_DACL_PROTECTED` `SECURITY_DESCRIPTOR` with explicit `Owner = TokenUser` and a
+//!    single `NO_INHERITANCE` `GRANT_ACCESS` ACE granting `FILE_ALL_ACCESS` solely to `TokenUser`
+//!    (zero inherited ACEs, zero shared `BUILTIN\Administrators` owner fallback).
+//! 5. Pinned non-deletable runtime directory (`BoundPrivateRuntimeDir`: `FILE_LIST_DIRECTORY`
+//!    without `FILE_SHARE_DELETE`), reparse-free ancestor check, exclusive `daemon.lock` lease
+//!    preventing multi-daemon token overwrite across distinct pipe names, and `NtCreateFile`
+//!    directory-relative token creation verified before writing secret bytes.
+//! 6. Client opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` (preventing server
+//!    impersonation) and verifies server owner `TokenUser` SID, `SE_DACL_PROTECTED`, non-null
+//!    single-ACE DACL, `NO_INHERITANCE`, and exact `FILE_ALL_ACCESS` mask BEFORE sending bytes.
+//! 7. Server verifies connected client's exact kernel `TokenUser` SID via `ImpersonateNamedPipeClient`
+//!    + `OpenThreadToken` + fail-abort `RevertToSelf` AND authoritatively verifies `TokenIsAppContainer == 0`
+//!    on the client's primary process token (`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+//!    `OpenProcessToken` + `TokenUser` SID match, avoiding Microsoft's `SecurityIdentification`
+//!    impersonation caveat).
+//! 8. Overlapped bounded I/O (`ReadFile`/`WriteFile` with NULL count parameter + `GetOverlappedResult`)
+//!    with centralized `CancelIoEx` + mandatory completion drain on EVERY failure/timeout path
+//!    (aborting if completion cannot be established so stack `OVERLAPPED`/buffers never dangle).
 
 use crate::ipc::{IpcError, validate_windows_pipe_name};
+use crate::profile::win_dir::ByHandleFileInformation;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::FromRawHandle;
-use std::path::Path;
+use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
 type Bool = i32;
 type Dword = u32;
+type NtStatus = i32;
 
 const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
 const PIPE_ACCESS_DUPLEX: Dword = 0x0000_0003;
@@ -43,24 +58,28 @@ const PIPE_WAIT: Dword = 0x0000_0000;
 const PIPE_REJECT_REMOTE_CLIENTS: Dword = 0x0000_0008;
 const PIPE_BUFFER_BYTES: Dword = 64 * 1024;
 const PIPE_DEFAULT_TIMEOUT_MS: Dword = 5000;
-// 16 active connections (`MAX_CONCURRENT_CONNECTIONS`) + 1 armed listening instance.
-const PIPE_MAX_INSTANCES: Dword = 17;
+// 16 active workers (`MAX_CONCURRENT_CONNECTIONS`) + 1 in-flight accept + 1 armed listener.
+const PIPE_MAX_INSTANCES: Dword = 18;
 
-const GENERIC_ALL: Dword = 0x1000_0000;
+// Exact non-generic Win32 `FILE_ALL_ACCESS` mask preserved verbatim across NTFS and NPFS ACEs.
+const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 const GENERIC_READ: Dword = 0x8000_0000;
 const GENERIC_WRITE: Dword = 0x4000_0000;
+const DELETE: Dword = 0x0001_0000;
 const READ_CONTROL: Dword = 0x0002_0000;
+const SYNCHRONIZE: Dword = 0x0010_0000;
+const FILE_LIST_DIRECTORY: Dword = 0x0000_0001;
+const FILE_WRITE_DATA: Dword = 0x0000_0002;
 const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
-const FILE_SHARE_DELETE: Dword = 0x0000_0004;
-const CREATE_NEW: Dword = 1;
 const OPEN_EXISTING: Dword = 3;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
 const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x0000_0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x0000_0400;
 const SECURITY_SQOS_PRESENT: Dword = 0x0010_0000;
 const SECURITY_IDENTIFICATION: Dword = 0x0001_0000;
+const FILE_DISPOSITION_INFO: Dword = 4;
 
 const SE_FILE_OBJECT: Dword = 1;
 const SE_KERNEL_OBJECT: Dword = 6;
@@ -74,18 +93,38 @@ const NO_MULTIPLE_TRUSTEE: Dword = 0;
 const TRUSTEE_IS_SID: Dword = 0;
 const TRUSTEE_IS_UNKNOWN: Dword = 0;
 
+const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
 const TOKEN_QUERY: Dword = 0x0008;
 const TOKEN_INFORMATION_CLASS_USER: Dword = 1;
-const TOKEN_INFORMATION_CLASS_OWNER: Dword = 4;
+const TOKEN_INFORMATION_CLASS_TYPE: Dword = 8;
+const TOKEN_INFORMATION_CLASS_IMPERSONATION_LEVEL: Dword = 9;
 const TOKEN_INFORMATION_CLASS_IS_APP_CONTAINER: Dword = 29;
+const TOKEN_TYPE_PRIMARY: Dword = 1;
+const TOKEN_TYPE_IMPERSONATION: Dword = 2;
+const SECURITY_IMPERSONATION_LEVEL_IMPERSONATION: Dword = 2;
+
+const OBJ_CASE_INSENSITIVE: Dword = 0x0000_0040;
+const FILE_OPEN: Dword = 1;
+const FILE_CREATE: Dword = 2;
+const FILE_OPEN_IF: Dword = 3;
+const FILE_SYNCHRONOUS_IO_NONALERT: Dword = 0x0000_0020;
+const FILE_NON_DIRECTORY_FILE: Dword = 0x0000_0040;
+const FILE_DELETE_ON_CLOSE: Dword = 0x0000_1000;
+const FILE_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
+
+const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as NtStatus;
+const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as NtStatus;
+const STATUS_DELETE_PENDING: NtStatus = 0xC000_0056u32 as NtStatus;
 
 const ERROR_ACCESS_DENIED: Dword = 5;
+const ERROR_HANDLE_EOF: Dword = 38;
 const ERROR_BROKEN_PIPE: Dword = 109;
 const ERROR_ALREADY_EXISTS: Dword = 183;
 const ERROR_PIPE_BUSY: Dword = 231;
 const ERROR_NO_DATA: Dword = 232;
 const ERROR_PIPE_CONNECTED: Dword = 535;
 const ERROR_OPERATION_ABORTED: Dword = 995;
+const ERROR_IO_INCOMPLETE: Dword = 996;
 const ERROR_IO_PENDING: Dword = 997;
 
 const WAIT_OBJECT_0: Dword = 0;
@@ -139,22 +178,31 @@ struct TokenUser {
 }
 
 #[repr(C)]
-struct TokenOwner {
-    owner: *mut c_void,
+struct FileDispositionInfo {
+    delete_file: u8,
 }
 
 #[repr(C)]
-struct ByHandleFileInformation {
-    dw_file_attributes: Dword,
-    ft_creation_time: [Dword; 2],
-    ft_last_access_time: [Dword; 2],
-    ft_last_write_time: [Dword; 2],
-    dw_volume_serial_number: Dword,
-    n_file_size_high: Dword,
-    n_file_size_low: Dword,
-    n_number_of_links: Dword,
-    n_file_index_high: Dword,
-    n_file_index_low: Dword,
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: Dword,
+    root_directory: Handle,
+    object_name: *mut UnicodeString,
+    attributes: Dword,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_ptr: usize,
+    information: usize,
 }
 
 #[repr(C)]
@@ -199,6 +247,11 @@ unsafe extern "system" {
     ) -> Dword;
     fn InitializeSecurityDescriptor(p_security_descriptor: *mut c_void, dw_revision: Dword)
     -> Bool;
+    fn SetSecurityDescriptorOwner(
+        p_security_descriptor: *mut c_void,
+        p_owner: *mut c_void,
+        b_owner_defaulted: Bool,
+    ) -> Bool;
     fn SetSecurityDescriptorDacl(
         p_security_descriptor: *mut c_void,
         b_dacl_present: Bool,
@@ -230,11 +283,33 @@ unsafe extern "system" {
     fn RevertToSelf() -> Bool;
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut Handle,
+        desired_access: Dword,
+        object_attributes: *mut ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *mut i64,
+        file_attributes: Dword,
+        share_access: Dword,
+        create_disposition: Dword,
+        create_options: Dword,
+        ea_buffer: *mut c_void,
+        ea_length: Dword,
+    ) -> NtStatus;
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> Dword;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
+    fn OpenProcess(
+        dw_desired_access: Dword,
+        b_inherit_handle: Bool,
+        dw_process_id: Dword,
+    ) -> Handle;
     fn CloseHandle(h_object: Handle) -> Bool;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn CreateDirectoryW(
@@ -244,6 +319,12 @@ unsafe extern "system" {
     fn GetFileInformationByHandle(
         h_file: Handle,
         lp_file_information: *mut ByHandleFileInformation,
+    ) -> Bool;
+    fn SetFileInformationByHandle(
+        h_file: Handle,
+        file_information_class: Dword,
+        lp_file_information: *const c_void,
+        dw_buffer_size: Dword,
     ) -> Bool;
     fn CreateEventW(
         lp_event_attributes: *const SecurityAttributes,
@@ -277,7 +358,7 @@ unsafe extern "system" {
         lp_file_name: *const u16,
         dw_desired_access: Dword,
         dw_share_mode: Dword,
-        lp_security_attributes: *const SecurityAttributes,
+        lp_security_attributes: *const c_void,
         dw_creation_disposition: Dword,
         dw_flags_and_attributes: Dword,
         h_template_file: Handle,
@@ -308,7 +389,7 @@ impl Drop for OwnedLocalAlloc {
 }
 
 struct OwnedHandle(Handle);
-// SAFETY: Win32 kernel pipe and event handles are safe to transfer across threads.
+// SAFETY: Win32 kernel pipe, file, directory, token, and event handles are safe to transfer across threads.
 unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
@@ -322,6 +403,12 @@ impl OwnedHandle {
     fn raw(&self) -> Handle {
         self.0
     }
+
+    fn into_raw(self) -> Handle {
+        let h = self.0;
+        std::mem::forget(self);
+        h
+    }
 }
 
 impl Drop for OwnedHandle {
@@ -332,9 +419,13 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// Atomic `SE_DACL_PROTECTED` security descriptor with explicit `Owner = TokenUser` and a single
+/// `NO_INHERITANCE` `GRANT_ACCESS` ACE granting `FILE_ALL_ACCESS` solely to `TokenUser`.
 struct ProtectedSecurityDescriptor {
     sd: Box<SecurityDescriptor>,
     _dacl: OwnedLocalAlloc,
+    // Kept alive because `sd.owner` points directly into `TokenUser.user.sid` inside this buffer.
+    _user_buf: Vec<usize>,
 }
 
 impl ProtectedSecurityDescriptor {
@@ -345,7 +436,7 @@ impl ProtectedSecurityDescriptor {
             return Err(IpcError::Io(io::Error::other("TokenUser SID was null")));
         }
         let ea = [ExplicitAccessW {
-            grf_access_permissions: GENERIC_ALL,
+            grf_access_permissions: FILE_ALL_ACCESS,
             grf_access_mode: GRANT_ACCESS,
             grf_inheritance: NO_INHERITANCE,
             trustee: TrusteeW {
@@ -373,6 +464,7 @@ impl ProtectedSecurityDescriptor {
         });
         let sd_ptr: *mut c_void = (&mut *sd as *mut SecurityDescriptor).cast();
         if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0
+            || unsafe { SetSecurityDescriptorOwner(sd_ptr, user_sid, 0) } == 0
             || unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, dacl, 0) } == 0
             || unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
                 == 0
@@ -382,13 +474,18 @@ impl ProtectedSecurityDescriptor {
         Ok(Self {
             sd,
             _dacl: dacl_guard,
+            _user_buf: user_buf,
         })
+    }
+
+    fn as_sd_ptr(&mut self) -> *mut c_void {
+        (&mut *self.sd as *mut SecurityDescriptor).cast()
     }
 
     fn as_security_attributes(&mut self) -> SecurityAttributes {
         SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
-            lp_security_descriptor: (&mut *self.sd as *mut SecurityDescriptor).cast(),
+            lp_security_descriptor: self.as_sd_ptr(),
             b_inherit_handle: 0,
         }
     }
@@ -416,6 +513,102 @@ fn path_to_wide_null(p: &Path) -> Result<Vec<u16>, IpcError> {
     Ok(v)
 }
 
+fn validate_single_child_filename(name: &str) -> Result<Vec<u16>, IpcError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.contains('\\')
+        || name.contains('/')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return Err(IpcError::UnsafeSocketPath(
+            "invalid relative filename in Windows runtime directory".into(),
+        ));
+    }
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
+    wide.push(0);
+    Ok(wide)
+}
+
+fn reject_reparse_ancestors(dir: &Path) -> Result<(), IpcError> {
+    let abs = std::path::absolute(dir)?;
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(IpcError::UnsafeSocketPath(format!(
+                        "reparse point or symlink detected in runtime directory path: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IpcError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn nt_create_file_relative(
+    root_dir: Handle,
+    child_name: &str,
+    desired_access: Dword,
+    share_access: Dword,
+    create_disposition: Dword,
+    create_options: Dword,
+    sd_ptr: *mut c_void,
+) -> Result<OwnedHandle, NtStatus> {
+    let mut wide = validate_single_child_filename(child_name).map_err(|_| -1i32)?;
+    let byte_len = (wide.len() - 1) * std::mem::size_of::<u16>();
+    let max_byte_len = wide.len() * std::mem::size_of::<u16>();
+    let mut ustr = UnicodeString {
+        length: byte_len as u16,
+        maximum_length: max_byte_len as u16,
+        buffer: wide.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as Dword,
+        root_directory: root_dir,
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: sd_ptr,
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut iosb = IoStatusBlock {
+        status_or_ptr: 0,
+        information: 0,
+    };
+    let mut raw: Handle = ptr::null_mut();
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            desired_access,
+            &mut oa,
+            &mut iosb,
+            ptr::null_mut(),
+            FILE_ATTRIBUTE_NORMAL,
+            share_access,
+            create_disposition,
+            create_options,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    OwnedHandle::new(raw).map_err(|_| -1i32)
+}
+
 fn token_info_from_handle(tok: Handle, info_class: Dword) -> Result<Vec<usize>, IpcError> {
     let mut needed: Dword = 0;
     let _ = unsafe { GetTokenInformation(tok, info_class, ptr::null_mut(), 0, &mut needed) };
@@ -440,6 +633,25 @@ fn token_info_from_handle(tok: Handle, info_class: Dword) -> Result<Vec<usize>, 
     Ok(buf)
 }
 
+fn token_dword_info(tok: Handle, info_class: Dword) -> Result<Dword, IpcError> {
+    let mut val: Dword = 0;
+    let mut ret_len: Dword = 0;
+    if unsafe {
+        GetTokenInformation(
+            tok,
+            info_class,
+            (&mut val as *mut Dword).cast(),
+            std::mem::size_of::<Dword>() as Dword,
+            &mut ret_len,
+        )
+    } == 0
+        || ret_len != std::mem::size_of::<Dword>() as Dword
+    {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    Ok(val)
+}
+
 fn current_process_token_info(info_class: Dword) -> Result<Vec<usize>, IpcError> {
     let mut raw_tok: Handle = ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_tok) } == 0 {
@@ -447,6 +659,77 @@ fn current_process_token_info(info_class: Dword) -> Result<Vec<usize>, IpcError>
     }
     let tok = OwnedHandle::new(raw_tok)?;
     token_info_from_handle(tok.raw(), info_class)
+}
+
+/// Authoritatively verify that `tok` is NOT an AppContainer token.
+///
+/// Per Microsoft's `GetTokenInformation(TokenIsAppContainer)` documentation, an impersonation
+/// token at `SecurityIdentification` level or below can return 0 even for an AppContainer client.
+/// Therefore this helper ONLY accepts `TokenIsAppContainer == 0` when `tok` is either a primary
+/// token (`TokenPrimary`) OR an impersonation token with `TokenImpersonationLevel >= SecurityImpersonation`.
+fn verify_token_not_app_container(tok: Handle) -> Result<(), IpcError> {
+    let token_type = token_dword_info(tok, TOKEN_INFORMATION_CLASS_TYPE)?;
+    if token_type == TOKEN_TYPE_IMPERSONATION {
+        let imp_level = token_dword_info(tok, TOKEN_INFORMATION_CLASS_IMPERSONATION_LEVEL)?;
+        if imp_level < SECURITY_IMPERSONATION_LEVEL_IMPERSONATION {
+            return Err(IpcError::PeerUidMismatch {
+                peer: 0,
+                expected: 1,
+            });
+        }
+    } else if token_type != TOKEN_TYPE_PRIMARY {
+        return Err(IpcError::PeerUidMismatch {
+            peer: 0,
+            expected: 1,
+        });
+    }
+    let is_app_container = token_dword_info(tok, TOKEN_INFORMATION_CLASS_IS_APP_CONTAINER)?;
+    if is_app_container != 0 {
+        return Err(IpcError::PeerUidMismatch {
+            peer: 0,
+            expected: 1,
+        });
+    }
+    Ok(())
+}
+
+/// Cancel a pending overlapped IRP and deterministically drain its completion before returning.
+///
+/// Per Microsoft's `CancelIoEx` contract, stack-allocated `OVERLAPPED` and caller buffers MUST
+/// remain valid until `GetOverlappedResult(..., TRUE)` establishes completion. If completion
+/// somehow still cannot be established (`ERROR_IO_INCOMPLETE`/`ERROR_IO_PENDING`), abort rather
+/// than returning into a use-after-return memory-safety violation.
+fn cancel_and_drain_overlapped(
+    handle: Handle,
+    ov: &mut Overlapped,
+    is_read: bool,
+) -> Result<usize, io::Error> {
+    unsafe {
+        let _ = CancelIoEx(handle, ov);
+    }
+    let mut transferred: Dword = 0;
+    if unsafe { GetOverlappedResult(handle, ov, &mut transferred, 1) } != 0 {
+        return Ok(transferred as usize);
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING {
+        // Cannot safely establish IRP completion; abort to prevent kernel DMA/write to freed stack!
+        std::process::abort();
+    }
+    if err == ERROR_OPERATION_ABORTED {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "named pipe I/O cancelled after timeout",
+        ));
+    }
+    if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_HANDLE_EOF {
+        return if is_read {
+            Ok(0)
+        } else {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe broken"))
+        };
+    }
+    Err(io::Error::from_raw_os_error(err as i32))
 }
 
 fn create_pipe_instance(pipe_w: &[u16], first_instance: bool) -> Result<OwnedHandle, IpcError> {
@@ -479,7 +762,8 @@ fn create_pipe_instance(pipe_w: &[u16], first_instance: bool) -> Result<OwnedHan
 }
 
 /// Bound private Windows Named Pipe server enforcing `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-/// `PIPE_REJECT_REMOTE_CLIENTS`, and atomic `SE_DACL_PROTECTED` current-user-only DACL.
+/// `PIPE_REJECT_REMOTE_CLIENTS`, atomic `SE_DACL_PROTECTED` `TokenUser`-only DACL, and
+/// continuous >= 1 server-handle ownership across early disconnects and accept cycles.
 pub struct BoundPrivateNamedPipe {
     pipe_name: String,
     pipe_w: Vec<u16>,
@@ -491,7 +775,9 @@ impl BoundPrivateNamedPipe {
         &self.pipe_name
     }
 
-    /// Accept the next local client connection and immediately arm the next listening instance.
+    /// Accept the next local client connection while maintaining continuous ownership of the pipe
+    /// name (reusing the listening instance on early client disconnect and arming the next
+    /// instance BEFORE handing off the connected stream).
     pub fn accept(&mut self) -> Result<WindowsNamedPipeStream, IpcError> {
         loop {
             let listening = match self.pending.take() {
@@ -527,29 +813,58 @@ impl BoundPrivateNamedPipe {
                         == 0
                     {
                         let res_err = unsafe { GetLastError() };
+                        if res_err == ERROR_IO_INCOMPLETE || res_err == ERROR_IO_PENDING {
+                            let _ = cancel_and_drain_overlapped(listening.raw(), &mut ov, true);
+                            self.pending = Some(listening);
+                            return Err(IpcError::Io(io::Error::from_raw_os_error(res_err as i32)));
+                        }
                         if res_err == ERROR_NO_DATA || res_err == ERROR_BROKEN_PIPE {
                             client_disconnected_early = true;
                         } else {
+                            self.pending = Some(listening);
                             return Err(IpcError::Io(io::Error::from_raw_os_error(res_err as i32)));
                         }
                     }
                 } else if err == ERROR_NO_DATA || err == ERROR_BROKEN_PIPE {
                     client_disconnected_early = true;
                 } else if err != ERROR_PIPE_CONNECTED {
+                    self.pending = Some(listening);
                     return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
                 }
             }
 
             if client_disconnected_early {
-                unsafe {
-                    let _ = DisconnectNamedPipe(listening.raw());
+                // Reuse the exact same server instance via `DisconnectNamedPipe` so we NEVER close
+                // the last server handle or relinquish ownership of the pipe name!
+                if unsafe { DisconnectNamedPipe(listening.raw()) } == 0 {
+                    let err = io::Error::last_os_error();
+                    // Arm replacement BEFORE dropping the failed handle so pipe ownership holds.
+                    if let Ok(next) = create_pipe_instance(&self.pipe_w, false) {
+                        self.pending = Some(next);
+                    }
+                    drop(listening);
+                    return Err(IpcError::Io(err));
                 }
-                drop(listening);
+                self.pending = Some(listening);
                 continue;
             }
 
-            // Arm the next listening instance immediately so concurrent clients do not race.
-            self.pending = create_pipe_instance(&self.pipe_w, false).ok();
+            // Arm the next listening instance BEFORE returning `listening` so server handle count
+            // never drops to 0. Propagate all unexpected errors instead of swallowing them.
+            match create_pipe_instance(&self.pipe_w, false) {
+                Ok(next) => self.pending = Some(next),
+                Err(IpcError::Io(ref e)) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    // Capacity saturated (all worker instances busy; >= 16 handles still open).
+                    self.pending = None;
+                }
+                Err(e) => {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(listening.raw());
+                    }
+                    self.pending = Some(listening);
+                    return Err(e);
+                }
+            }
 
             return Ok(WindowsNamedPipeStream {
                 handle: listening,
@@ -575,104 +890,206 @@ pub fn bind_private_named_pipe(pipe_name: &str) -> Result<BoundPrivateNamedPipe,
     })
 }
 
-/// Atomically create or verify a dedicated Windows runtime directory with `SE_DACL_PROTECTED`
-/// current-user-only DACL (rejecting junctions/symlinks/reparse points and loose inherited ACLs).
-pub fn ensure_private_runtime_dir(dir: &Path) -> Result<(), IpcError> {
-    let dir_w = path_to_wide_null(dir)?;
-    let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
-    let sa = sd.as_security_attributes();
-    let created = unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) };
-    if created == 0 {
-        let err = unsafe { GetLastError() };
-        if err != ERROR_ALREADY_EXISTS {
-            return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
-        }
-    }
-    let raw = unsafe {
-        CreateFileW(
-            dir_w.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    };
-    let handle = OwnedHandle::new(raw)?;
-    let mut info = ByHandleFileInformation {
-        dw_file_attributes: 0,
-        ft_creation_time: [0; 2],
-        ft_last_access_time: [0; 2],
-        ft_last_write_time: [0; 2],
-        dw_volume_serial_number: 0,
-        n_file_size_high: 0,
-        n_file_size_low: 0,
-        n_number_of_links: 0,
-        n_file_index_high: 0,
-        n_file_index_low: 0,
-    };
-    if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
-        return Err(IpcError::Io(io::Error::last_os_error()));
-    }
-    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-    {
-        return Err(IpcError::UnsafeSocketPath(
-            "runtime directory is not a real non-reparse directory".into(),
-        ));
-    }
-    verify_object_owner_and_dacl(handle.raw(), SE_FILE_OBJECT, "runtime directory")?;
-    Ok(())
+/// Pinned, non-deletable private Windows runtime directory holding an exclusive `daemon.lock`
+/// lease preventing concurrent replacement or multi-daemon token overwrite across distinct pipes.
+pub struct BoundPrivateRuntimeDir {
+    dir_path: PathBuf,
+    // Drop the exclusive DELETE_ON_CLOSE lease BEFORE releasing the pinned directory handle.
+    _lease_file: OwnedHandle,
+    pinned_dir: OwnedHandle,
 }
 
-/// Write a bearer token atomically into a `SE_DACL_PROTECTED` current-user-only Windows file,
-/// rejecting symlinks/junctions/reparse points on both the file and its immediate parent.
-pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), IpcError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let pmeta = fs::symlink_metadata(parent)?;
-        if pmeta.file_type().is_symlink()
-            || (pmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || !pmeta.file_type().is_dir()
+impl BoundPrivateRuntimeDir {
+    /// Atomically create or verify a dedicated `SE_DACL_PROTECTED` (`TokenUser`-only) Windows
+    /// runtime directory, pin it without `FILE_SHARE_DELETE` (MS-FSA §2.1.5.1.2.2), and acquire an
+    /// exclusive directory-relative `daemon.lock` lease (`IpcError::AlreadyRunning` if held).
+    pub fn open_or_create(dir: &Path) -> Result<Self, IpcError> {
+        reject_reparse_ancestors(dir)?;
+        let abs = std::path::absolute(dir)?;
+        let dir_w = path_to_wide_null(&abs)?;
+        let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
+        let sa = sd.as_security_attributes();
+        let created = unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) };
+        if created == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_ALREADY_EXISTS {
+                return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
+            }
+        }
+        // Open with `FILE_LIST_DIRECTORY` and WITHOUT `FILE_SHARE_DELETE` so Windows prevents
+        // renaming or replacing the verified runtime directory while this handle is held!
+        let raw = unsafe {
+            CreateFileW(
+                dir_w.as_ptr(),
+                FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        let pinned_dir = OwnedHandle::new(raw)?;
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(pinned_dir.raw(), &mut info) } == 0 {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
         {
             return Err(IpcError::UnsafeSocketPath(
-                "token file parent is a reparse point or not a directory".into(),
+                "runtime directory is not a real non-reparse directory".into(),
             ));
         }
+        verify_object_owner_and_dacl(
+            pinned_dir.raw(),
+            SE_FILE_OBJECT,
+            FILE_ALL_ACCESS,
+            "runtime directory",
+        )?;
+
+        // Acquire exclusive directory-relative `daemon.lock` lease via `NtCreateFile(RootDirectory)`.
+        let mut lock_sd = ProtectedSecurityDescriptor::current_user_only()?;
+        let lease_file = match nt_create_file_relative(
+            pinned_dir.raw(),
+            "daemon.lock",
+            FILE_WRITE_DATA | READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            0, // Exclusive share mode: second daemon fails closed with STATUS_SHARING_VIOLATION!
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_DELETE_ON_CLOSE
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+            lock_sd.as_sd_ptr(),
+        ) {
+            Ok(h) => h,
+            Err(status)
+                if status == STATUS_SHARING_VIOLATION || status == STATUS_DELETE_PENDING =>
+            {
+                return Err(IpcError::AlreadyRunning);
+            }
+            Err(status) => {
+                return Err(IpcError::UnsafeSocketPath(format!(
+                    "failed to acquire exclusive Windows runtime lease (NTSTATUS=0x{:08x})",
+                    status as u32
+                )));
+            }
+        };
+        verify_private_file_handle(lease_file.raw())?;
+
+        Ok(Self {
+            dir_path: abs,
+            pinned_dir,
+            _lease_file: lease_file,
+        })
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(IpcError::UnsafeSocketPath(
-                "token file path is a symlink or reparse point".into(),
-            ));
-        }
-        fs::remove_file(path)?;
+
+    pub fn path(&self) -> &Path {
+        &self.dir_path
     }
-    let path_w = path_to_wide_null(path)?;
-    let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
-    let sa = sd.as_security_attributes();
-    let raw = unsafe {
-        CreateFileW(
-            path_w.as_ptr(),
-            GENERIC_WRITE,
+
+    /// Create and verify a `SE_DACL_PROTECTED` token file strictly relative to the pinned runtime
+    /// directory handle (`NtCreateFile(RootDirectory)`), verifying handle security BEFORE writing
+    /// any bearer secret bytes.
+    pub fn write_token_file(&self, filename: &str, token: &str) -> Result<PathBuf, IpcError> {
+        let _ = validate_single_child_filename(filename)?;
+
+        // Remove any existing non-reparse token file relative to `self.pinned_dir`.
+        match nt_create_file_relative(
+            self.pinned_dir.raw(),
+            filename,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             0,
-            &sa,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null_mut(),
+        ) {
+            Ok(existing) => {
+                let mut info = ByHandleFileInformation::default();
+                if unsafe { GetFileInformationByHandle(existing.raw(), &mut info) } == 0 {
+                    return Err(IpcError::Io(io::Error::last_os_error()));
+                }
+                if (info.dw_file_attributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                    != 0
+                {
+                    return Err(IpcError::UnsafeSocketPath(
+                        "existing token entry is a reparse point or directory".into(),
+                    ));
+                }
+                let disp = FileDispositionInfo { delete_file: 1 };
+                if unsafe {
+                    SetFileInformationByHandle(
+                        existing.raw(),
+                        FILE_DISPOSITION_INFO,
+                        (&disp as *const FileDispositionInfo).cast(),
+                        std::mem::size_of::<FileDispositionInfo>() as Dword,
+                    )
+                } == 0
+                {
+                    return Err(IpcError::Io(io::Error::last_os_error()));
+                }
+                drop(existing);
+            }
+            Err(status) if status == STATUS_OBJECT_NAME_NOT_FOUND => {}
+            Err(status) => {
+                return Err(IpcError::UnsafeSocketPath(format!(
+                    "failed to inspect existing token file (NTSTATUS=0x{:08x})",
+                    status as u32
+                )));
+            }
+        }
+
+        let mut file_sd = ProtectedSecurityDescriptor::current_user_only()?;
+        let created = nt_create_file_relative(
+            self.pinned_dir.raw(),
+            filename,
+            FILE_WRITE_DATA | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            file_sd.as_sd_ptr(),
         )
-    };
-    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        .map_err(|status| {
+            IpcError::UnsafeSocketPath(format!(
+                "failed to create directory-relative token file (NTSTATUS=0x{:08x})",
+                status as u32
+            ))
+        })?;
+
+        // Verify the freshly created file handle's attributes, link count, owner, and DACL BEFORE
+        // writing a single byte of the bearer token!
+        verify_private_file_handle(created.raw())?;
+
+        // SAFETY: `created` is a freshly created, exclusively owned Win32 file handle.
+        let mut f = unsafe { File::from_raw_handle(created.into_raw()) };
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(self.dir_path.join(filename))
+    }
+}
+
+/// Verify an already-opened Windows file handle (opened with `READ_CONTROL | FILE_READ_ATTRIBUTES`
+/// and `FILE_FLAG_OPEN_REPARSE_POINT`) is a real non-reparse regular file with link count 1,
+/// owned by `TokenUser`, and protected by a single `NO_INHERITANCE` `TokenUser`-only DACL.
+pub fn verify_private_file_handle(handle: RawHandle) -> Result<(), IpcError> {
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
         return Err(IpcError::Io(io::Error::last_os_error()));
     }
-    // SAFETY: `raw` is a freshly created, exclusively owned Win32 file handle.
-    let mut f = unsafe { File::from_raw_handle(raw) };
-    f.write_all(token.as_bytes())?;
-    f.flush()?;
-    f.sync_all()?;
-    Ok(())
+    if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+        return Err(IpcError::UnsafeSocketPath(
+            "private file handle is a reparse point or directory".into(),
+        ));
+    }
+    if info.n_number_of_links != 1 {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "private file handle has unexpected hard-link count ({})",
+            info.n_number_of_links
+        )));
+    }
+    verify_object_owner_and_dacl(handle, SE_FILE_OBJECT, FILE_ALL_ACCESS, "private file")
 }
 
 /// Connected Windows Named Pipe stream with overlapped timeout/deadline enforcement and kernel
@@ -700,8 +1117,9 @@ impl Drop for WindowsNamedPipeStream {
 
 impl WindowsNamedPipeStream {
     /// Connect to a local private Windows Named Pipe with `SECURITY_IDENTIFICATION` (blocking
-    /// server impersonation) and verify the pipe server's owner SID, `SE_DACL_PROTECTED`,
-    /// non-null DACL, and exact `TokenUser`-only ACEs BEFORE sending any bearer token bytes!
+    /// server impersonation) and verify the pipe server's exact `TokenUser` owner SID,
+    /// `SE_DACL_PROTECTED`, non-null single-ACE DACL, `NO_INHERITANCE`, and `FILE_ALL_ACCESS`
+    /// BEFORE sending any bearer token bytes!
     pub fn connect(pipe_name: &str, timeout: Duration) -> Result<Self, IpcError> {
         validate_windows_pipe_name(pipe_name)?;
         let pipe_w = to_wide_null(pipe_name)?;
@@ -739,7 +1157,12 @@ impl WindowsNamedPipeStream {
             return Err(IpcError::Io(io::Error::from_raw_os_error(err as i32)));
         };
 
-        verify_object_owner_and_dacl(handle.raw(), SE_KERNEL_OBJECT, "named pipe server")?;
+        verify_object_owner_and_dacl(
+            handle.raw(),
+            SE_KERNEL_OBJECT,
+            FILE_ALL_ACCESS,
+            "named pipe server",
+        )?;
 
         Ok(Self {
             handle,
@@ -775,7 +1198,7 @@ impl WindowsNamedPipeStream {
             let Some(rem) = dl.checked_duration_since(Instant::now()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "named pipe absolute I/O deadline exceeded",
+                    "named pipe I/O deadline exceeded",
                 ));
             };
             Ok(Some(match timeout {
@@ -787,10 +1210,15 @@ impl WindowsNamedPipeStream {
         }
     }
 
-    /// Server-side kernel peer verification AFTER reading the first request frame:
-    /// uses `ImpersonateNamedPipeClient` + `OpenThreadToken` + fail-abort `RevertToSelf` to
-    /// verify the connected client's exact `TokenUser` SID matches our process `TokenUser` SID
-    /// and is NOT an AppContainer token (zero PID-reuse race), returning the client PID for audit.
+    /// Server-side kernel peer verification AFTER reading the minimal 4-byte frame length header
+    /// (BEFORE allocating or parsing the request body):
+    /// 1. Uses `ImpersonateNamedPipeClient` + `OpenThreadToken` + fail-abort `RevertToSelf` to
+    ///    verify the connected client's exact `TokenUser` SID matches our process `TokenUser` SID.
+    /// 2. Opens the live client process via `GetNamedPipeClientProcessId` +
+    ///    `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `OpenProcessToken(TOKEN_QUERY)`,
+    ///    re-verifies `TokenUser` SID (closing PID-reuse), and authoritatively verifies
+    ///    `TokenIsAppContainer == 0` on the client's PRIMARY process token (reconciling client
+    ///    `SECURITY_IDENTIFICATION` with Microsoft's `GetTokenInformation` AppContainer contract).
     pub fn verify_connected_client_identity(&self) -> Result<u32, IpcError> {
         let my_user_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_USER)?;
         let my_user_sid = unsafe { (&*(my_user_buf.as_ptr().cast::<TokenUser>())).user.sid };
@@ -830,19 +1258,8 @@ impl WindowsNamedPipeStream {
                 expected: 1,
             });
         }
-        let mut is_app_container: Dword = 1;
-        let mut ret_len: Dword = 0;
-        if unsafe {
-            GetTokenInformation(
-                client_tok.raw(),
-                TOKEN_INFORMATION_CLASS_IS_APP_CONTAINER,
-                (&mut is_app_container as *mut Dword).cast(),
-                std::mem::size_of::<Dword>() as Dword,
-                &mut ret_len,
-            )
-        } == 0
-            || is_app_container != 0
-        {
+        // Fail fast if the thread token itself already reports AppContainer.
+        if token_dword_info(client_tok.raw(), TOKEN_INFORMATION_CLASS_IS_APP_CONTAINER)? != 0 {
             return Err(IpcError::PeerUidMismatch {
                 peer: 0,
                 expected: 1,
@@ -851,40 +1268,52 @@ impl WindowsNamedPipeStream {
         drop(_revert);
 
         let mut client_pid: Dword = 0;
-        if unsafe { GetNamedPipeClientProcessId(self.handle.raw(), &mut client_pid) } == 0 {
+        if unsafe { GetNamedPipeClientProcessId(self.handle.raw(), &mut client_pid) } == 0
+            || client_pid == 0
+        {
             return Err(IpcError::Io(io::Error::last_os_error()));
         }
+
+        // Authoritative primary-token check: `TokenIsAppContainer` on a `TokenPrimary` handle is
+        // immune to the `SecurityIdentification` impersonation caveat documented by Microsoft.
+        let proc_handle = OwnedHandle::new(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid)
+        })?;
+        let mut raw_proc_tok: Handle = ptr::null_mut();
+        if unsafe { OpenProcessToken(proc_handle.raw(), TOKEN_QUERY, &mut raw_proc_tok) } == 0 {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        let proc_tok = OwnedHandle::new(raw_proc_tok)?;
+        let proc_user_buf = token_info_from_handle(proc_tok.raw(), TOKEN_INFORMATION_CLASS_USER)?;
+        let proc_user_sid = unsafe { (&*(proc_user_buf.as_ptr().cast::<TokenUser>())).user.sid };
+        if proc_user_sid.is_null() || unsafe { EqualSid(proc_user_sid, my_user_sid) } == 0 {
+            return Err(IpcError::PeerUidMismatch {
+                peer: 0,
+                expected: 1,
+            });
+        }
+        verify_token_not_app_container(proc_tok.raw())?;
+
         Ok(client_pid)
     }
 
-    fn wait_overlapped(
+    fn finish_overlapped(
         &self,
         ov: &mut Overlapped,
+        immediate_ok: bool,
         timeout: Option<Duration>,
         is_read: bool,
     ) -> io::Result<usize> {
-        let wait_ms = timeout
-            .map(|d| d.as_millis().min(Dword::MAX as u128).max(1) as Dword)
-            .unwrap_or(Dword::MAX);
-        let rc = unsafe { WaitForSingleObject(ov.h_event, wait_ms) };
-        if rc == WAIT_TIMEOUT {
-            // Cancel pending IRP and MANDATORILY wait for `GetOverlappedResult(..., TRUE)` before
-            // returning so the kernel never accesses our stack `OVERLAPPED` or buffer after return!
-            unsafe {
-                let _ = CancelIoEx(self.handle.raw(), ov);
-            }
+        if immediate_ok {
             let mut transferred: Dword = 0;
             if unsafe { GetOverlappedResult(self.handle.raw(), ov, &mut transferred, 1) } != 0 {
                 return Ok(transferred as usize);
             }
             let err = unsafe { GetLastError() };
-            if err == ERROR_OPERATION_ABORTED {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "named pipe I/O timed out",
-                ));
+            if err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING {
+                return cancel_and_drain_overlapped(self.handle.raw(), ov, is_read);
             }
-            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_HANDLE_EOF {
                 return if is_read {
                     Ok(0)
                 } else {
@@ -893,13 +1322,21 @@ impl WindowsNamedPipeStream {
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        if rc != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut transferred: Dword = 0;
-        if unsafe { GetOverlappedResult(self.handle.raw(), ov, &mut transferred, 1) } == 0 {
+
+        let wait_ms = timeout
+            .map(|d| d.as_millis().min(Dword::MAX as u128).max(1) as Dword)
+            .unwrap_or(Dword::MAX);
+        let rc = unsafe { WaitForSingleObject(ov.h_event, wait_ms) };
+        if rc == WAIT_OBJECT_0 {
+            let mut transferred: Dword = 0;
+            if unsafe { GetOverlappedResult(self.handle.raw(), ov, &mut transferred, 1) } != 0 {
+                return Ok(transferred as usize);
+            }
             let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+            if err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING {
+                return cancel_and_drain_overlapped(self.handle.raw(), ov, is_read);
+            }
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_HANDLE_EOF {
                 return if is_read {
                     Ok(0)
                 } else {
@@ -908,19 +1345,29 @@ impl WindowsNamedPipeStream {
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        Ok(transferred as usize)
+        if rc == WAIT_TIMEOUT {
+            return cancel_and_drain_overlapped(self.handle.raw(), ov, is_read);
+        }
+
+        // ANY other wait failure (`WAIT_FAILED`, `WAIT_ABANDONED`, etc.): capture original OS error,
+        // ALWAYS cancel and drain the pending IRP before returning so stack storage cannot dangle!
+        let orig_err = io::Error::last_os_error();
+        let _ = cancel_and_drain_overlapped(self.handle.raw(), ov, is_read);
+        Err(orig_err)
     }
 }
 
 fn verify_object_owner_and_dacl(
     handle: Handle,
     object_type: Dword,
+    expected_access_mask: Dword,
     label: &str,
 ) -> Result<(), IpcError> {
     let user_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_USER)?;
     let user_sid = unsafe { (&*(user_buf.as_ptr().cast::<TokenUser>())).user.sid };
-    let owner_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_OWNER)?;
-    let token_owner_sid = unsafe { (&*(owner_buf.as_ptr().cast::<TokenOwner>())).owner };
+    if user_sid.is_null() {
+        return Err(IpcError::Io(io::Error::other("TokenUser SID was null")));
+    }
 
     let mut obj_owner_sid: *mut c_void = ptr::null_mut();
     let mut dacl: *mut c_void = ptr::null_mut();
@@ -943,10 +1390,8 @@ fn verify_object_owner_and_dacl(
             "GetSecurityInfo({label}) failed (err={rc})"
         )));
     }
-    let owner_ok = unsafe {
-        EqualSid(obj_owner_sid, token_owner_sid) != 0 || EqualSid(obj_owner_sid, user_sid) != 0
-    };
-    if !owner_ok {
+    // Require exact `TokenUser` SID ownership (never accept shared `BUILTIN\Administrators` group).
+    if unsafe { EqualSid(obj_owner_sid, user_sid) } == 0 {
         return Err(IpcError::PeerUidMismatch {
             peer: 0,
             expected: 1,
@@ -971,23 +1416,24 @@ fn verify_object_owner_and_dacl(
     let mut entries_ptr: *mut ExplicitAccessW = ptr::null_mut();
     let acl_rc = unsafe { GetExplicitEntriesFromAclW(dacl, &mut entry_count, &mut entries_ptr) };
     let _entries_guard = OwnedLocalAlloc(entries_ptr.cast());
-    if acl_rc != 0 || entry_count == 0 || entries_ptr.is_null() {
+    if acl_rc != 0 || entry_count != 1 || entries_ptr.is_null() {
         return Err(IpcError::UnsafeSocketPath(format!(
-            "{label} DACL inspection failed (err={acl_rc}, count={entry_count})"
+            "{label} DACL must contain exactly 1 explicit ACE (err={acl_rc}, count={entry_count})"
         )));
     }
-    let entries = unsafe { std::slice::from_raw_parts(entries_ptr, entry_count as usize) };
-    for entry in entries {
-        let trustee_sid = entry.trustee.ptstr_name.cast::<c_void>();
-        if entry.grf_access_mode != GRANT_ACCESS
-            || entry.trustee.trustee_form != TRUSTEE_IS_SID
-            || trustee_sid.is_null()
-            || unsafe { EqualSid(trustee_sid, user_sid) } == 0
-        {
-            return Err(IpcError::UnsafeSocketPath(format!(
-                "{label} DACL contains non-owner or unexpected ACE"
-            )));
-        }
+    let entry = unsafe { &*entries_ptr };
+    let trustee_sid = entry.trustee.ptstr_name.cast::<c_void>();
+    if entry.grf_access_mode != GRANT_ACCESS
+        || entry.grf_inheritance != NO_INHERITANCE
+        || entry.grf_access_permissions != expected_access_mask
+        || entry.trustee.trustee_form != TRUSTEE_IS_SID
+        || trustee_sid.is_null()
+        || unsafe { EqualSid(trustee_sid, user_sid) } == 0
+    {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "{label} DACL ACE mismatch (mode={}, inherit=0x{:x}, mask=0x{:x})",
+            entry.grf_access_mode, entry.grf_inheritance, entry.grf_access_permissions
+        )));
     }
     Ok(())
 }
@@ -1007,24 +1453,25 @@ impl Read for WindowsNamedPipeStream {
             offset_high: 0,
             h_event: event.raw(),
         };
-        let mut nread: Dword = 0;
+        // Microsoft overlapped `ReadFile` contract: pass NULL for `lpNumberOfBytesRead` and
+        // retrieve transferred byte count via `GetOverlappedResult`.
         let ok = unsafe {
             ReadFile(
                 self.handle.raw(),
                 buf.as_mut_ptr().cast(),
                 to_read,
-                &mut nread,
+                ptr::null_mut(),
                 &mut ov,
             )
         };
         if ok != 0 {
-            return Ok(nread as usize);
+            return self.finish_overlapped(&mut ov, true, eff_timeout, true);
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_IO_PENDING {
-            return self.wait_overlapped(&mut ov, eff_timeout, true);
+            return self.finish_overlapped(&mut ov, false, eff_timeout, true);
         }
-        if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+        if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_HANDLE_EOF {
             return Ok(0);
         }
         Err(io::Error::from_raw_os_error(err as i32))
@@ -1046,22 +1493,23 @@ impl Write for WindowsNamedPipeStream {
             offset_high: 0,
             h_event: event.raw(),
         };
-        let mut written: Dword = 0;
+        // Microsoft overlapped `WriteFile` contract: pass NULL for `lpNumberOfBytesWritten` and
+        // retrieve transferred byte count via `GetOverlappedResult`.
         let ok = unsafe {
             WriteFile(
                 self.handle.raw(),
                 buf.as_ptr().cast(),
                 to_write,
-                &mut written,
+                ptr::null_mut(),
                 &mut ov,
             )
         };
         if ok != 0 {
-            return Ok(written as usize);
+            return self.finish_overlapped(&mut ov, true, eff_timeout, false);
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_IO_PENDING {
-            return self.wait_overlapped(&mut ov, eff_timeout, false);
+            return self.finish_overlapped(&mut ov, false, eff_timeout, false);
         }
         if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe broken"));
@@ -1071,5 +1519,243 @@ impl Write for WindowsNamedPipeStream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::SecretToken;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
+    const TOKEN_DUPLICATE: Dword = 0x0002;
+    const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+    const SECURITY_IMPERSONATION_LEVEL_IDENTIFICATION: Dword = 1;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn DuplicateTokenEx(
+            h_existing_token: Handle,
+            dw_desired_access: Dword,
+            lp_token_attributes: *const SecurityAttributes,
+            impersonation_level: Dword,
+            token_type: Dword,
+            ph_new_token: *mut Handle,
+        ) -> Bool;
+        fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: *const u16,
+            ppsid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateLowBoxToken(
+            token_handle: *mut Handle,
+            existing_token_handle: Handle,
+            desired_access: Dword,
+            object_attributes: *mut ObjectAttributes,
+            package_sid: *mut c_void,
+            capability_count: Dword,
+            capabilities: *const SidAndAttributes,
+            handle_count: Dword,
+            handles: *mut Handle,
+        ) -> NtStatus;
+    }
+
+    #[test]
+    fn app_container_and_identification_tokens_are_rejected_while_primary_token_passes() {
+        let mut raw_proc_tok: Handle = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                    &mut raw_proc_tok,
+                )
+            },
+            0
+        );
+        let proc_tok = OwnedHandle::new(raw_proc_tok).unwrap();
+
+        // 1. Live non-AppContainer primary token succeeds.
+        assert!(verify_token_not_app_container(proc_tok.raw()).is_ok());
+
+        // 2. Identification-level impersonation token MUST fail closed (Microsoft caveat M2).
+        let mut raw_ident_tok: Handle = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    proc_tok.raw(),
+                    TOKEN_QUERY,
+                    ptr::null(),
+                    SECURITY_IMPERSONATION_LEVEL_IDENTIFICATION,
+                    TOKEN_TYPE_IMPERSONATION,
+                    &mut raw_ident_tok,
+                )
+            },
+            0
+        );
+        let ident_tok = OwnedHandle::new(raw_ident_tok).unwrap();
+        assert!(matches!(
+            verify_token_not_app_container(ident_tok.raw()),
+            Err(IpcError::PeerUidMismatch { .. })
+        ));
+
+        // 3. Genuine Windows kernel primary AppContainer lowbox token MUST fail closed!
+        let app_name_w = to_wide_null("rust-browser-win-ipc-test-appcontainer").unwrap();
+        let mut pkg_sid: *mut c_void = ptr::null_mut();
+        let hr =
+            unsafe { DeriveAppContainerSidFromAppContainerName(app_name_w.as_ptr(), &mut pkg_sid) };
+        assert_eq!(hr, 0, "DeriveAppContainerSidFromAppContainerName failed");
+        assert!(!pkg_sid.is_null());
+
+        let mut raw_lowbox: Handle = ptr::null_mut();
+        let mut oa = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as Dword,
+            root_directory: ptr::null_mut(),
+            object_name: ptr::null_mut(),
+            attributes: 0,
+            security_descriptor: ptr::null_mut(),
+            security_quality_of_service: ptr::null_mut(),
+        };
+        let status = unsafe {
+            NtCreateLowBoxToken(
+                &mut raw_lowbox,
+                proc_tok.raw(),
+                TOKEN_QUERY,
+                &mut oa,
+                pkg_sid,
+                0,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+            )
+        };
+        unsafe {
+            let _ = FreeSid(pkg_sid);
+        }
+        assert!(
+            status >= 0,
+            "NtCreateLowBoxToken failed: 0x{:08x}",
+            status as u32
+        );
+        let lowbox_tok = OwnedHandle::new(raw_lowbox).unwrap();
+        assert!(matches!(
+            verify_token_not_app_container(lowbox_tok.raw()),
+            Err(IpcError::PeerUidMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn runtime_dir_pins_directory_enforces_exclusive_lease_and_verifies_token_dacl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_path = tmp.path().join("rt-locked");
+        let bound_rt = BoundPrivateRuntimeDir::open_or_create(&runtime_path).unwrap();
+
+        // Duplicate runtime directory open MUST fail with AlreadyRunning (M7).
+        assert!(matches!(
+            BoundPrivateRuntimeDir::open_or_create(&runtime_path),
+            Err(IpcError::AlreadyRunning)
+        ));
+
+        // Renaming the pinned runtime directory while held MUST fail (M3).
+        let renamed = tmp.path().join("rt-hijacked");
+        assert!(
+            fs::rename(&runtime_path, &renamed).is_err(),
+            "pinned runtime directory without FILE_SHARE_DELETE must resist rename"
+        );
+
+        // Directory-relative token provisioning succeeds and passes strict handle/DACL verification.
+        let tok = SecretToken::generate().unwrap();
+        let token_path = bound_rt
+            .write_token_file("daemon.token", tok.as_str())
+            .unwrap();
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&token_path)
+            .unwrap();
+        verify_private_file_handle(opened.as_raw_handle()).unwrap();
+        drop(opened);
+
+        // A default inherited-ACL file MUST fail `verify_private_file_handle`!
+        let loose_file = tmp.path().join("loose.token");
+        fs::write(&loose_file, tok.as_str()).unwrap();
+        let loose_opened = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&loose_file)
+            .unwrap();
+        assert!(verify_private_file_handle(loose_opened.as_raw_handle()).is_err());
+
+        // Releasing the bound runtime dir releases the exclusive lease cleanly.
+        drop(bound_rt);
+        let rebound = BoundPrivateRuntimeDir::open_or_create(&runtime_path).unwrap();
+        drop(rebound);
+    }
+
+    #[test]
+    fn named_pipe_recovers_from_early_disconnect_without_losing_exclusivity_and_enforces_deadlines()
+    {
+        let nonce = SecretToken::generate().unwrap();
+        let pipe_name = format!(r"\\.\pipe\rust-browser-rec-{}", &nonce.as_str()[..16]);
+        let mut bound = bind_private_named_pipe(&pipe_name).unwrap();
+
+        // Spawn a client that connects and IMMEDIATELY closes without writing (early disconnect),
+        // followed by a stalled client that triggers overlapped read deadline cancellation.
+        let p_client = pipe_name.clone();
+        let client_thread = std::thread::spawn(move || {
+            let early = WindowsNamedPipeStream::connect(&p_client, Duration::from_secs(2)).unwrap();
+            drop(early);
+
+            // While early disconnect is recovering, duplicate first-instance bind MUST still fail!
+            assert!(matches!(
+                bind_private_named_pipe(&p_client),
+                Err(IpcError::AlreadyRunning)
+            ));
+
+            // Stalled client: connects and sleeps 600ms without writing so server hits 150ms deadline.
+            let stalled =
+                WindowsNamedPipeStream::connect(&p_client, Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            drop(stalled);
+        });
+
+        // Server accepts (transparently handles early disconnect OR accepts the second client).
+        let mut s1 = bound.accept().unwrap();
+        let mut probe = [0u8; 4];
+        s1.set_read_deadline(Some(Instant::now() + Duration::from_millis(150)));
+        let r1 = s1.read_exact(&mut probe);
+        if let Err(ref e) = r1
+            && e.kind() == io::ErrorKind::UnexpectedEof
+        {
+            // Early disconnect finished ConnectNamedPipe before closing; accept the stalled client!
+            drop(s1);
+            assert!(matches!(
+                bind_private_named_pipe(&pipe_name),
+                Err(IpcError::AlreadyRunning)
+            ));
+            let mut s2 = bound.accept().unwrap();
+            s2.set_read_deadline(Some(Instant::now() + Duration::from_millis(150)));
+            let t0 = Instant::now();
+            let err = s2.read_exact(&mut probe).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        } else {
+            let err = r1.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+
+        client_thread.join().unwrap();
     }
 }

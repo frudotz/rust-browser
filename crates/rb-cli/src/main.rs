@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use rb_agent_daemon::DaemonClient;
 use rb_core::SecurityInvariants;
 #[cfg(any(unix, windows))]
+use rb_core::crypto::{SecretToken, zeroize_bytes};
+#[cfg(any(unix, windows))]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileKind, ProfileManager};
@@ -38,6 +40,64 @@ use rb_updater::{
 
 fn find_sibling_worker() -> Option<PathBuf> {
     find_sibling_worker_binary()
+}
+
+#[cfg(any(unix, windows))]
+fn read_verified_private_token(path: &str) -> Result<SecretToken, String> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Include READ_CONTROL so `verify_private_file_handle` can inspect Owner + DACL!
+        opts.access_mode(0x8000_0000 | 0x0002_0000);
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path).map_err(|e| format!("open_failed: {e}"))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("metadata_failed: {e}"))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err("token_path_not_regular_file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        if md.uid() != euid {
+            return Err("token_file_not_owned_by_current_user".into());
+        }
+        if (md.permissions().mode() & 0o077) != 0 {
+            return Err("token_file_permissions_too_permissive".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        rb_core::win_ipc::verify_private_file_handle(file.as_raw_handle())
+            .map_err(|e| format!("token_file_acl_check_failed: {e}"))?;
+    }
+    let mut buf = Vec::new();
+    file.take(257)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read_failed: {e}"))?;
+    if buf.len() > 256 {
+        zeroize_bytes(&mut buf);
+        return Err("token_file_too_large".into());
+    }
+    let parsed = match std::str::from_utf8(&buf) {
+        Ok(s) => SecretToken::from_hex_str(s.trim())
+            .map_err(|_| "token_must_be_64_char_lowercase_hex".to_string()),
+        Err(_) => Err("token_file_not_valid_utf8".into()),
+    };
+    zeroize_bytes(&mut buf);
+    parsed
 }
 
 fn read_bounded_regular_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, &'static str> {
@@ -893,6 +953,12 @@ fn main() {
                 p0_min_workflow_score: 2,
             };
             let report = scores.evaluate(security);
+            #[cfg(windows)]
+            let ipc_transport = "windows-protected-named-pipe";
+            #[cfg(unix)]
+            let ipc_transport = "unix-domain-socket-0600";
+            #[cfg(not(any(unix, windows)))]
+            let ipc_transport = "unsupported-fail-closed";
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -901,7 +967,7 @@ fn main() {
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
                         "os_key_backend": os_key_backend_name(),
-                        "daemon_ipc_transport": if cfg!(windows) { "windows-protected-named-pipe" } else { "unix-domain-socket-0600" },
+                        "daemon_ipc_transport": ipc_transport,
                     },
                     "security_gates": security,
                     "gate_evidence": {
@@ -953,25 +1019,20 @@ fn main() {
                 eprintln!("Usage: rb-cli daemon-invariants <socket_or_pipe> <token_file>");
                 std::process::exit(2);
             };
-            // Never accept bearer token via argv (`ps` exposure); read bounded non-symlink file!
-            let token_bytes = match read_bounded_regular_file(tok_file, 4096) {
-                Ok(b) => b,
+            // Never accept bearer token via argv (`ps` exposure); verify token file owner/ACL and
+            // 64-character hex format BEFORE connecting!
+            let token = match read_verified_private_token(tok_file) {
+                Ok(t) => t,
                 Err(e) => {
-                    eprintln!("failed to read token file: {e}");
-                    std::process::exit(2);
-                }
-            };
-            let token = match String::from_utf8(token_bytes) {
-                Ok(t) => t.trim().to_string(),
-                Err(_) => {
-                    eprintln!("token file is not valid UTF-8");
+                    eprintln!("failed to read verified token file: {e}");
                     std::process::exit(2);
                 }
             };
             #[cfg(unix)]
-            let client_res = DaemonClient::connect(&PathBuf::from(endpoint), token);
+            let client_res = DaemonClient::connect(&PathBuf::from(endpoint), token.as_str());
             #[cfg(windows)]
-            let client_res = DaemonClient::connect_named_pipe(endpoint, token);
+            let client_res = DaemonClient::connect_named_pipe(endpoint, token.as_str());
+            drop(token);
             let mut client = match client_res {
                 Ok(c) => c,
                 Err(e) => {
@@ -1048,7 +1109,7 @@ fn main() {
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"
             );
             eprintln!(
-                "  daemon-invariants <sock> <token_file>     Query authenticated daemon invariants"
+                "  daemon-invariants <socket_or_pipe> <token_file> Query authenticated daemon invariants"
             );
             eprintln!(
                 "  mcp                                       Serve MCP JSON-RPC 2.0 on stdio"

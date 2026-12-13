@@ -20,9 +20,7 @@ use rb_core::ipc::{AuthContext, Capability};
 #[cfg(unix)]
 use rb_core::ipc::{bind_private_unix_socket, write_private_token_file};
 #[cfg(windows)]
-use rb_core::win_ipc::{
-    bind_private_named_pipe, ensure_private_runtime_dir, write_private_token_file,
-};
+use rb_core::win_ipc::{BoundPrivateRuntimeDir, bind_private_named_pipe};
 use rb_mcp_server::McpServer;
 use rb_parser_worker::sandbox::find_sibling_worker_binary;
 
@@ -108,10 +106,16 @@ fn main() {
             .map(PathBuf::from)
             .expect("--pipe requires --runtime-dir <dir>");
 
-        if let Err(e) = ensure_private_runtime_dir(&runtime_dir) {
-            eprintln!("failed to prepare protected runtime directory: {e}");
-            std::process::exit(1);
-        }
+        // Pin the private `SE_DACL_PROTECTED` runtime directory and retain its exclusive
+        // `daemon.lock` lease for the entire lifetime of the daemon (prevents replacement &
+        // multi-daemon token overwrite across distinct pipe names).
+        let bound_runtime = match BoundPrivateRuntimeDir::open_or_create(&runtime_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("failed to acquire exclusive protected runtime directory: {e}");
+                std::process::exit(1);
+            }
+        };
 
         let bound = match bind_private_named_pipe(&pipe_name) {
             Ok(b) => b,
@@ -122,11 +126,13 @@ fn main() {
         };
 
         let tok = SecretToken::generate().expect("CSPRNG failure");
-        let token_file = runtime_dir.join("daemon.token");
-        if let Err(e) = write_private_token_file(&token_file, tok.as_str()) {
-            eprintln!("failed to provision protected token file: {e}");
-            std::process::exit(1);
-        }
+        let token_file = match bound_runtime.write_token_file("daemon.token", tok.as_str()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("failed to provision directory-relative protected token file: {e}");
+                std::process::exit(1);
+            }
+        };
 
         let auth = AuthContext::new(
             tok,
@@ -139,7 +145,7 @@ fn main() {
         let state = Arc::new(
             DaemonState::new(
                 auth,
-                runtime_dir.join("profiles"),
+                bound_runtime.path().join("profiles"),
                 find_sibling_worker_binary(),
             )
             .expect("failed to initialize daemon state"),
@@ -154,6 +160,7 @@ fn main() {
             eprintln!("daemon named pipe error: {e}");
             std::process::exit(1);
         }
+        drop(bound_runtime);
         return;
     }
 

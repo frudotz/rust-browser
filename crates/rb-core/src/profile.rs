@@ -40,7 +40,7 @@ pub enum ProfileError {
 }
 
 #[cfg(windows)]
-mod win_dir {
+pub(crate) mod win_dir {
     use super::ProfileError;
     use std::ffi::c_void;
     use std::io;
@@ -60,24 +60,24 @@ mod win_dir {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct FileTime {
-        dw_low_date_time: u32,
-        dw_high_date_time: u32,
+    pub(crate) struct FileTime {
+        pub(crate) dw_low_date_time: u32,
+        pub(crate) dw_high_date_time: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct ByHandleFileInformation {
-        dw_file_attributes: u32,
-        ft_creation_time: FileTime,
-        ft_last_access_time: FileTime,
-        ft_last_write_time: FileTime,
-        dw_volume_serial_number: u32,
-        n_file_size_high: u32,
-        n_file_size_low: u32,
-        n_number_of_links: u32,
-        n_file_index_high: u32,
-        n_file_index_low: u32,
+    pub(crate) struct ByHandleFileInformation {
+        pub(crate) dw_file_attributes: u32,
+        pub(crate) ft_creation_time: FileTime,
+        pub(crate) ft_last_access_time: FileTime,
+        pub(crate) ft_last_write_time: FileTime,
+        pub(crate) dw_volume_serial_number: u32,
+        pub(crate) n_file_size_high: u32,
+        pub(crate) n_file_size_low: u32,
+        pub(crate) n_number_of_links: u32,
+        pub(crate) n_file_index_high: u32,
+        pub(crate) n_file_index_low: u32,
     }
 
     #[link(name = "kernel32")]

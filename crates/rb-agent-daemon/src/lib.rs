@@ -30,6 +30,8 @@ use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse};
 use rb_core::ipc::{BoundPrivateSocket, bind_private_unix_socket, verify_peer_uid};
 #[cfg(any(unix, windows))]
 use rb_core::ipc::{IpcError, read_frame, write_frame};
+#[cfg(windows)]
+use rb_core::ipc::{read_frame_body, read_frame_len};
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::policy::ExternalAuthPolicy;
 use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
@@ -69,10 +71,17 @@ pub enum AuditReason {
     ExecutionError,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value")]
+pub enum AuditPeerIdentity {
+    UnixUid(u32),
+    WindowsSameUserPid(u32),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub seq: u64,
-    pub peer_uid: u32,
+    pub peer: AuditPeerIdentity,
     pub method: AuditMethod,
     pub capability: Capability,
     pub allowed: bool,
@@ -146,7 +155,7 @@ impl DaemonState {
 
     fn record_audit(
         &self,
-        peer_uid: u32,
+        peer: AuditPeerIdentity,
         method: AuditMethod,
         capability: Capability,
         allowed: bool,
@@ -159,7 +168,7 @@ impl DaemonState {
         let seq = self.audit_seq.fetch_add(1, Ordering::Relaxed) + 1;
         log.push_back(AuditEntry {
             seq,
-            peer_uid,
+            peer,
             method,
             capability,
             allowed,
@@ -167,39 +176,53 @@ impl DaemonState {
         });
     }
 
-    pub fn handle_envelope(&self, peer_uid: u32, env: &IpcEnvelope) -> IpcResponse {
+    pub fn handle_envelope(&self, peer: AuditPeerIdentity, env: &IpcEnvelope) -> IpcResponse {
+        self.handle_envelope_with_reason(peer, env).0
+    }
+
+    pub fn handle_envelope_with_reason(
+        &self,
+        peer: AuditPeerIdentity,
+        env: &IpcEnvelope,
+    ) -> (IpcResponse, AuditReason) {
         let (audit_method, expected_cap) = Self::classify_method(&env.method);
 
         if let Err(e) = self.auth.verify(env) {
             self.record_audit(
-                peer_uid,
+                peer,
                 audit_method,
                 env.required_capability,
                 false,
                 AuditReason::AuthFailed,
             );
-            return IpcResponse {
-                request_id: env.request_id,
-                ok: false,
-                result: None,
-                error: Some(e.to_string()),
-            };
+            return (
+                IpcResponse {
+                    request_id: env.request_id,
+                    ok: false,
+                    result: None,
+                    error: Some(e.to_string()),
+                },
+                AuditReason::AuthFailed,
+            );
         }
 
         if expected_cap != Some(env.required_capability) {
             self.record_audit(
-                peer_uid,
+                peer,
                 audit_method,
                 env.required_capability,
                 false,
                 AuditReason::CapabilityMismatch,
             );
-            return IpcResponse {
-                request_id: env.request_id,
-                ok: false,
-                result: None,
-                error: Some("method does not match declared capability".into()),
-            };
+            return (
+                IpcResponse {
+                    request_id: env.request_id,
+                    ok: false,
+                    result: None,
+                    error: Some("method does not match declared capability".into()),
+                },
+                AuditReason::CapabilityMismatch,
+            );
         }
 
         let res: Result<Value, (AuditReason, String)> = (|| {
@@ -345,33 +368,33 @@ impl DaemonState {
         match res {
             Ok(val) => {
                 self.record_audit(
-                    peer_uid,
+                    peer,
                     audit_method,
                     env.required_capability,
                     true,
                     AuditReason::Ok,
                 );
-                IpcResponse {
-                    request_id: env.request_id,
-                    ok: true,
-                    result: Some(val),
-                    error: None,
-                }
+                (
+                    IpcResponse {
+                        request_id: env.request_id,
+                        ok: true,
+                        result: Some(val),
+                        error: None,
+                    },
+                    AuditReason::Ok,
+                )
             }
             Err((reason, err)) => {
-                self.record_audit(
-                    peer_uid,
-                    audit_method,
-                    env.required_capability,
-                    false,
+                self.record_audit(peer, audit_method, env.required_capability, false, reason);
+                (
+                    IpcResponse {
+                        request_id: env.request_id,
+                        ok: false,
+                        result: None,
+                        error: Some(err),
+                    },
                     reason,
-                );
-                IpcResponse {
-                    request_id: env.request_id,
-                    ok: false,
-                    result: None,
-                    error: Some(err),
-                }
+                )
             }
         }
     }
@@ -401,8 +424,13 @@ pub fn handle_unix_connection(
             }
             Err(e) => return Err(e),
         };
-        let resp = state.handle_envelope(peer_uid, &env);
+        let (resp, reason) =
+            state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(peer_uid), &env);
         write_frame(&mut stream, &resp)?;
+        if reason == AuditReason::AuthFailed {
+            // Close immediately after failed bearer auth so unauthenticated clients cannot hold slots.
+            return Ok(());
+        }
     }
 }
 
@@ -491,8 +519,38 @@ pub fn handle_windows_pipe_connection(
     let mut verified_peer_pid: Option<u32> = None;
 
     loop {
-        stream.set_read_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
-        let env: IpcEnvelope = match read_frame(&mut stream) {
+        let frame_deadline = Instant::now() + SOCKET_IO_TIMEOUT;
+        stream.set_read_deadline(Some(frame_deadline));
+        // Read ONLY the 4-byte length prefix first (zero heap allocation / zero JSON parsing) so
+        // `ImpersonateNamedPipeClient` + primary-token AppContainer verification execute BEFORE
+        // allocating or parsing any untrusted payload bytes!
+        let frame_len = match read_frame_len(&mut stream) {
+            Ok(n) => n,
+            Err(IpcError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let pid = stream.verify_connected_client_identity()?;
+        match verified_peer_pid {
+            Some(first_pid) if first_pid != pid => {
+                return Err(IpcError::PeerUidMismatch {
+                    peer: pid,
+                    expected: first_pid,
+                });
+            }
+            None => verified_peer_pid = Some(pid),
+            Some(_) => {}
+        }
+        let env: IpcEnvelope = match read_frame_body(&mut stream, frame_len) {
             Ok(e) => e,
             Err(IpcError::Io(ref io_err))
                 if matches!(
@@ -508,21 +566,15 @@ pub fn handle_windows_pipe_connection(
             Err(e) => return Err(e),
         };
         stream.set_read_deadline(None);
-        let peer_id = match verified_peer_pid {
-            Some(pid) => pid,
-            None => {
-                // Microsoft Named Pipe security contract: `ImpersonateNamedPipeClient` requires
-                // at least one read on the pipe; verify exact client TokenUser SID BEFORE handling
-                // the very first request envelope!
-                let pid = stream.verify_connected_client_identity()?;
-                verified_peer_pid = Some(pid);
-                pid
-            }
-        };
-        let resp = state.handle_envelope(peer_id, &env);
+        let (resp, reason) =
+            state.handle_envelope_with_reason(AuditPeerIdentity::WindowsSameUserPid(pid), &env);
         stream.set_write_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
         write_frame(&mut stream, &resp)?;
         stream.set_write_deadline(None);
+        if reason == AuditReason::AuthFailed {
+            // Close immediately after failed bearer auth so unauthenticated clients cannot hold slots.
+            return Ok(());
+        }
     }
 }
 

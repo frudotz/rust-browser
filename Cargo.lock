@@ -976,6 +976,7 @@ dependencies = [
  "rb-storage",
  "rb-updater",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

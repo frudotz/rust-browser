@@ -39,6 +39,108 @@ pub enum ProfileError {
     Io(String),
 }
 
+#[cfg(windows)]
+mod win_dir {
+    use super::ProfileError;
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::Path;
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    /// Open a directory handle WITHOUT following reparse points and WITHOUT `FILE_SHARE_DELETE`
+    /// (preventing concurrent rename/replacement while held), returning `(handle, volume_serial, file_index)`.
+    pub(super) fn open_pinned_dir(
+        path: &Path,
+    ) -> Result<Option<(OwnedHandle, u64, u64)>, ProfileError> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        wide.push(0);
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let dev = info.dw_volume_serial_number as u64;
+        let ino = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+        Ok(Some((handle, dev, ino)))
+    }
+}
+
 /// Opaque, non-forgeable profile handle (cannot be deserialized from untrusted input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProfileHandle {
@@ -104,7 +206,29 @@ impl ProfileHandle {
         Ok(fd)
     }
 
-    #[cfg(not(unix))]
+    /// Open and pin the profile directory handle on Windows (`FILE_FLAG_OPEN_REPARSE_POINT`,
+    /// omitting `FILE_SHARE_DELETE` so the kernel blocks directory rename/deletion while held)
+    /// and verify persistent `(dwVolumeSerialNumber, nFileIndex)` identity against this handle.
+    #[cfg(windows)]
+    pub fn open_verified_dir_handle(
+        &self,
+    ) -> Result<std::os::windows::io::OwnedHandle, ProfileError> {
+        let Some((handle, dev, ino)) = win_dir::open_pinned_dir(&self.data_dir)? else {
+            return Err(ProfileError::PathBoundaryViolation);
+        };
+        if dev != self.dev || ino != self.ino {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        Ok(handle)
+    }
+
+    #[cfg(windows)]
+    pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
+        let _handle = self.open_verified_dir_handle()?;
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
         let meta = fs::symlink_metadata(&self.data_dir)
             .map_err(|_| ProfileError::PathBoundaryViolation)?;
@@ -117,9 +241,9 @@ impl ProfileHandle {
 
 pub struct ProfileManager {
     root: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     root_dev: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     root_ino: u64,
 }
 
@@ -149,7 +273,27 @@ impl ProfileManager {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
+        let root_path = root.as_ref();
+        if let Ok(meta) = fs::symlink_metadata(root_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        fs::create_dir_all(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let canonical = fs::canonicalize(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let Some((_h, root_dev, root_ino)) = win_dir::open_pinned_dir(&canonical)? else {
+            return Err(ProfileError::PathBoundaryViolation);
+        };
+        Ok(Self {
+            root: canonical,
+            root_dev,
+            root_ino,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
         let root_path = root.as_ref();
         if let Ok(meta) = fs::symlink_metadata(root_path)
@@ -264,7 +408,47 @@ impl ProfileManager {
         Ok(handle)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn open_or_create(
+        &self,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<ProfileHandle, ProfileError> {
+        Self::validate_id(id)?;
+        // Pin & verify root directory identity while creating/opening profile subdirectory.
+        let Some((_root_h, rdev, rino)) = win_dir::open_pinned_dir(&self.root)? else {
+            return Err(ProfileError::PathBoundaryViolation);
+        };
+        if rdev != self.root_dev || rino != self.root_ino {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let folder = Self::folder_name(kind, id);
+        let dir = self.root.join(&folder);
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        fs::create_dir_all(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let Some((_dir_h, dev, ino)) = win_dir::open_pinned_dir(&dir)? else {
+            return Err(ProfileError::PathBoundaryViolation);
+        };
+        let canon = fs::canonicalize(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        if !canon.starts_with(&self.root) || canon == self.root {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let handle = ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: canon,
+            dev,
+            ino,
+        };
+        handle.verify_directory_identity()?;
+        Ok(handle)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn open_or_create(
         &self,
         kind: ProfileKind,
@@ -375,9 +559,44 @@ impl ProfileManager {
         Ok(Some(handle))
     }
 
+    /// Genuinely read-only lookup for an existing profile on Windows without creating directories
+    /// or modifying permissions, using reparse-point-safe handle pinning and persistent file IDs.
+    #[cfg(windows)]
+    pub fn open_existing_readonly(
+        root: impl AsRef<Path>,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<Option<ProfileHandle>, ProfileError> {
+        Self::validate_id(id)?;
+        let root_path = root.as_ref();
+        let Some((_root_h, _rdev, _rino)) = win_dir::open_pinned_dir(root_path)? else {
+            return Ok(None);
+        };
+        let canonical_root =
+            fs::canonicalize(root_path).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let folder = Self::folder_name(kind, id);
+        let dir = canonical_root.join(&folder);
+        let Some((_dir_h, dev, ino)) = win_dir::open_pinned_dir(&dir)? else {
+            return Ok(None);
+        };
+        let canon = fs::canonicalize(&dir).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        if !canon.starts_with(&canonical_root) || canon == canonical_root {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let handle = ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: canon,
+            dev,
+            ino,
+        };
+        handle.verify_directory_identity()?;
+        Ok(Some(handle))
+    }
+
     /// Genuinely read-only lookup for an existing profile without creating directories
     /// or modifying permissions. Returns `Ok(None)` if `root` or the profile directory does not exist.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn open_existing_readonly(
         root: impl AsRef<Path>,
         kind: ProfileKind,

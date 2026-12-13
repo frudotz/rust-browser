@@ -1,5 +1,6 @@
-//! `HMAC-SHA256`-authenticated, descriptor-pinned, `File::lock()`-serialized per-profile bookmarks
-//! and secret-sanitized browsing history store with instant origin-level and full privacy wipe.
+//! `HMAC-SHA256`-authenticated, descriptor/handle-pinned, `File::lock()`-serialized per-profile
+//! bookmarks and secret-sanitized browsing history store with instant origin-level and full
+//! privacy wipe.
 //!
 //! ## Threat Model & Explicit Limitations
 //! - Per-file `HMAC-SHA256` detects tampering, truncation, and cross-profile substitution.
@@ -48,10 +49,11 @@ impl<'de> Deserialize<'de> for BrowsingOrigin {
 }
 
 impl BrowsingOrigin {
-    /// Parse an `http://` or `https://` WHATWG origin (preserving exact host including trailing dots).
+    /// Parse an `http://` or `https://` WHATWG origin (rejecting `blob:` and userinfo, preserving
+    /// exact host including trailing dots).
     pub fn parse(raw_url: &str) -> Result<Self, VaultError> {
         Ok(Self {
-            canonical: canonicalize_http_or_https_origin(raw_url, true, false)?,
+            canonical: canonicalize_http_or_https_origin(raw_url, true, false, false)?,
         })
     }
 
@@ -121,22 +123,10 @@ fn compute_state_hmac(
 }
 
 fn sanitize_browsing_url(raw: &str) -> Result<(String, String), VaultError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(VaultError::InvalidOrigin("empty or control characters"));
-    }
-    let parsed =
-        url::Url::parse(trimmed).map_err(|_| VaultError::InvalidOrigin("malformed URL"))?;
-    let url::Origin::Tuple(scheme, host, port) = parsed.origin() else {
-        return Err(VaultError::InvalidOrigin("opaque origin disallowed"));
-    };
-    if !matches!(scheme.as_str(), "https" | "http") {
-        return Err(VaultError::InvalidOrigin("disallowed URL scheme"));
-    }
-    // Preserve exact WHATWG origin tuple (including trailing dots).
-    let canonical_origin = format!("{scheme}://{host}:{port}");
+    // Delegate directly to shared WHATWG canonicalization (rejects `blob:`, preserves trailing dots).
+    let canonical_origin = canonicalize_http_or_https_origin(raw, true, false, true)?;
     // Strip userinfo, fragments, and query secrets/tokens before persisting to disk!
-    let sanitized = NetworkPolicy::default().sanitize_url_for_log(trimmed);
+    let sanitized = NetworkPolicy::default().sanitize_url_for_log(raw.trim());
     Ok((canonical_origin, sanitized))
 }
 
@@ -179,7 +169,7 @@ fn load_and_verify_state(
     let env: SignedStateEnvelope =
         serde_json::from_slice(&raw).map_err(|_| VaultError::MalformedStorageFormat)?;
     if env.version != STATE_VERSION {
-        return Err(VaultError::UnsupportedVersion(env.version));
+        return Err(VaultError::UnsupportedVersion);
     }
     // Enforce entry-count bounds at ingestion boundary (m5).
     if env.data.bookmarks.len() > MAX_BOOKMARKS || env.data.history.len() > MAX_HISTORY_ENTRIES {
@@ -380,6 +370,16 @@ mod tests {
 
         let human = mgr.open_or_create(ProfileKind::Human, "h1").unwrap();
         let store = BrowsingStateStore::open(human.clone(), &ProfileKeyFileProvider).unwrap();
+
+        // `blob:` URLs MUST be rejected in bookmarks, history, and BrowsingOrigin (MAJOR #1)!
+        assert!(matches!(
+            store.record_visit("blob:https://user:pass@docs.example/uuid", "Blob"),
+            Err(VaultError::InvalidOrigin(_))
+        ));
+        assert!(matches!(
+            BrowsingOrigin::parse("blob:https://docs.example/uuid"),
+            Err(VaultError::InvalidOrigin(_))
+        ));
 
         let bm = store
             .add_bookmark(

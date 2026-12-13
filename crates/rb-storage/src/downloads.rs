@@ -1,16 +1,24 @@
 //! Safe download filename sanitizer (RTLO/bidi/format controls, path traversal, Microsoft Win32
-//! reserved device names including superscripts, reserved collision-suffix budget) and private
-//! staged streaming saver with OS quarantine / provenance marking applied BEFORE atomic
-//! no-replace publication:
-//! - macOS: `com.apple.quarantine` via `fsetxattr` (`EnforcedQuarantine`)
-//! - Windows: `:Zone.Identifier` NTFS Alternate Data Stream (`EnforcedQuarantine`)
-//! - Linux: `user.xdg.origin.url` via `fsetxattr` (`ProvenanceOnly`)
+//! reserved device names including superscripts and post-truncation rechecks, reserved
+//! collision-suffix budget) and identity-verified staged streaming saver with OS quarantine /
+//! provenance marking applied BEFORE atomic no-replace publication:
+//! - **Linux:** Anonymous `O_TMPFILE` (or `0700` staged fallback) + `user.xdg.origin.url` via
+//!   `fsetxattr` (`ProvenanceOnly`) + FD-pinned `linkat("/proc/self/fd/<fd>")` publication.
+//! - **macOS:** Private `0700` staging dir + open-FD `com.apple.quarantine` via `fsetxattr`
+//!   (`EnforcedQuarantine`) + `renameatx_np(RENAME_EXCL)` with pre/post `(st_dev, st_ino)` and
+//!   `st_nlink == 1` verification.
+//! - **Windows:** Exclusive-delete-locked open handle (`FILE_SHARE_WRITE` only, `FILE_FLAG_OPEN_REPARSE_POINT`)
+//!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`) + zero-close
+//!     handle-bound `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication
+//!     and `FileDispositionInfo` cleanup on every failure path.
 
+#[cfg(windows)]
+use crate::vault::win_file;
 use rb_core::crypto::SecretToken;
 use rb_core::net_policy::NetworkPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -32,7 +40,7 @@ pub enum DownloadError {
     Io(#[from] io::Error),
     #[error("invalid download source URL ({0})")]
     InvalidSourceUrl(&'static str),
-    #[error("download directory is a symlink or invalid")]
+    #[error("download directory is a symlink, substituted, or invalid")]
     UnsafeDownloadDirectory,
     #[error("download exceeded maximum allowed size ({0} bytes)")]
     QuotaExceeded(u64),
@@ -98,7 +106,6 @@ fn is_bidi_or_invisible_spoof(c: char) -> bool {
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
-    // Strip trailing ASCII spaces/dots per Win32 filename normalization rules before matching.
     let trimmed = stem.trim_end_matches([' ', '.']);
     let upper = trimmed.to_uppercase();
     matches!(
@@ -147,11 +154,34 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+fn neutralize_and_bound_stem(raw_stem: &str, max_stem_bytes: usize) -> String {
+    let mut st = truncate_utf8_bytes(raw_stem, max_stem_bytes)
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if st.is_empty() {
+        return "download".to_string();
+    }
+    // Check AFTER truncation & trailing-space trimming so `"CON" + " ".repeat(200) + "x"`
+    // cannot collapse into reserved `"CON"` after truncation (m2)!
+    let first_dot = st.split('.').next().unwrap_or(&st);
+    if is_windows_reserved_stem(first_dot) {
+        let prefixed = format!("_{st}");
+        st = truncate_utf8_bytes(&prefixed, max_stem_bytes)
+            .trim_end_matches(['.', ' '])
+            .to_string();
+        if st.is_empty() || st == "_" {
+            return "download".to_string();
+        }
+    }
+    st
+}
+
 /// Sanitize an untrusted `Content-Disposition` / URL download filename against:
 /// - path traversal (`..`, `/`, `\`),
 /// - RTLO / Unicode bidi / zero-width / word-joiner (`U+2060`) / soft-hyphen spoofing controls,
 /// - ASCII control chars and unsafe shell/filesystem chars (`:`, `*`, `?`, `"`, `<`, `>`, `|`),
-/// - Microsoft Win32 reserved device names (`CON`, `NUL`, `COM0..9`, `COM¹/²/³`, `LPT0..9`, `LPT¹/²/³`),
+/// - Microsoft Win32 reserved device names (`CON`, `NUL`, `COM0..9`, `COM¹/²/³`, `LPT0..9`, `LPT¹/²/³`)
+///   verified BOTH before and after UTF-8 byte truncation,
 /// - hidden leading dots, trailing spaces/dots, and excessive byte length (reserving space for
 ///   collision suffixes so published candidates NEVER exceed `MAX_FILENAME_BYTES`).
 pub fn sanitize_download_filename(raw: &str) -> String {
@@ -193,17 +223,15 @@ pub fn sanitize_download_filename(raw: &str) -> String {
     match ext {
         Some(e) => {
             let max_stem = MAX_BASE_FILENAME_BYTES.saturating_sub(e.len() + 1).max(1);
-            let st = truncate_utf8_bytes(&stem, max_stem).trim_end_matches(['.', ' ']);
-            let st = if st.is_empty() { "download" } else { st };
+            let st = neutralize_and_bound_stem(&stem, max_stem);
             format!("{st}.{e}")
         }
         None => {
-            let st =
-                truncate_utf8_bytes(&stem, MAX_BASE_FILENAME_BYTES).trim_end_matches(['.', ' ']);
-            if st.is_empty() {
+            let st = neutralize_and_bound_stem(&stem, MAX_BASE_FILENAME_BYTES);
+            if st == "download" && trimmed != "download" {
                 "download.bin".to_string()
             } else {
-                st.to_string()
+                st
             }
         }
     }
@@ -253,7 +281,6 @@ fn apply_os_marking_fd(fd: i32, _sanitized_url: &str) -> OsDownloadMarking {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Standard macOS LaunchServices quarantine format: flags;hex_timestamp;agent_name;uuid
     let val = format!("0083;{ts:08x};RustBrowser;");
     let rc = unsafe {
         libc::fsetxattr(
@@ -305,37 +332,46 @@ fn apply_os_marking_fd(_fd: i32, _sanitized_url: &str) -> OsDownloadMarking {
     OsDownloadMarking::UnsupportedFilesystem
 }
 
-#[cfg(windows)]
-fn apply_windows_zone_identifier(part_path: &Path, sanitized_url: &str) -> OsDownloadMarking {
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut ads = part_path.as_os_str().to_os_string();
-    ads.push(":Zone.Identifier");
-    let content = format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={sanitized_url}\r\n");
-    let res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .open(PathBuf::from(ads))
-        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()));
-    match res {
-        Ok(()) => OsDownloadMarking::EnforcedQuarantine,
-        Err(e) if e.raw_os_error() == Some(1) || e.raw_os_error() == Some(50) => {
-            // ERROR_INVALID_FUNCTION (1) or ERROR_NOT_SUPPORTED (50) on non-NTFS volumes (e.g. FAT32)
-            OsDownloadMarking::UnsupportedFilesystem
-        }
-        Err(_) => OsDownloadMarking::Failed,
+#[cfg(unix)]
+fn safe_unlink_if_same_inode(
+    dir_fd: i32,
+    cname: &std::ffi::CString,
+    expected_dev: u64,
+    expected_ino: u64,
+    flags: libc::c_int,
+) {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+        && (st.st_dev as u64) == expected_dev
+        && (st.st_ino as u64) == expected_ino
+    {
+        unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), flags) };
     }
 }
 
 #[cfg(unix)]
-fn safe_unlink_part(dir_fd: i32, cpart: &std::ffi::CString, expected_dev: u64, expected_ino: u64) {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir_fd, cpart.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
-        && (st.st_dev as u64) == expected_dev
-        && (st.st_ino as u64) == expected_ino
-    {
-        unsafe { libc::unlinkat(dir_fd, cpart.as_ptr(), 0) };
+fn stream_into_file<R: Read>(
+    file: &mut std::fs::File,
+    reader: &mut R,
+    max_bytes: u64,
+) -> Result<(u64, String), DownloadError> {
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; STREAM_BUF_BYTES];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(DownloadError::QuotaExceeded(max_bytes));
+        }
+        file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
     }
+    file.sync_all()?;
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 /// Stream-save an untrusted download using the platform's default quarantine policy
@@ -356,15 +392,7 @@ pub fn save_quarantined_download<R: Read>(
     )
 }
 
-/// Stream-save an untrusted download into `download_dir` with explicit [`DownloadPolicy`]:
-/// 1. Sanitizes filename against RTLO/bidi/traversal/Win32 reserved names with reserved suffix budget.
-/// 2. Stages privately in a hidden `0600` `.rb-dl-<nonce>.part` file (never visible at final name).
-/// 3. Streams & computes SHA-256 while enforcing `policy.max_bytes` (cleaning up on EVERY error,
-///    including `sync_all()` failure, using inode-verified `unlinkat` on Unix).
-/// 4. Attaches OS quarantine / provenance metadata BEFORE publication (failing closed & unlinking
-///    if marking fails unexpectedly or `policy.require_os_quarantine` is unmet).
-/// 5. Publishes atomically without replacement via `linkat` (Unix) or `hard_link` (Windows), then
-///    unlinks the private staging entry and `fsync`s the directory on Unix.
+/// Stream-save an untrusted download into `download_dir` with explicit [`DownloadPolicy`].
 pub fn save_quarantined_download_with_policy<R: Read>(
     download_dir: &Path,
     suggested_filename: &str,
@@ -377,7 +405,6 @@ pub fn save_quarantined_download_with_policy<R: Read>(
     let nonce = SecretToken::generate().map_err(|_| {
         DownloadError::Io(io::Error::other("CSPRNG failure generating staging name"))
     })?;
-    let part_name = format!(".rb-dl-{}.part", &nonce.as_str()[..16]);
 
     #[cfg(unix)]
     {
@@ -405,109 +432,331 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         }
         let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
 
-        let cpart =
-            CString::new(part_name.as_str()).map_err(|_| DownloadError::UnsafeDownloadDirectory)?;
-        let part_raw = unsafe {
+        // Linux fast path: anonymous `O_TMPFILE` inode (no directory entry until FD-pinned `linkat`).
+        #[cfg(target_os = "linux")]
+        {
+            let cdot = CString::new(".").unwrap();
+            let tmp_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    cdot.as_ptr(),
+                    libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if tmp_fd >= 0 {
+                let mut file = unsafe { std::fs::File::from_raw_fd(tmp_fd) };
+                let os_marking = apply_os_marking_fd(file.as_raw_fd(), &sanitized_source_url);
+                if os_marking == OsDownloadMarking::Failed
+                    || (policy.require_os_quarantine
+                        && os_marking != OsDownloadMarking::EnforcedQuarantine)
+                {
+                    return Err(DownloadError::QuarantineRequiredFailed);
+                }
+                let (total, sha256_hex) =
+                    stream_into_file(&mut file, &mut reader, policy.max_bytes)?;
+                let proc_fd_path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                    .map_err(|_| DownloadError::UnsafeDownloadDirectory)?;
+                let mut published_name: Option<String> = None;
+                for attempt in 0..MAX_COLLISION_ATTEMPTS {
+                    let name = candidate_name(&base_name, attempt)?;
+                    let cname = CString::new(name.as_str())
+                        .map_err(|_| DownloadError::UnsafeDownloadDirectory)?;
+                    let rc = unsafe {
+                        libc::linkat(
+                            libc::AT_FDCWD,
+                            proc_fd_path.as_ptr(),
+                            dir_fd.as_raw_fd(),
+                            cname.as_ptr(),
+                            libc::AT_SYMLINK_FOLLOW,
+                        )
+                    };
+                    if rc == 0 {
+                        published_name = Some(name);
+                        break;
+                    }
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::EEXIST) {
+                        // If `/proc/self/fd` is unavailable, break to staged fallback only before publishing.
+                        return Err(DownloadError::Io(e));
+                    }
+                }
+                let Some(final_name) = published_name else {
+                    return Err(DownloadError::FilenameCollisionExhausted);
+                };
+                let sync_rc = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+                if sync_rc != 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(DownloadError::Io(e));
+                    }
+                }
+                return Ok(SavedDownload {
+                    path: download_dir.join(&final_name),
+                    sanitized_filename: final_name,
+                    sanitized_source_url,
+                    bytes_written: total,
+                    sha256_hex,
+                    os_marking,
+                });
+            }
+        }
+
+        // Private `0700` per-download staging directory inside `dir_fd` so cross-UID processes
+        // cannot list or substitute the staging file even in a shared directory, keeping `file`
+        // OPEN across publication and verifying `(st_dev, st_ino)` pre & post publication.
+        let stage_dir_name = format!(".rb-dl-stage-{}", &nonce.as_str()[..16]);
+        let cstage_dir = CString::new(stage_dir_name.as_str())
+            .map_err(|_| DownloadError::UnsafeDownloadDirectory)?;
+        if unsafe { libc::mkdirat(dir_fd.as_raw_fd(), cstage_dir.as_ptr(), 0o700) } != 0 {
+            return Err(DownloadError::Io(io::Error::last_os_error()));
+        }
+        let stage_raw = unsafe {
             libc::openat(
                 dir_fd.as_raw_fd(),
+                cstage_dir.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if stage_raw < 0 {
+            return Err(DownloadError::Io(io::Error::last_os_error()));
+        }
+        let stage_dir_fd = unsafe { OwnedFd::from_raw_fd(stage_raw) };
+        let mut stage_st: libc::stat = unsafe { std::mem::zeroed() };
+        let euid = unsafe { libc::geteuid() };
+        if unsafe { libc::fstat(stage_dir_fd.as_raw_fd(), &mut stage_st) } != 0
+            || (stage_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || stage_st.st_uid != euid
+            || (stage_st.st_mode & 0o077) != 0
+        {
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+        let (stage_dev, stage_ino) = (stage_st.st_dev as u64, stage_st.st_ino as u64);
+
+        let cpart = CString::new(".rb-dl.part").unwrap();
+        let part_raw = unsafe {
+            libc::openat(
+                stage_dir_fd.as_raw_fd(),
                 cpart.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
             )
         };
         if part_raw < 0 {
-            return Err(DownloadError::Io(io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            drop(stage_dir_fd);
+            safe_unlink_if_same_inode(
+                dir_fd.as_raw_fd(),
+                &cstage_dir,
+                stage_dev,
+                stage_ino,
+                libc::AT_REMOVEDIR,
+            );
+            return Err(DownloadError::Io(err));
         }
         let mut file = unsafe { std::fs::File::from_raw_fd(part_raw) };
         let mut part_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut part_st) } != 0 {
-            let err = io::Error::last_os_error();
-            drop(file);
-            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cpart.as_ptr(), 0) };
-            return Err(DownloadError::Io(err));
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut part_st) } != 0
+            || (part_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || part_st.st_uid != euid
+        {
+            // Never perform an unchecked unlink when `fstat` failed!
+            return Err(DownloadError::UnsafeDownloadDirectory);
         }
         let (part_dev, part_ino) = (part_st.st_dev as u64, part_st.st_ino as u64);
+
+        let cleanup_stage = |file: std::fs::File, stage_fd: OwnedFd| {
+            drop(file);
+            safe_unlink_if_same_inode(stage_fd.as_raw_fd(), &cpart, part_dev, part_ino, 0);
+            drop(stage_fd);
+            safe_unlink_if_same_inode(
+                dir_fd.as_raw_fd(),
+                &cstage_dir,
+                stage_dev,
+                stage_ino,
+                libc::AT_REMOVEDIR,
+            );
+        };
 
         // Attach OS quarantine / provenance marking BEFORE writing untrusted payload bytes!
         let os_marking = apply_os_marking_fd(file.as_raw_fd(), &sanitized_source_url);
         if os_marking == OsDownloadMarking::Failed
             || (policy.require_os_quarantine && os_marking != OsDownloadMarking::EnforcedQuarantine)
         {
-            drop(file);
-            safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
+            cleanup_stage(file, stage_dir_fd);
             return Err(DownloadError::QuarantineRequiredFailed);
         }
 
-        let mut hasher = Sha256::new();
-        let mut total = 0u64;
-        let mut buf = [0u8; STREAM_BUF_BYTES];
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(file);
-                    safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
-                    return Err(DownloadError::Io(e));
-                }
-            };
-            total = total.saturating_add(n as u64);
-            if total > policy.max_bytes {
-                drop(file);
-                safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
-                return Err(DownloadError::QuotaExceeded(policy.max_bytes));
+        let (total, sha256_hex) = match stream_into_file(&mut file, &mut reader, policy.max_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_stage(file, stage_dir_fd);
+                return Err(e);
             }
-            if let Err(e) = file.write_all(&buf[..n]) {
-                drop(file);
-                safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
-                return Err(DownloadError::Io(e));
-            }
-            hasher.update(&buf[..n]);
-        }
-        if let Err(e) = file.sync_all() {
-            drop(file);
-            safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
-            return Err(DownloadError::Io(e));
-        }
-        drop(file);
+        };
 
-        // Atomically publish without replacement via `linkat`!
+        // Pre-publication identity verification while `file` remains OPEN!
+        let mut pre_path_st: libc::stat = unsafe { std::mem::zeroed() };
+        let mut pre_fd_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                stage_dir_fd.as_raw_fd(),
+                cpart.as_ptr(),
+                &mut pre_path_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+            || unsafe { libc::fstat(file.as_raw_fd(), &mut pre_fd_st) } != 0
+            || (pre_path_st.st_dev as u64) != part_dev
+            || (pre_path_st.st_ino as u64) != part_ino
+            || pre_fd_st.st_nlink != 1
+            || (pre_fd_st.st_size as u64) != total
+        {
+            cleanup_stage(file, stage_dir_fd);
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+
+        // Publish atomically without replacement while keeping `file` OPEN!
         let mut published_name: Option<String> = None;
         for attempt in 0..MAX_COLLISION_ATTEMPTS {
             let name = match candidate_name(&base_name, attempt) {
                 Ok(n) => n,
                 Err(e) => {
-                    safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
+                    cleanup_stage(file, stage_dir_fd);
                     return Err(e);
                 }
             };
             let cname = match CString::new(name.as_str()) {
                 Ok(c) => c,
                 Err(_) => {
-                    safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
+                    cleanup_stage(file, stage_dir_fd);
                     return Err(DownloadError::UnsafeDownloadDirectory);
                 }
             };
+
+            #[cfg(target_os = "macos")]
             let rc = unsafe {
-                libc::linkat(
-                    dir_fd.as_raw_fd(),
+                libc::renameatx_np(
+                    stage_dir_fd.as_raw_fd(),
                     cpart.as_ptr(),
                     dir_fd.as_raw_fd(),
                     cname.as_ptr(),
-                    0,
+                    libc::RENAME_EXCL,
                 )
             };
+
+            #[cfg(target_os = "linux")]
+            let rc = {
+                // Publish directly from the open FD via `/proc/self/fd/<fd>`!
+                let proc_fd = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+                let lrc = unsafe {
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        proc_fd.as_ptr(),
+                        dir_fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    )
+                };
+                if lrc == 0 {
+                    safe_unlink_if_same_inode(
+                        stage_dir_fd.as_raw_fd(),
+                        &cpart,
+                        part_dev,
+                        part_ino,
+                        0,
+                    );
+                    0
+                } else {
+                    let le = io::Error::last_os_error();
+                    if le.raw_os_error() == Some(libc::EEXIST) {
+                        -1
+                    } else {
+                        // Fallback if `/proc` is unavailable in container/chroot.
+                        unsafe {
+                            libc::syscall(
+                                libc::SYS_renameat2,
+                                stage_dir_fd.as_raw_fd() as libc::c_long,
+                                cpart.as_ptr(),
+                                dir_fd.as_raw_fd() as libc::c_long,
+                                cname.as_ptr(),
+                                libc::RENAME_NOREPLACE as libc::c_ulong,
+                            ) as libc::c_int
+                        }
+                    }
+                }
+            };
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let rc = {
+                let lrc = unsafe {
+                    libc::linkat(
+                        stage_dir_fd.as_raw_fd(),
+                        cpart.as_ptr(),
+                        dir_fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        0,
+                    )
+                };
+                if lrc == 0 {
+                    safe_unlink_if_same_inode(
+                        stage_dir_fd.as_raw_fd(),
+                        &cpart,
+                        part_dev,
+                        part_ino,
+                        0,
+                    );
+                }
+                lrc
+            };
+
             if rc == 0 {
+                // Post-publication identity verification: confirm published name resolves to OUR exact inode!
+                let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
+                let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        &mut post_st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                    || unsafe { libc::fstat(file.as_raw_fd(), &mut fd_st) } != 0
+                    || (post_st.st_dev as u64) != part_dev
+                    || (post_st.st_ino as u64) != part_ino
+                    || fd_st.st_nlink != 1
+                    || (fd_st.st_size as u64) != total
+                {
+                    cleanup_stage(file, stage_dir_fd);
+                    return Err(DownloadError::UnsafeDownloadDirectory);
+                }
                 published_name = Some(name);
                 break;
             }
             let e = io::Error::last_os_error();
             if e.raw_os_error() != Some(libc::EEXIST) {
-                safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
+                cleanup_stage(file, stage_dir_fd);
                 return Err(DownloadError::Io(e));
             }
         }
-        safe_unlink_part(dir_fd.as_raw_fd(), &cpart, part_dev, part_ino);
+
+        drop(file);
+        if published_name.is_none() {
+            safe_unlink_if_same_inode(stage_dir_fd.as_raw_fd(), &cpart, part_dev, part_ino, 0);
+        }
+        drop(stage_dir_fd);
+        safe_unlink_if_same_inode(
+            dir_fd.as_raw_fd(),
+            &cstage_dir,
+            stage_dev,
+            stage_ino,
+            libc::AT_REMOVEDIR,
+        );
 
         let Some(final_name) = published_name else {
             return Err(DownloadError::FilenameCollisionExhausted);
@@ -525,27 +774,220 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             sanitized_filename: final_name,
             sanitized_source_url,
             bytes_written: total,
+            sha256_hex,
+            os_marking,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *const c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut c_void,
+            ) -> *mut c_void;
+            fn GetFileInformationByHandle(
+                h_file: *mut c_void,
+                lp_file_information: *mut win_file::ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        // Pin `download_dir` without `FILE_SHARE_DELETE` and reject reparse points!
+        let mut dir_wide: Vec<u16> = download_dir.as_os_str().encode_wide().collect();
+        if dir_wide.contains(&0) {
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+        dir_wide.push(0);
+        let dir_raw = unsafe {
+            CreateFileW(
+                dir_wide.as_ptr(),
+                0x0001, // FILE_LIST_DIRECTORY
+                win_file::FILE_SHARE_READ | win_file::FILE_SHARE_WRITE,
+                core::ptr::null(),
+                3, // OPEN_EXISTING
+                0x0200_0000 | win_file::FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if dir_raw == win_file::INVALID_HANDLE_VALUE {
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+        let _dir_handle = unsafe { OwnedHandle::from_raw_handle(dir_raw as RawHandle) };
+        let mut dir_info = win_file::ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(dir_raw, &mut dir_info) } == 0
+            || (dir_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (dir_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+
+        // Create private `.part` file with `FILE_SHARE_READ = 0` and `FILE_SHARE_DELETE = 0` so
+        // no concurrent process can read, rename, delete, or substitute `.part` while open!
+        let part_path = download_dir.join(format!(".rb-dl-{}.part", &nonce.as_str()[..16]));
+        let mut file = win_file::create_new_file(
+            &part_path,
+            win_file::GENERIC_READ | win_file::GENERIC_WRITE | win_file::DELETE,
+            win_file::FILE_SHARE_WRITE,
+        )?;
+        let part_info = match win_file::query_file_info(&file) {
+            Ok(i) => i,
+            Err(e) => {
+                win_file::mark_delete_on_close(&file);
+                return Err(DownloadError::Io(e));
+            }
+        };
+        if (part_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (part_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_DIRECTORY) != 0
+        {
+            win_file::mark_delete_on_close(&file);
+            return Err(DownloadError::UnsafeDownloadDirectory);
+        }
+
+        // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes while verifying
+        // the ADS handle resolves to the EXACT SAME NTFS `(volume_serial, file_index)`!
+        let mut ads_os = part_path.as_os_str().to_os_string();
+        ads_os.push(":Zone.Identifier");
+        let ads_path = PathBuf::from(ads_os);
+        let os_marking = match win_file::create_new_file(
+            &ads_path,
+            win_file::GENERIC_WRITE,
+            win_file::FILE_SHARE_READ | win_file::FILE_SHARE_WRITE,
+        ) {
+            Ok(mut ads_f) => match win_file::query_file_info(&ads_f) {
+                Ok(ads_info)
+                    if (ads_info.dw_file_attributes & win_file::FILE_ATTRIBUTE_REPARSE_POINT)
+                        == 0
+                        && ads_info.dw_volume_serial_number
+                            == part_info.dw_volume_serial_number
+                        && ads_info.n_file_index_high == part_info.n_file_index_high
+                        && ads_info.n_file_index_low == part_info.n_file_index_low =>
+                {
+                    let content =
+                        format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={sanitized_source_url}\r\n");
+                    if ads_f
+                        .write_all(content.as_bytes())
+                        .and_then(|()| ads_f.sync_all())
+                        .is_ok()
+                    {
+                        OsDownloadMarking::EnforcedQuarantine
+                    } else {
+                        OsDownloadMarking::Failed
+                    }
+                }
+                _ => OsDownloadMarking::Failed,
+            },
+            Err(e) if e.raw_os_error() == Some(1) || e.raw_os_error() == Some(50) => {
+                OsDownloadMarking::UnsupportedFilesystem
+            }
+            Err(_) => OsDownloadMarking::Failed,
+        };
+
+        if os_marking == OsDownloadMarking::Failed
+            || (policy.require_os_quarantine && os_marking != OsDownloadMarking::EnforcedQuarantine)
+        {
+            win_file::mark_delete_on_close(&file);
+            return Err(DownloadError::QuarantineRequiredFailed);
+        }
+
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    win_file::mark_delete_on_close(&file);
+                    return Err(DownloadError::Io(e));
+                }
+            };
+            total = total.saturating_add(n as u64);
+            if total > policy.max_bytes {
+                win_file::mark_delete_on_close(&file);
+                return Err(DownloadError::QuotaExceeded(policy.max_bytes));
+            }
+            if let Err(e) = file.write_all(&buf[..n]) {
+                win_file::mark_delete_on_close(&file);
+                return Err(DownloadError::Io(e));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if let Err(e) = file.sync_all() {
+            win_file::mark_delete_on_close(&file);
+            return Err(DownloadError::Io(e));
+        }
+
+        // Publish atomically WITHOUT closing `file` via handle-bound `SetFileInformationByHandle`!
+        let mut published: Option<(String, PathBuf)> = None;
+        for attempt in 0..MAX_COLLISION_ATTEMPTS {
+            let name = match candidate_name(&base_name, attempt) {
+                Ok(n) => n,
+                Err(e) => {
+                    win_file::mark_delete_on_close(&file);
+                    return Err(e);
+                }
+            };
+            let candidate_path = download_dir.join(&name);
+            match win_file::rename_open_handle(&file, &candidate_path, false) {
+                Ok(()) => {
+                    published = Some((name, candidate_path));
+                    break;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(win_file::ERROR_ALREADY_EXISTS | win_file::ERROR_FILE_EXISTS)
+                        ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    win_file::mark_delete_on_close(&file);
+                    return Err(DownloadError::Io(e));
+                }
+            }
+        }
+        let Some((final_name, final_path)) = published else {
+            win_file::mark_delete_on_close(&file);
+            return Err(DownloadError::FilenameCollisionExhausted);
+        };
+
+        Ok(SavedDownload {
+            path: final_path,
+            sanitized_filename: final_name,
+            sanitized_source_url,
+            bytes_written: total,
             sha256_hex: hex::encode(hasher.finalize()),
             os_marking,
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let md = fs::symlink_metadata(download_dir)?;
         if md.file_type().is_symlink() || !md.is_dir() {
             return Err(DownloadError::UnsafeDownloadDirectory);
         }
-        let part_path = download_dir.join(&part_name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0);
+        let os_marking = OsDownloadMarking::UnsupportedFilesystem;
+        if policy.require_os_quarantine {
+            return Err(DownloadError::QuarantineRequiredFailed);
         }
-        let mut file = opts.open(&part_path)?;
-
+        let part_path = download_dir.join(format!(".rb-dl-{}.part", &nonce.as_str()[..16]));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)?;
         let mut hasher = Sha256::new();
         let mut total = 0u64;
         let mut buf = [0u8; STREAM_BUF_BYTES];
@@ -578,20 +1020,6 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             return Err(DownloadError::Io(e));
         }
         drop(file);
-
-        // Attach `:Zone.Identifier` ADS onto the private `.part` file BEFORE atomic publication!
-        #[cfg(windows)]
-        let os_marking = apply_windows_zone_identifier(&part_path, &sanitized_source_url);
-        #[cfg(not(windows))]
-        let os_marking = OsDownloadMarking::UnsupportedFilesystem;
-
-        if os_marking == OsDownloadMarking::Failed
-            || (policy.require_os_quarantine && os_marking != OsDownloadMarking::EnforcedQuarantine)
-        {
-            let _ = fs::remove_file(&part_path);
-            return Err(DownloadError::QuarantineRequiredFailed);
-        }
-
         let mut published: Option<(String, PathBuf)> = None;
         for attempt in 0..MAX_COLLISION_ATTEMPTS {
             let name = match candidate_name(&base_name, attempt) {
@@ -615,11 +1043,9 @@ pub fn save_quarantined_download_with_policy<R: Read>(
             }
         }
         let _ = fs::remove_file(&part_path);
-
         let Some((final_name, final_path)) = published else {
             return Err(DownloadError::FilenameCollisionExhausted);
         };
-
         Ok(SavedDownload {
             path: final_path,
             sanitized_filename: final_name,
@@ -647,10 +1073,14 @@ mod tests {
         assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_download_filename("..\\..\\evil.bat"), "evil.bat");
 
-        // Windows reserved device names including superscripts & trailing space before dot (m2)
+        // Windows reserved device names including superscripts, trailing space before dot,
+        // AND post-truncation reserved-stem reconstruction (m2)!
         assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_download_filename("CON .txt"), "_CON.txt");
         assert_eq!(sanitize_download_filename("CON .a.txt"), "_CON .a.txt");
+        let trunc_reserved = format!("CON{}x.txt", " ".repeat(220));
+        let sanitized_trunc = sanitize_download_filename(&trunc_reserved);
+        assert_eq!(sanitized_trunc, "_CON.txt");
         assert_eq!(
             sanitize_download_filename("COM\u{00B9}.log"),
             "_COM\u{00B9}.log"
@@ -704,7 +1134,7 @@ mod tests {
         assert_eq!(std::fs::read(&d1.path).unwrap(), b"hello-download");
         assert_eq!(std::fs::read(&d2.path).unwrap(), b"second-file");
 
-        // Quota exceeded unlinks private staging file and never publishes final file!
+        // Quota exceeded unlinks private staging file & staging dir and never publishes final file!
         let err = save_quarantined_download(
             tmp.path(),
             "huge.bin",
@@ -715,12 +1145,11 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, DownloadError::QuotaExceeded(512)));
         assert!(!tmp.path().join("huge.bin").exists());
-        // No leftover `.part` files in directory!
         let entries: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(!entries.iter().any(|n| n.ends_with(".part")));
+        assert!(!entries.iter().any(|n| n.starts_with(".rb-dl")));
 
         // On macOS, positively verify `EnforcedQuarantine` + `com.apple.quarantine` xattr!
         #[cfg(target_os = "macos")]

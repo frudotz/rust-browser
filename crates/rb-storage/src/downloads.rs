@@ -9,8 +9,8 @@
 //!   `st_nlink == 1` verification.
 //! - **Windows:** Exclusive-locked open handle (`dwShareMode = 0`, `FILE_FLAG_OPEN_REPARSE_POINT`)
 //!   + file-identity-verified `:Zone.Identifier` NTFS ADS (`EnforcedQuarantine`, held open with
-//!     `dwShareMode = 0` through publication so neither payload nor ADS can be read, modified, or
-//!     deleted concurrently) + zero-close handle-bound
+//!     `FILE_SHARE_DELETE` only through publication while the primary handle's `dwShareMode = 0`
+//!     blocks concurrent payload/ADS reads, writes, and `DELETE` opens) + zero-close handle-bound
 //!     `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=FALSE)` publication and
 //!     `FileDispositionInfo` cleanup on every failure path.
 
@@ -856,9 +856,9 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         }
 
         // Attach `:Zone.Identifier` ADS BEFORE writing untrusted payload bytes, verifying identical
-        // NTFS `(volume_serial, file_index)` (requiring `GENERIC_READ` for `FILE_READ_ATTRIBUTES`)
-        // and keeping `_ads_guard` OPEN with `dwShareMode = 0` through publication so NO concurrent
-        // process can read, modify, or delete `:Zone.Identifier` while streaming or publishing!
+        // NTFS `(volume_serial, file_index)` and keeping `_ads_guard` OPEN with `FILE_SHARE_DELETE`
+        // only (denying all concurrent ADS reads/writes while our `file` handle's `dwShareMode = 0`
+        // denies all concurrent `DELETE` opens on the file and its streams through publication).
         let mut ads_os = part_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(ads_os);
@@ -866,7 +866,7 @@ pub fn save_quarantined_download_with_policy<R: Read>(
         let os_marking = match win_file::create_new_file(
             &ads_path,
             win_file::GENERIC_READ | win_file::GENERIC_WRITE,
-            0,
+            win_file::FILE_SHARE_DELETE,
         ) {
             Ok(mut ads_f) => match win_file::query_file_info(&ads_f) {
                 Ok(ads_info)
@@ -1233,6 +1233,22 @@ mod tests {
                     assert!(
                         std::fs::remove_file(&ads_path).is_err(),
                         "concurrent deletion of staged Zone.Identifier ADS must fail with sharing violation"
+                    );
+                    // Also test direct `DELETE` open with `FILE_SHARE_READ|WRITE|DELETE`!
+                    let del_err = {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .access_mode(win_file::DELETE)
+                            .share_mode(
+                                win_file::FILE_SHARE_READ
+                                    | win_file::FILE_SHARE_WRITE
+                                    | win_file::FILE_SHARE_DELETE,
+                            )
+                            .open(&ads_path)
+                    };
+                    assert!(
+                        del_err.is_err(),
+                        "concurrent DELETE-access open on staged Zone.Identifier ADS must fail"
                     );
                 }
                 self.data.read(buf)

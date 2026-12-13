@@ -5,7 +5,7 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
-    ui_state::BLANK,
+    ui_state::{ApprovalIntent, BLANK},
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
@@ -20,6 +20,7 @@ struct Companion {
     focus: FocusHandle,
     input: Option<String>,
     message: String,
+    approval: ApprovalIntent,
     restart: Rc<RefCell<Option<ProfileKind>>>,
 }
 
@@ -34,6 +35,8 @@ enum Action {
     Go,
     Restart(ProfileKind),
     Stage,
+    Review(String, String),
+    CancelReview,
     Approve(String, String),
     Reject(String),
     Revoke(String),
@@ -44,8 +47,22 @@ enum Action {
 }
 
 impl Companion {
+    fn click(&mut self, action: &Action, count: usize, cx: &mut Context<Self>) {
+        if matches!(action, Action::Approve(..)) && count != 1 {
+            self.act(&Action::CancelReview, cx);
+            return;
+        }
+        self.act(action, cx);
+    }
+
     fn act(&mut self, action: &Action, cx: &mut Context<Self>) {
-        self.message.clear();
+        // Keep the list stationary when a multi-line notice is visible.
+        if !matches!(action, Action::Review(..)) {
+            self.message.clear();
+        }
+        if !matches!(action, Action::Approve(..)) {
+            self.approval.clear();
+        }
         let result = (|| -> Result<()> {
             let mut guard = self.shell.borrow_mut();
             let app = guard.as_mut().ok_or("Session closed")?;
@@ -97,6 +114,7 @@ impl Companion {
                                 .file_name()
                                 .and_then(|name| name.to_str())
                                 .unwrap_or_default();
+                            this.approval.clear();
                             this.message = match app.stage_extension(id, path) {
                                 Ok(()) => {
                                     "Quarantined for review. Running extensions change on restart."
@@ -109,7 +127,12 @@ impl Companion {
                     })
                     .detach();
                 }
+                Action::Review(id, digest) => self.approval.begin(id, digest),
+                Action::CancelReview => {}
                 Action::Approve(id, digest) => {
+                    if !self.approval.consume(id, digest) {
+                        return Err("Review this version again before approving.".into());
+                    }
                     app.approve_extension(id, digest)?;
                     self.message = "Approved for next launch".into();
                 }
@@ -138,6 +161,7 @@ impl Companion {
         cx.notify();
     }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.approval.clear();
         let key = &event.keystroke;
         match (key.modifiers.platform, key.key.as_str()) {
             (true, "l" | "a") => self.input = Some(String::new()),
@@ -196,7 +220,9 @@ impl Render for Companion {
                 .bg(rgb(0x24364b))
                 .hover(|s| s.bg(rgb(0x365679)))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.act(&action, cx)))
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.click(&action, event.click_count(), cx)
+                }))
         };
         let row = || div().flex().flex_wrap().gap_1().items_center();
         let kind = app.launch().plan.profile_kind;
@@ -340,10 +366,24 @@ impl Render for Companion {
                     .into(),
                     Action::Reject(id.clone()),
                 ));
-                if !app.safe_mode() {
+                if kind == ProfileKind::Human && !app.safe_mode() {
+                    if self.approval.matches(&id, e.digest) {
+                        // Keep Cancel in the position of the first click.
+                        decisions = decisions.child(button("Cancel".into(), Action::CancelReview));
+                        page = page
+                            .child(decisions)
+                            .child(div().mt_3().text_color(rgb(0xffca76)).child(format!(
+                                "Allow {id} to use the permissions above on next launch?"
+                            )))
+                            .child(row().child(button(
+                                "Confirm approval".into(),
+                                Action::Approve(id, e.digest.into()),
+                            )));
+                        continue;
+                    }
                     decisions = decisions.child(button(
-                        "Approve this version".into(),
-                        Action::Approve(id, e.digest.into()),
+                        "Review approval…".into(),
+                        Action::Review(id, e.digest.into()),
                     ));
                 }
                 page = page.child(decisions);
@@ -402,7 +442,12 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                         eprintln!("Restart failed: {}", cmd.exec());
                         std::process::exit(1);
                     }
-                    drop(fixture.take());
+                    if let Some(profile) = fixture.take()
+                        && let Err(e) = crate::driver::close_smoke_profile(profile)
+                    {
+                        eprintln!("Smoke profile cleanup failed: {e}");
+                        std::process::exit(1);
+                    }
                     println!("RB_CLEAN_SHUTDOWN");
                 }
                 async {}
@@ -451,6 +496,7 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             focus,
                             input: None,
                             message: String::new(),
+                            approval: ApprovalIntent::default(),
                             restart,
                         }
                     })
@@ -515,6 +561,28 @@ fn native_smoke(cx: &mut Context<Companion>) {
                             }
                             assert_eq!(app.downloads.open(0).unwrap(), "fixture");
                             println!("RB_NATIVE_NAV_DOWNLOAD_OK");
+                        }
+                        5 if app.launch().plan.profile_kind == ProfileKind::Human && !app.safe_mode() => {
+                            // run() always gives native smoke a fresh throwaway profile.
+                            let src = tempfile::tempdir().unwrap();
+                            std::fs::write(src.path().join("manifest.json"),
+                                r#"{"manifest_version":3,"version":"1","name":"Review fixture","permissions":["storage"]}"#).unwrap();
+                            app.stage_extension("fixture", src.path()).unwrap();
+                            let digest = app.extensions()[0].digest.to_owned();
+                            drop(guard);
+                            let review = Action::Review("fixture".into(), digest.clone());
+                            let confirm = Action::Approve("fixture".into(), digest);
+                            let notice = "First line\nSecond line\nThird line";
+                            this.message = notice.into();
+                            this.click(&review, 1, cx);
+                            assert_eq!(this.message, notice);
+                            this.click(&confirm, 2, cx);
+                            this.click(&confirm, 1, cx);
+                            assert_eq!(this.shell.borrow().as_ref().unwrap().extensions()[0].status, "quarantined");
+                            this.click(&review, 1, cx);
+                            this.click(&confirm, 1, cx);
+                            assert_eq!(this.shell.borrow().as_ref().unwrap().extensions()[0].status, "approved");
+                            println!("RB_NATIVE_REVIEW_OK");
                         }
                         _ => {
                             println!("RB_NATIVE_TABS_OK");

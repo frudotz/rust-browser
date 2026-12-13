@@ -62,3 +62,14 @@ python3 .github/scripts/check_licenses.py
 The bundled Human smoke test exercised a loopback HTTP title and address change, second tab creation and closure, an attachment, verified text preview and clean shutdown. The Ephemeral smoke test exits through its own post-tab-close clean-shutdown branch without waiting for the Human-only loopback fixture; the runner now fails unless the process prints `RB_CLEAN_SHUTDOWN`. Neither proves public-site compatibility or sandbox enforcement.
 
 An unattended development run with Chromium's system Keychain backend stalled in a Security.framework lookup and hit the shutdown watchdog. Automated native smoke uses a disposable profile and Chromium's mock Keychain. Interactive launches retain the system backend. The unsigned development bundle also emitted a macOS sandbox-extension permission warning. Investigate signing, Keychain interaction and renderer isolation before distribution. Live extension execution, native profile restart and public-network proxy behavior still need independent end-to-end verification.
+
+
+## Stage M companion confirmation
+
+In a normal Human session, choose **Review approval…** for a quarantined
+extension. Compare the requested permissions, additions and SHA-256 before
+choosing **Confirm approval**. The second control appears on a separate row.
+Cancel, a keystroke or another action clears the pending choice. Changing the
+extension or its digest requires a fresh review. Approval applies on the next
+launch. Safe Mode and ephemeral sessions offer no approval control. This
+transient UI step does not change registry verification or the REPL protocol.

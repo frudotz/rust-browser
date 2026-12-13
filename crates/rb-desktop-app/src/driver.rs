@@ -36,9 +36,14 @@ pub fn smoke(root: &Path, kind: ProfileKind, safe: bool) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let sandbox = tempfile::tempdir_in(root)?;
     let result = run_smoke(sandbox.path(), kind, safe);
+    close_smoke_profile(sandbox)?;
+    println!("{}", result?);
+    Ok(())
+}
+
+pub(crate) fn close_smoke_profile(sandbox: tempfile::TempDir) -> Result<()> {
     make_directories_removable(sandbox.path())?;
     sandbox.close()?;
-    println!("{}", result?);
     Ok(())
 }
 

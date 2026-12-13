@@ -10,7 +10,11 @@ for p in [*root.rglob('*.md'),*Path('knowledge').rglob('*.md'),Path('poc/api/REA
     text=p.read_text()
     for url in re.findall(r'\]\(([^)]+)\)',text):
         if not url.startswith(('http:', 'https:', '#')):
-            assert (p.parent/unquote(url.split('#')[0])).exists(),(p,url)
+            target = p.parent / unquote(url.split('#')[0])
+            # Clean checkouts omit the gitignored local Obsidian vault.
+            if not Path('knowledge').exists() and target.resolve().is_relative_to(Path('knowledge').resolve()):
+                continue
+            assert target.exists(),(p,url)
     if p.stem in vault:
         for name in re.findall(r'\[\[([^\]]+)\]\]',text):
             assert name in vault,(p,name)

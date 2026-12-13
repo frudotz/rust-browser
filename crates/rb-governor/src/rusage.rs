@@ -38,4 +38,10 @@ mod tests {
         let mib = current_process_footprint_mib().expect("proc_pid_rusage should succeed on macOS");
         assert!(mib > 0.1 && mib < 2048.0, "unexpected footprint: {mib} MiB");
     }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_footprint_returns_none() {
+        assert!(current_process_footprint_mib().is_none());
+    }
 }

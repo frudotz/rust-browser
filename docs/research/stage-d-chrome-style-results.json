@@ -1,0 +1,111 @@
+{
+  "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "gpui_version": "0.3.0",
+  "rb_cli_mv3_validations": {
+    "mv3_dnr_blocker": {
+      "manifest": {
+        "host_permissions": [],
+        "manifest_version": 3,
+        "name": "RB Synthetic MV3 DNR Blocker",
+        "optional_permissions": [],
+        "permissions": [
+          "declarativeNetRequest"
+        ],
+        "version": "1.0.0"
+      },
+      "ok": true,
+      "runtime_mode": "CefChromeStyleNative",
+      "sha256_digest": "b712642146693b4580e9c26afc9ddaab350f774c330405c27c67d9236a38eec7"
+    },
+    "mv3_activetab_minimal": {
+      "manifest": {
+        "host_permissions": [],
+        "manifest_version": 3,
+        "name": "RB Synthetic MV3 ActiveTab Minimal",
+        "optional_permissions": [],
+        "permissions": [
+          "activeTab",
+          "scripting"
+        ],
+        "version": "1.0.0"
+      },
+      "ok": true,
+      "runtime_mode": "CefChromeStyleNative",
+      "sha256_digest": "4d27e3eae4580173f6f15f8b423e31dfc806b808abe0522cc1b0c33f806d87af"
+    }
+  },
+  "experiment_parent_view_alloy_fallback": {
+    "mode": "parent-view",
+    "events": [
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=2(ALLOY) pid=27428",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:57809/test.html pid=27428"
+    ],
+    "mv3_probe": null,
+    "process_tree": {
+      "total_mib": 231.775,
+      "proc_count": 7,
+      "by_role_mib": {
+        "host_gpui_cef": 64.72,
+        "gpu": 37.939,
+        "renderer": 84.254,
+        "utility": 44.862,
+        "other": 0.0
+      },
+      "counts": {
+        "host_gpui_cef": 1,
+        "gpu": 1,
+        "renderer": 3,
+        "utility": 2,
+        "other": 0
+      },
+      "seatbelt_client_by_role": {
+        "gpu": 1,
+        "renderer": 3,
+        "utility": 2
+      },
+      "no_sandbox_flag_seen": false
+    },
+    "stderr_tail": [
+      "[27428:7648995:1213/093539.416496:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser"
+    ]
+  },
+  "experiment_chrome_style_gpui_mv3": {
+    "mode": "chrome-style",
+    "events": [
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=27448",
+      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 gpui_windows=2 pid=27448",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:57809/test.html pid=27448",
+      "STAGE_D_CONSOLE STAGE_D_MV3_PROBE {\"adBlocked\":true,\"okLoaded\":true,\"unauthorizedInjected\":false}"
+    ],
+    "mv3_probe": {
+      "adBlocked": true,
+      "okLoaded": true,
+      "unauthorizedInjected": false
+    },
+    "process_tree": {
+      "total_mib": 331.746,
+      "proc_count": 9,
+      "by_role_mib": {
+        "host_gpui_cef": 79.377,
+        "gpu": 37.689,
+        "renderer": 169.616,
+        "utility": 45.065,
+        "other": 0.0
+      },
+      "counts": {
+        "host_gpui_cef": 1,
+        "gpu": 1,
+        "renderer": 5,
+        "utility": 2,
+        "other": 0
+      },
+      "seatbelt_client_by_role": {
+        "gpu": 1,
+        "renderer": 5,
+        "utility": 2
+      },
+      "no_sandbox_flag_seen": false
+    },
+    "stderr_tail": []
+  }
+}

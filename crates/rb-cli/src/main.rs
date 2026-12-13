@@ -9,6 +9,9 @@ use rb_core::SecurityInvariants;
 #[cfg(unix)]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
+use rb_extensions::manifest::{
+    ManifestPolicy, compute_extension_digest, parse_and_validate_manifest,
+};
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
@@ -47,6 +50,38 @@ fn main() {
                     })
                 ),
                 Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("validate-extension") => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("Usage: rb-cli validate-extension <unpacked_mv3_dir>");
+                std::process::exit(2);
+            };
+            let path = PathBuf::from(dir);
+            let policy = ManifestPolicy::default();
+            match (
+                parse_and_validate_manifest(&path, &policy),
+                compute_extension_digest(&path),
+            ) {
+                (Ok(manifest), Ok(sha256)) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "runtime_mode": "CefChromeStyleNative",
+                            "sha256_digest": sha256,
+                            "manifest": manifest,
+                        }))
+                        .unwrap()
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => {
                     println!(
                         "{}",
                         serde_json::json!({"ok": false, "error": e.to_string()})
@@ -142,6 +177,9 @@ fn main() {
             );
             eprintln!(
                 "  validate-url <url>                        Validate URL syntax/scheme/SSRF policy (no DNS)"
+            );
+            eprintln!(
+                "  validate-extension <dir>                  Validate MV3 manifest & compute SHA-256 directory digest"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

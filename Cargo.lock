@@ -619,6 +619,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rb-agent-daemon",
  "rb-core",
+ "rb-extensions",
  "rb-governor",
  "rb-mcp-server",
  "rb-parser-worker",
@@ -640,6 +641,17 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "rb-extensions"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rb-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

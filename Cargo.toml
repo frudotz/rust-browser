@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-exclude = ["poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef_host"]
+exclude = ["poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef_host", "poc/stage-d-chrome-style"]
 members = [
     "crates/rb-core",
+    "crates/rb-extensions",
     "crates/rb-governor",
     "crates/rb-net-proxy",
     "crates/rb-parser-worker",
@@ -19,6 +20,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 rb-core = { path = "crates/rb-core" }
+rb-extensions = { path = "crates/rb-extensions" }
 rb-governor = { path = "crates/rb-governor" }
 rb-net-proxy = { path = "crates/rb-net-proxy" }
 rb-parser-worker = { path = "crates/rb-parser-worker" }

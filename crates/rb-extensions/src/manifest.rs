@@ -293,8 +293,9 @@ impl PermissionDiff {
         }
         let mut added_content_script_matches = BTreeSet::new();
         let mut removed_content_script_exclude_matches = BTreeSet::new();
-        let mut reported_old_excls: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for (new_idx, new_cs) in new_c.content_scripts.iter().enumerate() {
+        for new_cs in &new_c.content_scripts {
+            // Scoped per `new_cs` and storing only `old_idx` so auxiliary memory is strictly O(|old|).
+            let mut reported_old_indices: BTreeSet<usize> = BTreeSet::new();
             for m in &new_cs.matches {
                 let Some(old_indices) = old_by_match.get(m.as_str()) else {
                     added_content_script_matches.insert(m.clone());
@@ -307,7 +308,7 @@ impl PermissionDiff {
                 });
                 if !covered_without_loosening {
                     for &old_idx in old_indices {
-                        if reported_old_excls.insert((new_idx, old_idx)) {
+                        if reported_old_indices.insert(old_idx) {
                             for dropped in old_c.content_scripts[old_idx]
                                 .exclude_matches
                                 .difference(&new_cs.exclude_matches)

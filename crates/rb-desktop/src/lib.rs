@@ -2,5 +2,6 @@
 //! launch contract, GPUI 0.3 companion shell state, and unified Stage G desktop runtime coordinator.
 
 pub mod launch;
+pub mod renderer_sandbox;
 pub mod runtime;
 pub mod shell;

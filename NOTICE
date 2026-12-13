@@ -6,8 +6,8 @@ open-source dependencies documented in SOURCE_PROVENANCE.md and
 THIRD_PARTY_LICENSES.md.
 
 Permissive Core & Agent Platform (Stage C: crates/rb-*):
-  Planned license: MIT OR Apache-2.0 (subject to final user confirmation prior
-  to public release). Contains zero GPL-3.0 or AGPL-3.0 code or dependencies.
+  Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+  Contains zero GPL-3.0 or AGPL-3.0 code or dependencies.
 
 Third-Party Attributions:
   - Accessibility snapshot and compact element reference concepts are informed

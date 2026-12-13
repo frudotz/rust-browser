@@ -4,16 +4,21 @@
 //! Security properties:
 //! - **Zero external CLI subprocesses (`secret-tool`)** and **zero new external crates**: speaks
 //!   D-Bus SASL `EXTERNAL` + binary wire protocol directly over `AF_UNIX` (`SOCK_CLOEXEC`).
-//! - **Strict Local Transport & Peer Identity Pinning**: accepts ONLY local `unix:path=...` or
-//!   `unix:abstract=...` session bus addresses (rejecting `tcp:`/`nonce-tcp:`/remote transports)
-//!   and verifies `SO_PEERCRED` (`ucred.uid == geteuid()`) prior to SASL authentication.
+//! - **Strict Local Transport & Peer Identity Pinning**: accepts ONLY pure-local `unix:path=...`
+//!   or `unix:abstract=...` session bus addresses (rejecting any mixed or remote list containing
+//!   `tcp:`/`nonce-tcp:`/etc.), connects non-blocking under a unified operation deadline, and
+//!   verifies `SO_PEERCRED` (`ucred.uid == geteuid()`) prior to SASL authentication.
+//! - **Lossless Cross-Profile Binding**: binds each keyring entry to a versioned SHA-256 digest of
+//!   the raw canonical Unix path bytes (`OsStrExt::as_bytes()`), profile kind, and profile name so
+//!   distinct non-UTF-8 profile roots can never collide.
 //! - **Same-UID Boundary Disclosure**: uses Secret Service `"plain"` session transport over the
 //!   `SO_PEERCRED`-verified same-UID local Unix socket (consistent with the documented same-UID
 //!   boundary in `vault.rs` and `os_key.rs`); a same-UID debugger or `dbus-monitor` is outside the
 //!   unprivileged user-process threat boundary.
 //! - **Fail-Closed Everywhere**: missing bus, non-local bus, peer UID mismatch, locked items or
-//!   locked default collection (`Prompt != "/"`), duplicate items, or non-32-byte secrets all fail
-//!   closed without ever falling back to plaintext disk keyfiles.
+//!   locked default collection (`Locked == true` or `Prompt != "/"`), duplicate items, wrong
+//!   reply signatures, trailing payload bytes, or non-32-byte secrets all fail closed without ever
+//!   falling back to plaintext disk keyfiles.
 
 use crate::dbus_wire::{
     DBUS_MAX_BODY_BYTES, DBUS_MAX_FIELDS_BYTES, DbusDecoder, DbusEncoder, DbusMessage,
@@ -21,21 +26,40 @@ use crate::dbus_wire::{
     decode_get_secrets_reply, encode_method_call, is_safe_unix_socket_path,
     parse_message_header_prefix, parse_unix_dbus_address,
 };
-use crate::vault::{
-    MasterKey, MasterKeyProvider, PinnedProfileDir, VaultError, profile_binding_string,
-};
+use crate::vault::{MasterKey, MasterKeyProvider, PinnedProfileDir, VaultError};
 use rb_core::profile::{ProfileHandle, ProfileKind};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const DEFAULT_SERVICE_NAME: &str = "rust-browser";
 const KEY_SCHEMA: &str = "net.rust-browser.storage.master-key.v1";
 const SECRET_SERVICE_LOCK_NAME: &str = ".storage.masterkey.secretservice.lock";
-const DBUS_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const DBUS_OPERATION_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_SKIPPED_SIGNALS: usize = 64;
+
+/// Lossless, versioned, domain-separated SHA-256 binding over raw canonical Unix path bytes,
+/// profile kind, and profile name so distinct non-UTF-8 profile roots never collide (MAJOR #1).
+fn lossless_linux_profile_binding(profile: &ProfileHandle) -> String {
+    let mut h = Sha256::new();
+    h.update(b"rust-browser-linux-ss-profile-binding-v1\0");
+    h.update(match profile.kind() {
+        ProfileKind::Human => b"human\0".as_slice(),
+        ProfileKind::Agent => b"agent\0".as_slice(),
+        ProfileKind::Ephemeral => b"ephemeral\0".as_slice(),
+    });
+    let name_bytes = profile.name().as_bytes();
+    h.update((name_bytes.len() as u64).to_le_bytes());
+    h.update(name_bytes);
+    let path_bytes = profile.data_dir().as_os_str().as_bytes();
+    h.update((path_bytes.len() as u64).to_le_bytes());
+    h.update(path_bytes);
+    format!("v1:sha256:{}", hex::encode(h.finalize()))
+}
 
 /// Linux `org.freedesktop.secrets` D-Bus master key provider.
 #[derive(Debug, Clone)]
@@ -97,13 +121,14 @@ impl LinuxSecretServiceKeyProvider {
             ("schema".to_string(), KEY_SCHEMA.to_string()),
             (
                 "profile_binding".to_string(),
-                profile_binding_string(profile),
+                lossless_linux_profile_binding(profile),
             ),
         ]
     }
 
-    /// Delete the profile master key from the unlocked Secret Service collection (returns `true`
-    /// if an item existed and was deleted, `false` if no matching item existed).
+    /// Delete the single profile master key from the unlocked Secret Service collection.
+    /// Serialized with `load_or_create` and fails closed on locked items or ambiguous duplicates
+    /// (never deletes when multiple unlocked items match — MAJOR #3).
     pub fn delete_key(&self, profile: &ProfileHandle) -> Result<bool, VaultError> {
         if profile.kind() != ProfileKind::Human {
             return Err(VaultError::ForbiddenProfileKind(profile.kind()));
@@ -116,18 +141,39 @@ impl LinuxSecretServiceKeyProvider {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+
+        // Pre-check before acquiring the profile lock so locked/missing/duplicate states leave
+        // zero lockfile side effects!
+        let (unlocked_pre, locked_pre) = client.search_items(&attr_refs)?;
+        if !locked_pre.is_empty() {
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_secret_service_locked",
+            ));
+        }
+        if unlocked_pre.len() > 1 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        if unlocked_pre.is_empty() {
+            return Ok(false);
+        }
+
+        let dir = PinnedProfileDir::open(profile)?;
+        let _lock = dir.acquire_lock(SECRET_SERVICE_LOCK_NAME)?;
+
+        // Re-verify inside the lock to serialize cleanly against concurrent `load_or_create`.
         let (unlocked, locked) = client.search_items(&attr_refs)?;
         if !locked.is_empty() {
             return Err(VaultError::OsKeychainUnavailable(
                 "linux_secret_service_locked",
             ));
         }
-        if unlocked.is_empty() {
+        if unlocked.len() > 1 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        let Some(item_path) = unlocked.first() else {
             return Ok(false);
-        }
-        for item_path in unlocked {
-            client.delete_item(&item_path)?;
-        }
+        };
+        client.delete_item(item_path)?;
         Ok(true)
     }
 }
@@ -139,21 +185,40 @@ impl MasterKeyProvider for LinuxSecretServiceKeyProvider {
         }
         profile.verify_directory_identity()?;
 
-        // Connect and authenticate to Secret Service BEFORE touching any profile lockfile so an
-        // unavailable/locked Secret Service fails closed with zero filesystem side effects!
+        // Connect, search, and verify the default collection is unlocked BEFORE acquiring any
+        // profile lockfile so unavailable/locked keyrings or already-existing keys create ZERO
+        // filesystem entries (MAJOR #2).
         let addr = self.resolve_bus_address()?;
         let mut client = SecretServiceClient::connect(&addr)?;
-
-        // Serialize concurrent `load_or_create` calls on the same profile so two processes cannot
-        // race to create duplicate Secret Service entries.
-        let dir = PinnedProfileDir::open(profile)?;
-        let _lock = dir.acquire_lock(SECRET_SERVICE_LOCK_NAME)?;
 
         let attrs = self.item_attributes(profile);
         let attr_refs: Vec<(&str, &str)> = attrs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+
+        let (unlocked_pre, locked_pre) = client.search_items(&attr_refs)?;
+        if !locked_pre.is_empty() {
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_secret_service_locked",
+            ));
+        }
+        if unlocked_pre.len() > 1 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        if let Some(item_path) = unlocked_pre.first() {
+            return client.get_secret(item_path);
+        }
+        if client.is_default_collection_locked()? {
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_secret_service_locked",
+            ));
+        }
+
+        // Only acquire the per-profile creation lock once the keyring is confirmed unlocked and
+        // creation is actually required.
+        let dir = PinnedProfileDir::open(profile)?;
+        let _lock = dir.acquire_lock(SECRET_SERVICE_LOCK_NAME)?;
 
         let (unlocked, locked) = client.search_items(&attr_refs)?;
         if !locked.is_empty() {
@@ -204,10 +269,29 @@ impl MasterKeyProvider for LinuxSecretServiceKeyProvider {
     }
 }
 
-/// Connect to a local Linux Unix-domain socket atomically with `SOCK_CLOEXEC`, verify peer UID
-/// via `SO_PEERCRED`, and configure bounded read/write timeouts.
-fn connect_verified_unix_socket(addr: &UnixBusAddress) -> Result<UnixStream, VaultError> {
-    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+fn remaining_timeout(deadline: Instant) -> Result<Duration, VaultError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(VaultError::OsKeychainUnavailable(
+            "linux_dbus_deadline_exceeded",
+        ))
+}
+
+/// Connect to a local Linux Unix-domain socket atomically with `SOCK_CLOEXEC | SOCK_NONBLOCK`,
+/// enforce bounded `connect()` via `poll(POLLOUT)` under `deadline`, verify peer UID via
+/// `SO_PEERCRED`, and restore blocking mode with bounded socket timeouts (MINOR #5).
+fn connect_verified_unix_socket(
+    addr: &UnixBusAddress,
+    deadline: Instant,
+) -> Result<UnixStream, VaultError> {
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
     if raw_fd < 0 {
         return Err(VaultError::OsKeychainUnavailable(
             "linux_dbus_socket_create_failed",
@@ -253,8 +337,60 @@ fn connect_verified_unix_socket(addr: &UnixBusAddress) -> Result<UnixStream, Vau
         )
     };
     if rc != 0 {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EINPROGRESS) || err == Some(libc::EAGAIN) {
+            loop {
+                let rem = remaining_timeout(deadline)?;
+                let ms = rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if prc < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(VaultError::OsKeychainUnavailable(
+                        "linux_dbus_connect_failed",
+                    ));
+                }
+                if prc == 0 {
+                    return Err(VaultError::OsKeychainUnavailable(
+                        "linux_dbus_deadline_exceeded",
+                    ));
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let grc = unsafe {
+                    libc::getsockopt(
+                        raw_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast(),
+                        &mut so_len,
+                    )
+                };
+                if grc != 0 || so_err != 0 {
+                    return Err(VaultError::OsKeychainUnavailable(
+                        "linux_dbus_connect_failed",
+                    ));
+                }
+                break;
+            }
+        } else {
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_connect_failed",
+            ));
+        }
+    }
+
+    // Clear `O_NONBLOCK` now that connect completed within the bounded deadline.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
         return Err(VaultError::OsKeychainUnavailable(
-            "linux_dbus_connect_failed",
+            "linux_dbus_socket_flags_failed",
         ));
     }
 
@@ -283,11 +419,12 @@ fn connect_verified_unix_socket(addr: &UnixBusAddress) -> Result<UnixStream, Vau
     }
 
     let stream = UnixStream::from(fd);
+    let rem = remaining_timeout(deadline)?;
     stream
-        .set_read_timeout(Some(DBUS_IO_TIMEOUT))
+        .set_read_timeout(Some(rem))
         .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
     stream
-        .set_write_timeout(Some(DBUS_IO_TIMEOUT))
+        .set_write_timeout(Some(rem))
         .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
     Ok(stream)
 }
@@ -318,6 +455,7 @@ struct SecretServiceClient {
     stream: UnixStream,
     next_serial: u32,
     session_path: Option<String>,
+    deadline: Instant,
 }
 
 impl Drop for SecretServiceClient {
@@ -333,6 +471,9 @@ impl Drop for SecretServiceClient {
                 "",
                 &[],
             ) {
+                let _ = self
+                    .stream
+                    .set_write_timeout(Some(Duration::from_millis(250)));
                 let _ = self.stream.write_all(&frame);
                 let _ = self.stream.flush();
             }
@@ -342,7 +483,8 @@ impl Drop for SecretServiceClient {
 
 impl SecretServiceClient {
     fn connect(addr: &UnixBusAddress) -> Result<Self, VaultError> {
-        let mut stream = connect_verified_unix_socket(addr)?;
+        let deadline = Instant::now() + DBUS_OPERATION_DEADLINE;
+        let mut stream = connect_verified_unix_socket(addr, deadline)?;
 
         // D-Bus SASL EXTERNAL authentication with hex-encoded decimal effective UID.
         let uid_str = unsafe { libc::geteuid() }.to_string();
@@ -354,11 +496,18 @@ impl SecretServiceClient {
             .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_auth_write_failed"))?;
 
         let resp = read_crlf_line_bounded(&mut stream, 1024)?;
-        if !resp.starts_with("OK ") || resp.len() < 4 {
+        // Per D-Bus SASL specification, `OK <guid>` carries a 16-byte (32 ASCII hex digit) GUID.
+        let Some(guid) = resp.strip_prefix("OK ") else {
             return Err(VaultError::OsKeychainUnavailable(
                 "linux_dbus_auth_rejected",
             ));
+        };
+        if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_auth_invalid_guid",
+            ));
         }
+
         stream
             .write_all(b"BEGIN\r\n")
             .and_then(|_| stream.flush())
@@ -368,11 +517,23 @@ impl SecretServiceClient {
             stream,
             next_serial: 1,
             session_path: None,
+            deadline,
         };
         client.hello()?;
         let session_path = client.open_session_plain()?;
         client.session_path = Some(session_path);
         Ok(client)
+    }
+
+    fn refresh_timeouts(&mut self) -> Result<(), VaultError> {
+        let rem = remaining_timeout(self.deadline)?;
+        self.stream
+            .set_read_timeout(Some(rem))
+            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+        self.stream
+            .set_write_timeout(Some(rem))
+            .map_err(|_| VaultError::OsKeychainUnavailable("linux_dbus_timeout_config_failed"))?;
+        Ok(())
     }
 
     fn alloc_serial(&mut self) -> u32 {
@@ -382,6 +543,7 @@ impl SecretServiceClient {
     }
 
     fn read_message(&mut self) -> Result<DbusMessage, VaultError> {
+        self.refresh_timeouts()?;
         let mut prefix = [0u8; 16];
         self.stream
             .read_exact(&mut prefix)
@@ -411,6 +573,7 @@ impl SecretServiceClient {
         decode_dbus_message(&header_bytes, body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
         destination: &str,
@@ -419,7 +582,9 @@ impl SecretServiceClient {
         member: &str,
         signature: &str,
         body: &[u8],
+        expected_reply_sig: &str,
     ) -> Result<DbusMessage, VaultError> {
+        self.refresh_timeouts()?;
         let serial = self.alloc_serial();
         let frame = encode_method_call(
             serial,
@@ -448,6 +613,9 @@ impl SecretServiceClient {
                 return Err(classify_dbus_error(msg.error_name.as_deref()));
             }
             if msg.msg_type == MSG_TYPE_METHOD_RETURN {
+                if msg.signature.as_deref().unwrap_or("") != expected_reply_sig {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
                 return Ok(msg);
             }
             return Err(VaultError::IntegrityCheckFailed);
@@ -465,11 +633,12 @@ impl SecretServiceClient {
             "Hello",
             "",
             &[],
+            "s",
         )?;
         let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
         let unique_name = dec.read_string()?;
-        if unique_name.is_empty() {
-            return Err(VaultError::OsKeychainUnavailable("linux_dbus_hello_empty"));
+        if unique_name.is_empty() || dec.remaining() != 0 {
+            return Err(VaultError::IntegrityCheckFailed);
         }
         Ok(())
     }
@@ -487,16 +656,47 @@ impl SecretServiceClient {
             "OpenSession",
             "sv",
             &raw,
+            "vo",
         )?;
         let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
         dec.skip_value("v", 0)?;
         let session_path = dec.read_object_path()?;
+        if dec.remaining() != 0 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         if session_path == "/" {
             return Err(VaultError::OsKeychainUnavailable(
                 "linux_secret_service_invalid_session",
             ));
         }
         Ok(session_path)
+    }
+
+    fn is_default_collection_locked(&mut self) -> Result<bool, VaultError> {
+        let mut body = DbusEncoder::new();
+        body.write_string("org.freedesktop.Secret.Collection")?;
+        body.write_string("Locked")?;
+        let raw = body.into_zeroizing();
+
+        let reply = self.call(
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets/aliases/default",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &raw,
+            "v",
+        )?;
+        let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
+        let vsig = dec.read_signature()?;
+        if vsig != "b" {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        let locked = dec.read_bool()?;
+        if dec.remaining() != 0 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        Ok(locked)
     }
 
     fn search_items(
@@ -514,6 +714,7 @@ impl SecretServiceClient {
             "SearchItems",
             "a{ss}",
             &raw,
+            "aoao",
         )?;
         let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
         let unlocked = dec.read_object_path_array()?;
@@ -543,8 +744,12 @@ impl SecretServiceClient {
             "GetSecrets",
             "aoo",
             &raw,
+            "a{o(oayays)}",
         )?;
         let map = decode_get_secrets_reply(&reply)?;
+        if map.len() != 1 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         let entry = map.get(item_path).ok_or(VaultError::IntegrityCheckFailed)?;
         if entry.session_path != session_path || !entry.params.is_empty() || entry.value.len() != 32
         {
@@ -562,7 +767,11 @@ impl SecretServiceClient {
             .ok_or(VaultError::OsKeychainUnavailable(
                 "linux_secret_service_no_session",
             ))?;
-        let mut body = DbusEncoder::new();
+        // Pre-reserve exact upper-bound capacity BEFORE writing the 32-byte key so the
+        // `Zeroizing<Vec<u8>>` never reallocates and leaves an unwiped copy on the heap (MINOR #7).
+        let attr_bytes: usize = attrs.iter().map(|(k, v)| k.len() + v.len() + 24).sum();
+        let estimated_cap = 512 + attr_bytes + session_path.len() + 64;
+        let mut body = DbusEncoder::with_capacity(estimated_cap);
         // `a{sv}` properties
         body.write_array(8, |enc| {
             enc.pad_to(8);
@@ -590,12 +799,16 @@ impl SecretServiceClient {
             "CreateItem",
             "a{sv}(oayays)b",
             &raw,
+            "oo",
         )?;
         drop(raw);
 
         let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
         let item_path = dec.read_object_path()?;
         let prompt_path = dec.read_object_path()?;
+        if dec.remaining() != 0 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         if prompt_path != "/" {
             return Err(VaultError::OsKeychainUnavailable(
                 "linux_secret_service_locked",
@@ -617,9 +830,13 @@ impl SecretServiceClient {
             "Delete",
             "",
             &[],
+            "o",
         )?;
         let mut dec = DbusDecoder::new(&reply.body, reply.little_endian);
         let prompt_path = dec.read_object_path()?;
+        if dec.remaining() != 0 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
         if prompt_path != "/" {
             return Err(VaultError::OsKeychainUnavailable(
                 "linux_secret_service_locked",
@@ -657,7 +874,10 @@ mod tests {
     use crate::vault::{CredentialVault, OriginKey, StoredSecret};
     use rb_core::profile::ProfileManager;
     use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -735,18 +955,17 @@ mod tests {
     fn spawn_mock_secret_service(
         sock_path: &std::path::Path,
         state: Arc<Mutex<MockSecretServiceState>>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
+        stop: Arc<AtomicBool>,
     ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(sock_path).expect("bind mock dbus socket");
         thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                // Expect `\0` + `AUTH EXTERNAL <hex>\r\n`
                 let mut nul = [0u8; 1];
                 if stream.read_exact(&mut nul).is_err() || nul[0] != 0 {
                     continue;
@@ -768,7 +987,6 @@ mod tests {
                     srv_serial += 1;
                     match msg.member.as_deref() {
                         Some("Hello") => {
-                            // Inject unsolicited `NameAcquired` signal first to verify signal skipping!
                             let sig = encode_signal_name_acquired(srv_serial);
                             srv_serial += 1;
                             let _ = stream.write_all(&sig);
@@ -786,6 +1004,16 @@ mod tests {
                             let raw = b.into_zeroizing();
                             let reply =
                                 encode_method_return(srv_serial, msg.serial, "vo", &raw).unwrap();
+                            let _ = stream.write_all(&reply);
+                        }
+                        Some("Get") => {
+                            let st = state.lock().unwrap();
+                            let mut b = DbusEncoder::new();
+                            b.write_signature("b").unwrap();
+                            b.write_bool(st.collection_locked);
+                            let raw = b.into_zeroizing();
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "v", &raw).unwrap();
                             let _ = stream.write_all(&reply);
                         }
                         Some("SearchItems") => {
@@ -940,11 +1168,28 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_profile_roots_produce_distinct_lossless_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join(OsString::from_vec(b"root-\xfe".to_vec()));
+        let root_b = tmp.path().join(OsString::from_vec(b"root-\xff".to_vec()));
+        let mgr_a = ProfileManager::new(&root_a).unwrap();
+        let mgr_b = ProfileManager::new(&root_b).unwrap();
+        let prof_a = mgr_a.open_or_create(ProfileKind::Human, "same").unwrap();
+        let prof_b = mgr_b.open_or_create(ProfileKind::Human, "same").unwrap();
+        assert_ne!(
+            lossless_linux_profile_binding(&prof_a),
+            lossless_linux_profile_binding(&prof_b),
+            "distinct non-UTF-8 profile roots must never collide"
+        );
+    }
+
+    #[test]
     fn linux_secret_service_round_trips_isolates_profiles_and_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = ProfileManager::new(tmp.path().join("profiles")).unwrap();
         let human_a = mgr.open_or_create(ProfileKind::Human, "ss-a").unwrap();
         let human_b = mgr.open_or_create(ProfileKind::Human, "ss-b").unwrap();
+        let human_locked = mgr.open_or_create(ProfileKind::Human, "ss-locked").unwrap();
         let agent = mgr.open_or_create(ProfileKind::Agent, "ss-agent").unwrap();
 
         // 1. Remote `tcp:` bus address MUST fail closed without creating any profile files!
@@ -967,7 +1212,7 @@ mod tests {
             next_id: 0,
             closed_sessions: 0,
         }));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let srv = spawn_mock_secret_service(&sock_path, Arc::clone(&state), Arc::clone(&stop));
         let provider = LinuxSecretServiceKeyProvider::with_bus_address_and_service(
             format!("unix:path={}", sock_path.display()),
@@ -979,6 +1224,23 @@ mod tests {
             provider.load_or_create(&agent),
             Err(VaultError::ForbiddenProfileKind(ProfileKind::Agent))
         ));
+
+        // Locked collection MUST fail closed with ZERO lockfile created in `human_locked`!
+        state.lock().unwrap().collection_locked = true;
+        assert!(matches!(
+            provider.load_or_create(&human_locked),
+            Err(VaultError::OsKeychainUnavailable(
+                "linux_secret_service_locked"
+            ))
+        ));
+        assert!(
+            !human_locked
+                .data_dir()
+                .join(SECRET_SERVICE_LOCK_NAME)
+                .exists(),
+            "locked keyring must never create a persistent lockfile"
+        );
+        state.lock().unwrap().collection_locked = false;
 
         // Read-only load_existing before creation returns None.
         assert!(provider.load_existing(&human_a).unwrap().is_none());
@@ -1021,19 +1283,11 @@ mod tests {
         ));
         state.lock().unwrap().items[0].secret = saved_secret;
 
-        // 5. Delete key + verify locked collection blocks CreateItem fail-closed!
+        // 5. Delete single key cleanly!
         assert!(provider.delete_key(&human_a).unwrap());
         assert!(provider.load_existing(&human_a).unwrap().is_none());
 
-        state.lock().unwrap().collection_locked = true;
-        assert!(matches!(
-            provider.load_or_create(&human_a),
-            Err(VaultError::OsKeychainUnavailable(
-                "linux_secret_service_locked"
-            ))
-        ));
-
-        // 6. Duplicate unlocked items for human_b MUST fail closed!
+        // 6. Duplicate unlocked items for human_b MUST fail closed on BOTH load AND delete (MAJOR #3)!
         let dup = state.lock().unwrap().items[0].clone();
         state.lock().unwrap().items.push(MockItem {
             path: "/org/freedesktop/secrets/collection/default/99".into(),
@@ -1043,8 +1297,17 @@ mod tests {
             provider.load_existing(&human_b),
             Err(VaultError::IntegrityCheckFailed)
         ));
+        assert!(matches!(
+            provider.delete_key(&human_b),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
+        assert_eq!(
+            state.lock().unwrap().items.len(),
+            2,
+            "duplicate-key deletion must fail closed without destroying either key"
+        );
 
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&sock_path);
         srv.join().unwrap();
         assert!(state.lock().unwrap().closed_sessions >= 8);

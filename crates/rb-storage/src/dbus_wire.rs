@@ -30,6 +30,7 @@ pub const HDR_REPLY_SERIAL: u8 = 5;
 pub const HDR_DESTINATION: u8 = 6;
 pub const HDR_SENDER: u8 = 7;
 pub const HDR_SIGNATURE: u8 = 8;
+pub const HDR_UNIX_FDS: u8 = 9;
 
 /// Validated local Unix-domain D-Bus transport address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,23 +40,32 @@ pub enum UnixBusAddress {
 }
 
 /// Parse `DBUS_SESSION_BUS_ADDRESS` accepting ONLY local `unix:path=...` or `unix:abstract=...`.
-/// Rejects remote/network transports (`tcp:`, `nonce-tcp:`, etc.), invalid percent-escapes,
-/// NUL bytes, relative or traversal paths, and addresses exceeding `sockaddr_un.sun_path`.
+/// Rejects any address containing remote/network transports (`tcp:`, `nonce-tcp:`, etc.), invalid
+/// unescaped characters or percent-escapes, NUL bytes, relative or traversal paths, and addresses
+/// exceeding `sockaddr_un.sun_path`.
 pub fn parse_unix_dbus_address(addr: &str) -> Result<UnixBusAddress, VaultError> {
     if addr.is_empty() || addr.len() > 4096 || addr.contains('\0') {
         return Err(VaultError::OsKeychainUnavailable(
             "linux_dbus_invalid_address",
         ));
     }
+    let mut selected: Option<UnixBusAddress> = None;
     for entry in addr.split(';') {
         if entry.is_empty() {
-            continue;
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_malformed_unix_address",
+            ));
         }
         let Some((transport, params)) = entry.split_once(':') else {
-            continue;
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_malformed_unix_address",
+            ));
         };
         if transport != "unix" {
-            continue;
+            // Whole-list rejection: never accept mixed remote/local address lists.
+            return Err(VaultError::OsKeychainUnavailable(
+                "linux_dbus_unsupported_transport",
+            ));
         }
         let mut path: Option<String> = None;
         let mut abstract_name: Option<Vec<u8>> = None;
@@ -63,7 +73,8 @@ pub fn parse_unix_dbus_address(addr: &str) -> Result<UnixBusAddress, VaultError>
 
         for kv in params.split(',') {
             if kv.is_empty() {
-                continue;
+                malformed = true;
+                break;
             }
             let Some((k, raw_v)) = kv.split_once('=') else {
                 malformed = true;
@@ -103,7 +114,6 @@ pub fn parse_unix_dbus_address(addr: &str) -> Result<UnixBusAddress, VaultError>
                     }
                     abstract_name = Some(decoded);
                 }
-                // Optional metadata keys like `guid=...` are permitted per D-Bus spec.
                 "guid" => {}
                 _ => {}
             }
@@ -113,17 +123,20 @@ pub fn parse_unix_dbus_address(addr: &str) -> Result<UnixBusAddress, VaultError>
                 "linux_dbus_malformed_unix_address",
             ));
         }
-        match (path, abstract_name) {
-            (Some(p), None) => return Ok(UnixBusAddress::Path(p)),
-            (None, Some(a)) => return Ok(UnixBusAddress::Abstract(a)),
+        let parsed = match (path, abstract_name) {
+            (Some(p), None) => UnixBusAddress::Path(p),
+            (None, Some(a)) => UnixBusAddress::Abstract(a),
             _ => {
                 return Err(VaultError::OsKeychainUnavailable(
                     "linux_dbus_malformed_unix_address",
                 ));
             }
+        };
+        if selected.is_none() {
+            selected = Some(parsed);
         }
     }
-    Err(VaultError::OsKeychainUnavailable(
+    selected.ok_or(VaultError::OsKeychainUnavailable(
         "linux_dbus_unsupported_transport",
     ))
 }
@@ -145,7 +158,8 @@ fn percent_decode_dbus(raw: &str) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
+        let b = bytes[i];
+        if b == b'%' {
             if i + 2 >= bytes.len() {
                 return Err(());
             }
@@ -153,9 +167,14 @@ fn percent_decode_dbus(raw: &str) -> Result<Vec<u8>, ()> {
             let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
             out.push((hi << 4) | lo);
             i += 3;
-        } else {
-            out.push(bytes[i]);
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'\\' | b'.' | b'*')
+        {
+            // Per D-Bus Specification §"Addresses", only optionally-escaped safe ASCII bytes
+            // `[0-9A-Za-z_\-./\*]` may appear unescaped in parameter values.
+            out.push(b);
             i += 1;
+        } else {
+            return Err(());
         }
     }
     Ok(out)
@@ -203,6 +222,14 @@ impl DbusEncoder {
     pub fn new() -> Self {
         Self {
             buf: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    /// Pre-allocate exact/upper-bound capacity so writing secret key material never triggers a
+    /// `Vec` reallocation that could leave unwiped copies in heap memory.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::with_capacity(capacity)),
         }
     }
 
@@ -331,7 +358,16 @@ pub fn encode_method_call(
     if serial == 0 || body.len() > DBUS_MAX_BODY_BYTES {
         return Err(VaultError::IntegrityCheckFailed);
     }
-    let mut enc = DbusEncoder::new();
+    // Pre-allocate full header + body capacity so extending with a secret-bearing body never
+    // triggers reallocation of the Zeroizing buffer.
+    let estimated_cap = 256
+        + destination.len()
+        + path.len()
+        + interface.len()
+        + member.len()
+        + signature.len()
+        + body.len();
+    let mut enc = DbusEncoder::with_capacity(estimated_cap);
     enc.write_u8(b'l'); // Little-endian
     enc.write_u8(MSG_TYPE_METHOD_CALL);
     enc.write_u8(0); // flags
@@ -384,7 +420,7 @@ pub fn encode_method_return(
     signature: &str,
     body: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let mut enc = DbusEncoder::new();
+    let mut enc = DbusEncoder::with_capacity(128 + signature.len() + body.len());
     enc.write_u8(b'l');
     enc.write_u8(MSG_TYPE_METHOD_RETURN);
     enc.write_u8(0);
@@ -422,7 +458,7 @@ pub fn encode_error_reply(
     body.write_string(error_message)?;
     let body_bytes = body.into_zeroizing();
 
-    let mut enc = DbusEncoder::new();
+    let mut enc = DbusEncoder::with_capacity(128 + error_name.len() + body_bytes.len());
     enc.write_u8(b'l');
     enc.write_u8(MSG_TYPE_ERROR);
     enc.write_u8(0);
@@ -524,7 +560,6 @@ impl<'a> DbusDecoder<'a> {
         })
     }
 
-    #[cfg(test)]
     pub fn read_bool(&mut self) -> Result<bool, VaultError> {
         match self.read_u32()? {
             0 => Ok(false),
@@ -766,22 +801,73 @@ pub fn decode_dbus_message(
     let mut member = None;
     let mut error_name = None;
     let mut signature = None;
+    let mut seen_known_mask: u32 = 0;
 
     while dec.pos < end {
         dec.align(8)?;
         let code = dec.read_u8()?;
         let vsig = dec.read_signature()?;
-        match (code, vsig.as_str()) {
-            (HDR_PATH, "o") => path = Some(dec.read_object_path()?),
-            (HDR_INTERFACE, "s") => interface = Some(dec.read_string()?),
-            (HDR_MEMBER, "s") => member = Some(dec.read_string()?),
-            (HDR_ERROR_NAME, "s") => error_name = Some(dec.read_string()?),
-            (HDR_REPLY_SERIAL, "u") => reply_serial = Some(dec.read_u32()?),
-            (HDR_DESTINATION, "s") | (HDR_SENDER, "s") => {
+        if code == 0 {
+            return Err(VaultError::IntegrityCheckFailed);
+        }
+        if code <= HDR_UNIX_FDS {
+            let bit = 1u32 << code;
+            if (seen_known_mask & bit) != 0 {
+                // D-Bus spec forbids repeated header fields.
+                return Err(VaultError::IntegrityCheckFailed);
+            }
+            seen_known_mask |= bit;
+        }
+        match code {
+            HDR_PATH => {
+                if vsig != "o" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                path = Some(dec.read_object_path()?);
+            }
+            HDR_INTERFACE => {
+                if vsig != "s" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                interface = Some(dec.read_string()?);
+            }
+            HDR_MEMBER => {
+                if vsig != "s" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                member = Some(dec.read_string()?);
+            }
+            HDR_ERROR_NAME => {
+                if vsig != "s" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                error_name = Some(dec.read_string()?);
+            }
+            HDR_REPLY_SERIAL => {
+                if vsig != "u" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                reply_serial = Some(dec.read_u32()?);
+            }
+            HDR_DESTINATION | HDR_SENDER => {
+                if vsig != "s" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
                 let _ = dec.read_string()?;
             }
-            (HDR_SIGNATURE, "g") => signature = Some(dec.read_signature()?),
-            (_, other) => dec.skip_value(other, 0)?,
+            HDR_SIGNATURE => {
+                if vsig != "g" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                signature = Some(dec.read_signature()?);
+            }
+            HDR_UNIX_FDS => {
+                if vsig != "u" {
+                    return Err(VaultError::IntegrityCheckFailed);
+                }
+                let _ = dec.read_u32()?;
+            }
+            _ => dec.skip_value(&vsig, 0)?,
         }
     }
     if dec.pos != end {
@@ -826,17 +912,23 @@ pub fn decode_get_secrets_reply(
         let params = dec.read_byte_array_zeroizing()?;
         let value = dec.read_byte_array_zeroizing()?;
         let content_type = dec.read_string()?;
-        map.insert(
-            item_path,
-            DecodedSecretEntry {
-                session_path,
-                params,
-                value,
-                content_type,
-            },
-        );
+        if map
+            .insert(
+                item_path,
+                DecodedSecretEntry {
+                    session_path,
+                    params,
+                    value,
+                    content_type,
+                },
+            )
+            .is_some()
+        {
+            // Duplicate dictionary keys are corrupt per D-Bus specification.
+            return Err(VaultError::IntegrityCheckFailed);
+        }
     }
-    if dec.pos != end {
+    if dec.pos != end || dec.remaining() != 0 {
         return Err(VaultError::IntegrityCheckFailed);
     }
     Ok(map)
@@ -883,6 +975,20 @@ mod tests {
         ));
         assert!(matches!(
             parse_unix_dbus_address("unix:path=/a,abstract=b"),
+            Err(VaultError::OsKeychainUnavailable(_))
+        ));
+        // Mixed remote + local list MUST be rejected wholesale!
+        assert!(matches!(
+            parse_unix_dbus_address("tcp:host=127.0.0.1,port=5555;unix:path=/run/user/1000/bus"),
+            Err(VaultError::OsKeychainUnavailable(_))
+        ));
+        assert!(matches!(
+            parse_unix_dbus_address("unix:path=/run/user/1000/bus;tcp:host=127.0.0.1,port=5555"),
+            Err(VaultError::OsKeychainUnavailable(_))
+        ));
+        // Unescaped prohibited characters (space) MUST be rejected!
+        assert!(matches!(
+            parse_unix_dbus_address("unix:path=/tmp/has space/bus"),
             Err(VaultError::OsKeychainUnavailable(_))
         ));
     }
@@ -992,5 +1098,100 @@ mod tests {
         assert_eq!(err_msg.reply_serial, Some(7));
         assert_eq!(MSG_TYPE_SIGNAL, 4);
         assert_eq!(HDR_SENDER, 7);
+
+        // Reject wrong-typed known header (REPLY_SERIAL encoded as 's' instead of 'u')
+        let mut bad_hdr = DbusEncoder::new();
+        bad_hdr.write_u8(b'l');
+        bad_hdr.write_u8(MSG_TYPE_METHOD_RETURN);
+        bad_hdr.write_u8(0);
+        bad_hdr.write_u8(1);
+        bad_hdr.write_u32(0);
+        bad_hdr.write_u32(10);
+        bad_hdr
+            .write_array(8, |e| {
+                e.pad_to(8);
+                e.write_u8(HDR_REPLY_SERIAL);
+                e.write_signature("s")?;
+                e.write_string("not-a-u32")?;
+                Ok(())
+            })
+            .unwrap();
+        bad_hdr.pad_to(8);
+        let bad_hdr_bytes = bad_hdr.into_zeroizing();
+        assert!(matches!(
+            decode_dbus_message(&bad_hdr_bytes, Zeroizing::new(Vec::new())),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
+
+        // Reject repeated known header field
+        let mut dup_hdr = DbusEncoder::new();
+        dup_hdr.write_u8(b'l');
+        dup_hdr.write_u8(MSG_TYPE_METHOD_RETURN);
+        dup_hdr.write_u8(0);
+        dup_hdr.write_u8(1);
+        dup_hdr.write_u32(0);
+        dup_hdr.write_u32(11);
+        dup_hdr
+            .write_array(8, |e| {
+                e.pad_to(8);
+                e.write_u8(HDR_REPLY_SERIAL);
+                e.write_signature("u")?;
+                e.write_u32(1);
+                e.pad_to(8);
+                e.write_u8(HDR_REPLY_SERIAL);
+                e.write_signature("u")?;
+                e.write_u32(2);
+                Ok(())
+            })
+            .unwrap();
+        dup_hdr.pad_to(8);
+        let dup_hdr_bytes = dup_hdr.into_zeroizing();
+        assert!(matches!(
+            decode_dbus_message(&dup_hdr_bytes, Zeroizing::new(Vec::new())),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
+
+        // Reject duplicate dictionary keys and trailing body bytes in GetSecrets reply
+        let mut dup_sec = DbusEncoder::new();
+        dup_sec
+            .write_array(8, |enc| {
+                for _ in 0..2 {
+                    enc.pad_to(8);
+                    enc.write_object_path("/org/freedesktop/secrets/collection/default/1")?;
+                    enc.pad_to(8);
+                    enc.write_object_path("/org/freedesktop/secrets/session/s1")?;
+                    enc.write_byte_array(&[])?;
+                    enc.write_byte_array(&key_bytes)?;
+                    enc.write_string("application/octet-stream")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let dup_sec_raw = dup_sec.into_zeroizing();
+        let dup_reply = encode_method_return(12, 7, "a{o(oayays)}", &dup_sec_raw).unwrap();
+        let dr_hdr = dup_reply.len() - dup_sec_raw.len();
+        let dup_msg = decode_dbus_message(
+            &dup_reply[..dr_hdr],
+            Zeroizing::new(dup_reply[dr_hdr..].to_vec()),
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_get_secrets_reply(&dup_msg),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
+
+        let mut trailing = sec_raw.to_vec();
+        trailing.extend_from_slice(&[0u8; 4]);
+        let trail_reply = encode_method_return(13, 7, "a{o(oayays)}", &trailing).unwrap();
+        let tr_hdr = trail_reply.len() - trailing.len();
+        let trail_msg = decode_dbus_message(
+            &trail_reply[..tr_hdr],
+            Zeroizing::new(trail_reply[tr_hdr..].to_vec()),
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_get_secrets_reply(&trail_msg),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
     }
 }

@@ -13,16 +13,18 @@ Stage I closes **3/3 Tier-1 OS-protected master key backend parity** in `crates/
 ## Security Architecture (`dbus_wire.rs` & `linux_secret_service.rs`)
 
 1. **Strict Local Transport Allowlist**:
-   - `parse_unix_dbus_address()` accepts ONLY `unix:path=<abs_path>` (no `..`, no NUL, `<= 107` bytes) or `unix:abstract=<name>` (non-empty, no NUL, `<= 106` bytes).
-   - Remote transports (`tcp:`, `nonce-tcp:`, `autolaunch:`) fail closed with `VaultError::OsKeychainUnavailable`.
+   - `parse_unix_dbus_address()` accepts ONLY pure-local `unix:path=<abs_path>` (no `..`, no NUL, `<= 107` bytes) or `unix:abstract=<name>` (non-empty, no NUL, `<= 106` bytes), enforcing D-Bus Specification escaping rules (`[0-9A-Za-z_\-./\*]` unescaped).
+   - Any address or multi-entry list containing a remote transport (`tcp:`, `nonce-tcp:`, `autolaunch:`) fails closed wholesale with `VaultError::OsKeychainUnavailable`.
    - When `DBUS_SESSION_BUS_ADDRESS` is unset, falls back only to an existing validated `$XDG_RUNTIME_DIR/bus` local socket.
-2. **Kernel Peer Credential Pinning (`SO_PEERCRED`) & FD Hygiene**:
-   - Opens the session bus socket atomically via `socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)` with bounded 3-second `SO_RCVTIMEO`/`SO_SNDTIMEO`.
-   - Verifies `getsockopt(..., SO_PEERCRED)` reports `ucred.uid == geteuid()` before sending any SASL or D-Bus bytes.
-3. **Bounds-Checked D-Bus Wire Codec & Memory Zeroization**:
-   - Caps header fields (`64 KiB`) and message bodies (`256 KiB`), supports both little-endian (`'l'`) and big-endian (`'B'`) replies, handles unsolicited `SIGNAL` frames (`NameAcquired`) safely, and wraps secret-bearing wire buffers in `Zeroizing<Vec<u8>>`.
+2. **Kernel Peer Credential Pinning (`SO_PEERCRED`), Bounded Connect & Lossless Profile Binding**:
+   - Opens the session bus socket atomically via `socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)`, bounds `connect()` via `poll(POLLOUT)` under a unified 5-second operation deadline, and verifies `getsockopt(..., SO_PEERCRED)` reports `ucred.uid == geteuid()` before sending any SASL or D-Bus bytes.
+   - Validates the D-Bus SASL `OK <guid>` 32-hex-digit server GUID.
+   - Binds keyring items to a lossless, versioned SHA-256 digest (`v1:sha256:...`) over raw canonical Unix path bytes (`OsStrExt::as_bytes()`), profile kind, and profile name so distinct non-UTF-8 profile roots cannot collide.
+3. **Bounds-Checked D-Bus Wire Codec, Strict Reply Verification & Memory Zeroization**:
+   - Caps header fields (`64 KiB`) and message bodies (`256 KiB`), supports both little-endian (`'l'`) and big-endian (`'B'`) replies, rejects incorrectly typed or repeated known headers, rejects duplicate `GetSecrets` keys and trailing payload bytes, and verifies exact expected D-Bus reply signatures on every RPC.
+   - Pre-reserves `DbusEncoder` capacity before writing the 32-byte key so `Zeroizing<Vec<u8>>` never reallocates secret-bearing buffers.
    - `SecretServiceClient::drop` closes the opened `org.freedesktop.Secret.Session` cleanly.
-   - `load_or_create` authenticates to the Secret Service before acquiring the per-profile flock (`.storage.masterkey.secretservice.lock`), guaranteeing zero filesystem side effects when the desktop keyring is absent or locked.
+   - `load_or_create` verifies the Secret Service connection, existing items, and default collection `Locked` property (`org.freedesktop.DBus.Properties.Get`) BEFORE creating `.storage.masterkey.secretservice.lock`, guaranteeing zero filesystem side effects when the bus/keyring is unavailable, locked, or already populated; the lockfile is created only when serializing actual mutation against an unlocked collection. `delete_key` shares the same lock and fails closed on ambiguous duplicate matches without deleting either item.
 4. **Documented Same-UID Threat Boundary**:
    - Uses Freedesktop Secret Service `"plain"` session transport over the `SO_PEERCRED`-verified same-UID local Unix socket. Consistent with the documented same-UID boundary across `vault.rs`, `os_key.rs`, and `rb-extensions/registry.rs`, a same-UID debugger or `dbus-monitor` is outside the unprivileged cross-user/cross-profile threat boundary.
 

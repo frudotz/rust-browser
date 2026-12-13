@@ -616,6 +616,26 @@ mod tests {
     use crate::vault::{CredentialVault, OriginKey, StoredSecret};
     use rb_core::profile::{ProfileKind, ProfileManager};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_os_protected_provider_reports_backend_and_rejects_agent_profiles() {
+        assert_eq!(os_key_backend_name(), "linux-secret-service-dbus");
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let agent = mgr
+            .open_or_create(ProfileKind::Agent, "linux-oskey-agent")
+            .unwrap();
+        let provider = OsProtectedKeyProvider::default();
+        assert!(matches!(
+            provider.load_or_create(&agent),
+            Err(VaultError::ForbiddenProfileKind(ProfileKind::Agent))
+        ));
+        assert!(matches!(
+            provider.load_existing(&agent),
+            Err(VaultError::ForbiddenProfileKind(ProfileKind::Agent))
+        ));
+    }
+
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     #[test]
     fn os_protected_provider_fails_closed_on_unsupported_platforms() {

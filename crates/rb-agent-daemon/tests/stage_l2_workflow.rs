@@ -1,10 +1,8 @@
 #![cfg(any(unix, windows))]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
-
-#[cfg(unix)]
-use std::path::PathBuf;
 
 #[cfg(unix)]
 use rb_agent_daemon::bind_and_serve_unix_socket;
@@ -12,7 +10,9 @@ use rb_agent_daemon::bind_and_serve_unix_socket;
 use rb_agent_daemon::bind_and_serve_windows_pipe;
 use rb_agent_daemon::{DaemonClient, DaemonState};
 use rb_core::crypto::SecretToken;
-use rb_core::ipc::{AuthContext, Capability, bind_private_unix_socket};
+#[cfg(unix)]
+use rb_core::ipc::bind_private_unix_socket;
+use rb_core::ipc::{AuthContext, Capability};
 use serde_json::{Value, json};
 
 fn worker_binary_path() -> PathBuf {

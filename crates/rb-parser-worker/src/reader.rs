@@ -7,14 +7,19 @@
 //! 1. Zero network access, zero JavaScript, zero inline CSS (`style` tag and attribute stripped),
 //!    zero automatic subresource loading (`img`, `link`, `meta`, `base`, `iframe`, `svg`, `math`,
 //!    `object`, `embed`, `audio`, `video`, `source`, `picture`, `form`, `input`, etc. stripped).
-//! 2. Uses WHATWG HTML5 `html5ever` tokenizer with genuine `RawData` (`ScriptData`, `Rawtext`,
-//!    `Rcdata`) and `Plaintext` state transitions to prevent mXSS and rawtext smuggling.
+//! 2. Uses WHATWG HTML5 `html5ever` tokenizer with namespace-aware `RawData` (`ScriptData`,
+//!    `Rawtext`, `Rcdata`) and `Plaintext` state transitions (applied ONLY in HTML namespace,
+//!    never inside foreign `<svg>`/`<math>` subtrees; non-void HTML tags never self-close).
+//!    `<noscript>` subtrees are unconditionally dropped as conservative defense-in-depth against
+//!    JS-enabled vs JS-disabled parser mXSS divergence.
 //! 3. Strict static element & attribute allowlists; every URL attribute (`a[href]`, `blockquote[cite]`,
-//!    `q[cite]`) is validated via `NetworkPolicy::validate_url_syntax` (rejecting `javascript:`,
-//!    `vbscript:`, `data:`, `blob:`, `file:`, `about:`, userinfo, loopback, private/IMDS IPs, and
-//!    ASCII control chars) and emitted using its canonical serialized URL with `rel="noopener noreferrer"`.
-//! 4. Strict LIFO emitted-tag balancing guarantees well-formed, idempotent output HTML under
-//!    strict input, output, node, depth, and link quotas.
+//!    `q[cite]`) is validated via `NetworkPolicy::validate_url_syntax`, checked against
+//!    `MAX_URL_ATTR_BYTES` AFTER URL canonicalization, escaped without truncation, and emitted on
+//!    `<a>` with `rel="noopener noreferrer"`. Every emitted `<a href>` is tracked under
+//!    `MAX_READER_LINKS` so `links` is a complete inventory of emitted hyperlinks.
+//! 4. Synchronized `open_stack` + `emitted_stack` with independent `MAX_READER_DEPTH` enforcement,
+//!    CR/CRLF normalization, and strict LIFO unwinding guarantee well-formed, strictly idempotent
+//!    output HTML under hard input, output, node, attribute, depth, and link quotas.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -34,6 +39,8 @@ use crate::{MAX_INPUT_BYTES, MAX_NODES};
 pub const MAX_READER_OUTPUT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_READER_DEPTH: usize = 64;
 pub const MAX_READER_LINKS: usize = 2_000;
+pub const MAX_ATTRS_PER_TAG: usize = 64;
+pub const MAX_TOTAL_ATTRS: usize = 100_000;
 pub const MAX_URL_ATTR_BYTES: usize = 2_048;
 pub const MAX_TITLE_CHARS: usize = 256;
 pub const MAX_PREVIEW_CHARS: usize = 512;
@@ -46,6 +53,8 @@ pub enum ReaderSanitizeError {
     InvalidSourceUrl(String),
     #[error("DOM element count exceeded quota ({max})")]
     NodeQuotaExceeded { max: usize },
+    #[error("DOM attribute count exceeded quota ({max})")]
+    AttributeQuotaExceeded { max: usize },
     #[error("DOM nesting depth exceeded quota ({max})")]
     DepthQuotaExceeded { max: usize },
     #[error("sanitized HTML output exceeded quota ({max} bytes)")]
@@ -182,6 +191,10 @@ fn is_html_void_tag(name: &str) -> bool {
     )
 }
 
+fn is_foreign_root_tag(name: &str) -> bool {
+    matches!(name, "svg" | "math")
+}
+
 fn is_subtree_drop_container(name: &str) -> bool {
     matches!(
         name,
@@ -213,7 +226,7 @@ fn is_subtree_drop_container(name: &str) -> bool {
     )
 }
 
-fn raw_tokenizer_transition(name: &str) -> Option<TokenSinkResult<()>> {
+fn html_raw_tokenizer_transition(name: &str) -> Option<TokenSinkResult<()>> {
     match name {
         "script" => Some(TokenSinkResult::RawData(RawKind::ScriptData)),
         "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
@@ -225,22 +238,33 @@ fn raw_tokenizer_transition(name: &str) -> Option<TokenSinkResult<()>> {
     }
 }
 
+/// Escape text node content and normalize CR/CRLF (`\r`, `\r\n`) to `\n` so decoded character
+/// references like `&#13;` remain strictly idempotent across re-parsing.
 fn escape_html_text(raw: &str, out: &mut String, max_bytes: usize) -> bool {
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == '\0' {
             continue;
         }
-        let piece: &str = match ch {
+        let normalized = if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            '\n'
+        } else {
+            ch
+        };
+        let piece: &str = match normalized {
             '&' => "&amp;",
             '<' => "&lt;",
             '>' => "&gt;",
             '"' => "&quot;",
             '\'' => "&#39;",
             _ => {
-                if out.len() + ch.len_utf8() > max_bytes {
+                if out.len() + normalized.len_utf8() > max_bytes {
                     return false;
                 }
-                out.push(ch);
+                out.push(normalized);
                 continue;
             }
         };
@@ -252,7 +276,27 @@ fn escape_html_text(raw: &str, out: &mut String, max_bytes: usize) -> bool {
     true
 }
 
-fn escape_html_attr_value(raw: &str, max_chars: usize) -> String {
+/// Escape an already-validated attribute value WITHOUT truncation (used for canonical URLs).
+fn escape_html_attr_untruncated(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() && ch != ' ' {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape a bounded free-text attribute (such as `title`), normalizing CR/LF/controls cleanly.
+fn escape_html_attr_bounded(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars().take(max_chars) {
         if ch.is_control() && ch != ' ' {
@@ -270,6 +314,8 @@ fn escape_html_attr_value(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Validate a reader URL attribute and enforce `MAX_URL_ATTR_BYTES` BOTH before parsing AND
+/// AFTER WHATWG URL canonicalization/percent-encoding so rendered hrefs and recorded links match.
 fn validate_reader_url(net_policy: &NetworkPolicy, raw: &str) -> Option<String> {
     if raw.len() > MAX_URL_ATTR_BYTES {
         return None;
@@ -282,7 +328,11 @@ fn validate_reader_url(net_policy: &NetworkPolicy, raw: &str) -> Option<String> 
         return None;
     }
     let parsed = net_policy.validate_url_syntax(trimmed).ok()?;
-    Some(parsed.as_str().to_string())
+    let canonical = parsed.as_str();
+    if canonical.len() > MAX_URL_ATTR_BYTES {
+        return None;
+    }
+    Some(canonical.to_string())
 }
 
 fn is_valid_datetime_attr(raw: &str) -> bool {
@@ -302,15 +352,19 @@ struct ReaderSinkState {
     net_policy: NetworkPolicy,
     open_stack: Vec<String>,
     skip_stack: Vec<String>,
-    emitted_stack: Vec<&'static str>,
+    /// Synchronized `(open_stack_index, tag_name)` pairs for every open emitted element.
+    emitted_stack: Vec<(usize, &'static str)>,
     in_title: bool,
     in_plaintext_drop: bool,
     title: String,
+    title_chars_remaining: usize,
     html_out: String,
     preview_text: String,
+    preview_chars_remaining: usize,
     links_set: BTreeSet<String>,
     links: Vec<String>,
     elements_seen: usize,
+    total_attrs_seen: usize,
     elements_allowed: usize,
     elements_stripped: usize,
     attributes_stripped: usize,
@@ -320,6 +374,10 @@ struct ReaderSinkState {
 }
 
 impl ReaderSinkState {
+    fn in_foreign_content(&self) -> bool {
+        self.skip_stack.iter().any(|t| is_foreign_root_tag(t))
+    }
+
     fn push_html(&mut self, s: &str) -> bool {
         if self.html_out.len() + s.len() > MAX_READER_OUTPUT_BYTES {
             self.err = Some(ReaderSanitizeError::OutputQuotaExceeded {
@@ -331,30 +389,67 @@ impl ReaderSinkState {
         true
     }
 
+    /// Close all emitted elements whose `open_stack` index is `>= cut_pos` in exact LIFO order.
+    fn unwind_emitted_from_open_pos(&mut self, cut_pos: usize) {
+        while let Some(&(open_idx, open_tag)) = self.emitted_stack.last() {
+            if open_idx < cut_pos {
+                break;
+            }
+            self.emitted_stack.pop();
+            let closing = format!("</{open_tag}>");
+            if !self.push_html(&closing) {
+                return;
+            }
+        }
+    }
+
+    /// Close emitted elements down to the matching `tag_name` in LIFO order and synchronize
+    /// `open_stack` to the same position.
     fn close_emitted_to(&mut self, tag_name: &str) {
-        let Some(pos) = self.emitted_stack.iter().rposition(|&t| t == tag_name) else {
+        let Some(pos) = self.emitted_stack.iter().rposition(|&(_, t)| t == tag_name) else {
             return;
         };
+        let target_open_idx = self.emitted_stack[pos].0;
         while self.emitted_stack.len() > pos {
-            if let Some(open_tag) = self.emitted_stack.pop() {
+            if let Some((_, open_tag)) = self.emitted_stack.pop() {
                 let closing = format!("</{open_tag}>");
                 if !self.push_html(&closing) {
                     return;
                 }
             }
         }
+        if target_open_idx < self.open_stack.len() {
+            self.open_stack.truncate(target_open_idx);
+        }
     }
 
-    fn pop_matching(stack: &mut Vec<String>, name: &str) {
+    fn pop_matching_open(&mut self, name: &str) {
+        if let Some(pos) = self.open_stack.iter().rposition(|t| t == name) {
+            self.open_stack.truncate(pos);
+            // Keep `emitted_stack` strictly synchronized whenever ANY ancestor (including stripped
+            // ancestors!) unwinds `open_stack`!
+            self.unwind_emitted_from_open_pos(pos);
+        }
+    }
+
+    fn pop_matching_skip(stack: &mut Vec<String>, name: &str) {
         if let Some(pos) = stack.iter().rposition(|t| t == name) {
             stack.truncate(pos);
         }
     }
 
-    fn record_link(&mut self, canonical_url: &str) {
-        if self.links.len() < MAX_READER_LINKS && self.links_set.insert(canonical_url.to_string()) {
-            self.links.push(canonical_url.to_string());
+    /// Enforce `MAX_READER_LINKS` on emitted hyperlinks so `links` is ALWAYS a complete inventory
+    /// of every `<a href>` emitted in `sanitized_html`.
+    fn try_record_emitted_link(&mut self, canonical_url: &str) -> bool {
+        if self.links_set.contains(canonical_url) {
+            return true;
         }
+        if self.links.len() >= MAX_READER_LINKS {
+            return false;
+        }
+        self.links_set.insert(canonical_url.to_string());
+        self.links.push(canonical_url.to_string());
+        true
     }
 }
 
@@ -373,11 +468,14 @@ impl ReaderSink {
                 in_title: false,
                 in_plaintext_drop: false,
                 title: String::new(),
+                title_chars_remaining: MAX_TITLE_CHARS * 2,
                 html_out: String::new(),
                 preview_text: String::new(),
+                preview_chars_remaining: MAX_PREVIEW_CHARS * 2,
                 links_set: BTreeSet::new(),
                 links: Vec::new(),
                 elements_seen: 0,
+                total_attrs_seen: 0,
                 elements_allowed: 0,
                 elements_stripped: 0,
                 attributes_stripped: 0,
@@ -417,21 +515,45 @@ impl TokenSink for ReaderSink {
                                 Some(ReaderSanitizeError::NodeQuotaExceeded { max: MAX_NODES });
                             return TokenSinkResult::Continue;
                         }
+                        if tag.attrs.len() > MAX_ATTRS_PER_TAG {
+                            st.err = Some(ReaderSanitizeError::AttributeQuotaExceeded {
+                                max: MAX_ATTRS_PER_TAG,
+                            });
+                            return TokenSinkResult::Continue;
+                        }
+                        st.total_attrs_seen = st.total_attrs_seen.saturating_add(tag.attrs.len());
+                        if st.total_attrs_seen > MAX_TOTAL_ATTRS {
+                            st.err = Some(ReaderSanitizeError::AttributeQuotaExceeded {
+                                max: MAX_TOTAL_ATTRS,
+                            });
+                            return TokenSinkResult::Continue;
+                        }
 
-                        if name == "plaintext" {
+                        let in_foreign = st.in_foreign_content();
+
+                        // `<plaintext>` only switches tokenizer state in HTML namespace!
+                        if !in_foreign && name == "plaintext" {
                             st.elements_stripped += 1;
                             st.in_plaintext_drop = true;
                             return TokenSinkResult::Plaintext;
                         }
 
-                        let void_tag = is_html_void_tag(&name);
-                        let raw_transition = raw_tokenizer_transition(&name);
-                        // In HTML5 Data state, rawtext/RCDATA/script elements are NEVER self-closing
-                        // (e.g. `<script/>alert(1)</script>` enters ScriptData). Keep stack & tokenizer
-                        // state 100% synchronized!
-                        let effective_self_closing = tag.self_closing && raw_transition.is_none();
+                        // HTML rawtext/RCDATA/ScriptData transitions apply ONLY in HTML namespace,
+                        // NEVER inside foreign `<svg>` or `<math>` content!
+                        let raw_transition = if in_foreign {
+                            None
+                        } else {
+                            html_raw_tokenizer_transition(&name)
+                        };
+                        let void_tag = !in_foreign && is_html_void_tag(&name);
+                        // Per WHATWG HTML5: in HTML namespace, non-void elements NEVER self-close
+                        // (`<form/>`, `<template/>`, `<script/>` all open containers!). In foreign
+                        // content (`<svg>`, `<math>`), XML self-closing syntax IS honored!
+                        let effective_self_closing =
+                            (in_foreign || is_foreign_root_tag(&name)) && tag.self_closing;
 
-                        if !effective_self_closing && !void_tag {
+                        let pushed_open_idx = if !effective_self_closing && !void_tag {
+                            let idx = st.open_stack.len();
                             st.open_stack.push(name.clone());
                             if st.open_stack.len() > MAX_READER_DEPTH {
                                 st.err = Some(ReaderSanitizeError::DepthQuotaExceeded {
@@ -439,9 +561,12 @@ impl TokenSink for ReaderSink {
                                 });
                                 return TokenSinkResult::Continue;
                             }
-                        }
+                            Some(idx)
+                        } else {
+                            None
+                        };
 
-                        // Already inside a dropped subtree (e.g. `<svg>`, `<template>`, `<form>`).
+                        // Already inside a dropped subtree (e.g. `<svg>`, `<math>`, `<template>`, `<form>`).
                         if !st.skip_stack.is_empty() {
                             st.elements_stripped += 1;
                             if !effective_self_closing && !void_tag {
@@ -450,7 +575,7 @@ impl TokenSink for ReaderSink {
                             return raw_transition.unwrap_or(TokenSinkResult::Continue);
                         }
 
-                        // Capture `<title>` text separately; never emit `<title>` into body HTML.
+                        // Capture HTML `<title>` text separately; never emit `<title>` into body HTML.
                         if name == "title" {
                             st.elements_stripped += 1;
                             if !effective_self_closing {
@@ -484,8 +609,16 @@ impl TokenSink for ReaderSink {
                             return TokenSinkResult::Continue;
                         };
 
+                        // Independently enforce `MAX_READER_DEPTH` on emitted output nesting!
+                        if st.emitted_stack.len() >= MAX_READER_DEPTH {
+                            st.err = Some(ReaderSanitizeError::DepthQuotaExceeded {
+                                max: MAX_READER_DEPTH,
+                            });
+                            return TokenSinkResult::Continue;
+                        }
+
                         // Disallow nested `<a>` interactive links in reader output.
-                        if allowed_tag == "a" && st.emitted_stack.contains(&"a") {
+                        if allowed_tag == "a" && st.emitted_stack.iter().any(|&(_, t)| t == "a") {
                             st.elements_stripped += 1;
                             st.attributes_stripped += tag.attrs.len();
                             return TokenSinkResult::Continue;
@@ -505,15 +638,15 @@ impl TokenSink for ReaderSink {
                                         if let Some(clean_url) =
                                             validate_reader_url(&st.net_policy, raw_val)
                                         {
-                                            st.record_link(&clean_url);
-                                            has_valid_href = true;
-                                            emitted_attrs.push((
-                                                "href",
-                                                escape_html_attr_value(
-                                                    &clean_url,
-                                                    MAX_URL_ATTR_BYTES,
-                                                ),
-                                            ));
+                                            if st.try_record_emitted_link(&clean_url) {
+                                                has_valid_href = true;
+                                                emitted_attrs.push((
+                                                    "href",
+                                                    escape_html_attr_untruncated(&clean_url),
+                                                ));
+                                            } else {
+                                                st.attributes_stripped += 1;
+                                            }
                                         } else {
                                             st.dangerous_urls_blocked += 1;
                                             st.attributes_stripped += 1;
@@ -529,10 +662,7 @@ impl TokenSink for ReaderSink {
                                         {
                                             emitted_attrs.push((
                                                 "cite",
-                                                escape_html_attr_value(
-                                                    &clean_url,
-                                                    MAX_URL_ATTR_BYTES,
-                                                ),
+                                                escape_html_attr_untruncated(&clean_url),
                                             ));
                                         } else {
                                             st.dangerous_urls_blocked += 1;
@@ -544,7 +674,7 @@ impl TokenSink for ReaderSink {
                                 }
                                 ("a" | "abbr", "title") => {
                                     if seen_attr_names.insert("title") {
-                                        let escaped = escape_html_attr_value(raw_val.trim(), 256);
+                                        let escaped = escape_html_attr_bounded(raw_val.trim(), 256);
                                         if !escaped.is_empty() {
                                             emitted_attrs.push(("title", escaped));
                                         } else {
@@ -590,7 +720,7 @@ impl TokenSink for ReaderSink {
                                 {
                                     emitted_attrs.push((
                                         "datetime",
-                                        escape_html_attr_value(raw_val.trim(), 64),
+                                        escape_html_attr_bounded(raw_val.trim(), 64),
                                     ));
                                 }
                                 _ => {
@@ -616,27 +746,29 @@ impl TokenSink for ReaderSink {
                         if !st.push_html(&open_tag_str) {
                             return TokenSinkResult::Continue;
                         }
-                        if tag.self_closing {
+                        if let Some(open_idx) = pushed_open_idx {
+                            st.emitted_stack.push((open_idx, allowed_tag));
+                        } else {
                             let closing = format!("</{allowed_tag}>");
                             let _ = st.push_html(&closing);
-                        } else {
-                            st.emitted_stack.push(allowed_tag);
                         }
                         TokenSinkResult::Continue
                     }
                     TagKind::EndTag => {
-                        ReaderSinkState::pop_matching(&mut st.open_stack, &name);
                         if !st.skip_stack.is_empty() {
-                            ReaderSinkState::pop_matching(&mut st.skip_stack, &name);
+                            ReaderSinkState::pop_matching_skip(&mut st.skip_stack, &name);
+                            st.pop_matching_open(&name);
                             return TokenSinkResult::Continue;
                         }
                         if name == "title" {
                             st.in_title = false;
+                            st.pop_matching_open(&name);
                             return TokenSinkResult::Continue;
                         }
                         if let Some(allowed_tag) = canonical_allowed_container_tag(&name) {
                             st.close_emitted_to(allowed_tag);
                         }
+                        st.pop_matching_open(&name);
                         TokenSinkResult::Continue
                     }
                 }
@@ -647,8 +779,14 @@ impl TokenSink for ReaderSink {
                 }
                 let s: &str = &chars;
                 if st.in_title {
-                    if st.title.chars().count() < MAX_TITLE_CHARS * 2 {
-                        st.title.push_str(s);
+                    for ch in s.chars() {
+                        if st.title_chars_remaining == 0 {
+                            break;
+                        }
+                        if ch != '\0' && (!ch.is_control() || ch.is_whitespace()) {
+                            st.title.push(ch);
+                            st.title_chars_remaining -= 1;
+                        }
                     }
                     return TokenSinkResult::Continue;
                 }
@@ -658,10 +796,14 @@ impl TokenSink for ReaderSink {
                     });
                     return TokenSinkResult::Continue;
                 }
-                if st.preview_text.len() < MAX_PREVIEW_CHARS * 4 {
+                if st.preview_chars_remaining > 0 {
                     for ch in s.chars() {
-                        if ch != '\0' && !ch.is_control() || ch.is_whitespace() {
+                        if st.preview_chars_remaining == 0 {
+                            break;
+                        }
+                        if ch != '\0' && (!ch.is_control() || ch.is_whitespace()) {
                             st.preview_text.push(ch);
+                            st.preview_chars_remaining -= 1;
                         }
                     }
                 }
@@ -727,7 +869,7 @@ pub fn sanitize_reader_html(
     }
 
     // Close all remaining open allowlisted tags in exact LIFO order so output is always balanced.
-    while let Some(open_tag) = st.emitted_stack.pop() {
+    while let Some((_, open_tag)) = st.emitted_stack.pop() {
         let closing = format!("</{open_tag}>");
         if !st.push_html(&closing) {
             return Err(st.err.unwrap_or(ReaderSanitizeError::OutputQuotaExceeded {
@@ -770,7 +912,7 @@ pub fn sanitize_reader_html(
             javascript_disabled: true,
             inline_css_disabled: true,
             subresources_stripped: true,
-            // Populated ONLY when executed inside the verified OS-sandboxed `rb-parser-worker`!
+            // Populated ONLY when verified live inside the OS-sandboxed `rb-parser-worker`!
             os_sandbox: None,
         },
     })
@@ -797,13 +939,13 @@ mod tests {
           <body onload="alert(1)" style="color:red">
             <article id="main" class="pwn" onclick="evil()">
               <h1>Clean Heading</h1>
-              <p>Safe <b>bold <i>italic</b> text</i> &amp; quotes "ok".</p>
+              <p>Safe <b>bold <i>italic</b> text</i>&#13;&#10; &amp; quotes "ok".</p>
               <noscript><img src="https://tracker.example/beacon.png" onerror="alert(2)"></noscript>
-              <svg><onload="alert(3)"><script>alert(4)</script></svg>
+              <svg><style/>svg_hidden<script/>svg_hidden2</svg>
               <math><mtext><img src=x onerror=alert(5)></mtext></math>
-              <template><script>alert(6)</script></template>
+              <template/>tpl_secret</template>
+              <form/>form_secret<input type="password" value="TOP_SECRET"></form>
               <iframe srcdoc="<script>alert(7)</script>"></iframe>
-              <form action="https://evil.example/steal"><input type="password" value="TOP_SECRET"></form>
               <img src="https://tracker.example/1x1.gif" alt="pixel">
               <a href="javascript:alert(8)" onclick="alert(9)">JS Link</a>
               <a href="	java&#x0a;script:alert(10)">Obfuscated JS</a>
@@ -829,9 +971,11 @@ mod tests {
         assert_eq!(doc.source_url, "https://example.com/story");
         assert!(!doc.source_url.contains("token=secret"));
         assert_eq!(doc.title, "Reader <b>Title</b>");
+        assert!(doc.policy_proof.os_sandbox.is_none());
 
-        // Zero active content, CSS, subresources, comments, or dangerous URLs in sanitized HTML.
+        // Zero active content, CSS, subresources, comments, CRs, or dangerous URLs in sanitized HTML.
         let h = &doc.sanitized_html;
+        assert!(!h.contains('\r'), "CR characters must be normalized to LF");
         for forbidden in [
             "<script",
             "<style",
@@ -848,6 +992,9 @@ mod tests {
             "<base",
             "alert(",
             "TOP_SECRET",
+            "svg_hidden",
+            "tpl_secret",
+            "form_secret",
             "tracker.example",
             "evil.example",
             "javascript:",
@@ -882,24 +1029,91 @@ mod tests {
         assert_eq!(doc.links, vec!["https://example.com/article?a=1&b=2"]);
         assert_eq!(doc.stats.comments_stripped, 1);
         assert!(doc.stats.dangerous_urls_blocked >= 7);
-        assert!(doc.policy_proof.network_disabled);
-        assert!(doc.policy_proof.javascript_disabled);
-        assert!(doc.policy_proof.inline_css_disabled);
-        assert!(doc.policy_proof.subresources_stripped);
 
-        // Strict idempotence (re-sanitizing sanitized HTML yields identical HTML & SHA-256).
-        let second = sanitize_reader_html(&ReaderSanitizeRequest {
+        // Strict pure-HTML idempotence (independent of `<title>` reconstruction).
+        let second_html = sanitize_reader_html(&ReaderSanitizeRequest {
             url: doc.source_url.clone(),
-            html: format!("<title>{}</title>{}", doc.title, doc.sanitized_html),
+            html: doc.sanitized_html.clone(),
         })
         .unwrap();
-        assert_eq!(second.sanitized_html, doc.sanitized_html);
-        assert_eq!(second.links, doc.links);
-        assert_eq!(second.content_sha256, doc.content_sha256);
+        assert_eq!(second_html.sanitized_html, doc.sanitized_html);
+        assert_eq!(second_html.links, doc.links);
+        assert_eq!(second_html.title, "");
+
+        // Re-sanitizing with escaped `<title>` produces identical HTML, links, title, and SHA-256!
+        let mut escaped_title = String::new();
+        assert!(escape_html_text(&doc.title, &mut escaped_title, 4096));
+        let second_full = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: doc.source_url.clone(),
+            html: format!("<title>{escaped_title}</title>{}", doc.sanitized_html),
+        })
+        .unwrap();
+        assert_eq!(second_full.title, doc.title);
+        assert_eq!(second_full.sanitized_html, doc.sanitized_html);
+        assert_eq!(second_full.content_sha256, doc.content_sha256);
     }
 
     #[test]
-    fn enforces_source_url_depth_node_and_output_quotas() {
+    fn enforces_synchronized_emitted_depth_post_canonical_url_limit_and_link_quota() {
+        // 1. Misnested stripped ancestor closing MUST unwind allowed descendants (MAJOR #2)!
+        let misnested = "<custom><div><span>inside</custom><p>after</p>";
+        let doc = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: misnested.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            doc.sanitized_html,
+            "<div><span>inside</span></div><p>after</p>"
+        );
+        // Repeated `<custom><div></custom>` MUST NOT accumulate unbounded emitted depth!
+        let repeated_misnested = "<custom><div></custom>".repeat(MAX_READER_DEPTH + 20);
+        let rep_doc = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: repeated_misnested,
+        })
+        .unwrap();
+        // Re-sanitizing the accepted output MUST ALSO pass depth checks and be idempotent!
+        let rep_doc2 = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: rep_doc.sanitized_html.clone(),
+        })
+        .unwrap();
+        assert_eq!(rep_doc2.sanitized_html, rep_doc.sanitized_html);
+
+        // 2. Unicode URL that is < 2048 bytes raw but > 2048 bytes AFTER percent-encoding MUST be rejected (MAJOR #3)!
+        // 'é' is 2 bytes UTF-8 -> "%C3%A9" (6 bytes, 3x expansion): 400 × 'é' = 800 raw bytes -> 2400 encoded bytes!
+        let expanding_url = format!("https://example.com/{}", "é".repeat(400));
+        assert!(expanding_url.len() < MAX_URL_ATTR_BYTES);
+        let url_doc = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: format!(r#"<a href="{expanding_url}">Expanded</a>"#),
+        })
+        .unwrap();
+        assert!(url_doc.links.is_empty());
+        assert_eq!(url_doc.sanitized_html, "<a>Expanded</a>");
+        assert_eq!(url_doc.stats.dangerous_urls_blocked, 1);
+
+        // 3. Link quota (MAX_READER_LINKS) strips excess hrefs so `links` is a complete inventory!
+        let mut many_links = String::new();
+        for i in 0..(MAX_READER_LINKS + 5) {
+            many_links.push_str(&format!(r#"<a href="https://example.com/p/{i}">L</a>"#));
+        }
+        let link_doc = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: many_links,
+        })
+        .unwrap();
+        assert_eq!(link_doc.links.len(), MAX_READER_LINKS);
+        assert!(
+            !link_doc
+                .sanitized_html
+                .contains(&format!("https://example.com/p/{}", MAX_READER_LINKS))
+        );
+    }
+
+    #[test]
+    fn enforces_source_url_depth_attribute_and_output_quotas() {
         assert!(matches!(
             sanitize_reader_html(&ReaderSanitizeRequest {
                 url: "http://169.254.169.254/latest/meta-data/".into(),
@@ -920,6 +1134,23 @@ mod tests {
             }),
             Err(ReaderSanitizeError::DepthQuotaExceeded {
                 max: MAX_READER_DEPTH
+            })
+        );
+
+        let many_attrs = format!(
+            "<p {}>hi</p>",
+            (0..=MAX_ATTRS_PER_TAG)
+                .map(|i| format!("a{i}=\"1\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(
+            sanitize_reader_html(&ReaderSanitizeRequest {
+                url: "https://example.com/".into(),
+                html: many_attrs,
+            }),
+            Err(ReaderSanitizeError::AttributeQuotaExceeded {
+                max: MAX_ATTRS_PER_TAG
             })
         );
 

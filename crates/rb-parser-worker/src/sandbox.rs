@@ -1093,12 +1093,27 @@ pub fn run_sandboxed_escape_probe(
     }
 }
 
+const MAX_WORKER_STDIN_BYTES: usize = 5 * 1024 * 1024;
+// Reserves headroom above the 2 MiB `sanitized_html` cap for JSON escaping, metadata, and up to
+// `MAX_READER_LINKS` canonical URLs without hitting wrapper truncation.
+const MAX_READER_STDOUT_BYTES: u64 = 5 * 1024 * 1024;
+
 /// Run `rb-parser-worker` inside the active OS kernel sandbox with bounded timeout and output caps.
 pub fn run_sandboxed_parse(
     worker_bin: &Path,
     req: &ParseRequest,
 ) -> Result<SemanticDocument, SandboxError> {
+    if req.html.len() > crate::MAX_INPUT_BYTES {
+        return Err(SandboxError::Launch(
+            "parse request HTML exceeds MAX_INPUT_BYTES".into(),
+        ));
+    }
     let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    if payload.len() > MAX_WORKER_STDIN_BYTES {
+        return Err(SandboxError::Launch(
+            "serialized parse request exceeds worker stdin bound".into(),
+        ));
+    }
     #[cfg(windows)]
     let stdout_bytes = crate::win_sandbox::run_windows_appcontainer_bounded(
         worker_bin,
@@ -1117,26 +1132,44 @@ pub fn run_sandboxed_parse(
 
 /// Run the B4 Tier-1 Offline Reader HTML sanitizer (`--reader-sanitize`) strictly inside the
 /// active OS kernel sandbox (macOS Seatbelt, Linux seccomp-bpf/Landlock, Windows AppContainer)
-/// with bounded wall-clock timeout and output caps.
+/// with pre-launch serialized request bounds, bounded wall-clock timeout, response metadata
+/// headroom, and live worker sandbox-proof verification.
 pub fn run_sandboxed_reader_sanitize(
     worker_bin: &Path,
     req: &crate::reader::ReaderSanitizeRequest,
 ) -> Result<crate::reader::SanitizedReaderDocument, SandboxError> {
+    if req.html.len() > crate::MAX_INPUT_BYTES {
+        return Err(SandboxError::Launch(
+            "reader request HTML exceeds MAX_INPUT_BYTES".into(),
+        ));
+    }
     let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    if payload.len() > MAX_WORKER_STDIN_BYTES {
+        return Err(SandboxError::Launch(
+            "serialized reader request exceeds worker stdin bound".into(),
+        ));
+    }
     #[cfg(windows)]
     let stdout_bytes = crate::win_sandbox::run_windows_appcontainer_bounded(
         worker_bin,
         &["--reader-sanitize"],
         Some(payload),
         DEFAULT_TIMEOUT,
-        MAX_OUTPUT_BYTES,
+        MAX_READER_STDOUT_BYTES,
     )?;
     #[cfg(not(windows))]
     let stdout_bytes = {
         let cmd = build_sandboxed_command(worker_bin, &["--reader-sanitize"])?;
-        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?
+        run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_READER_STDOUT_BYTES)?
     };
-    serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+    let doc: crate::reader::SanitizedReaderDocument = serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| SandboxError::InvalidOutput(e.to_string()))?;
+    if doc.policy_proof.os_sandbox.is_none() {
+        return Err(SandboxError::InvalidOutput(
+            "worker did not verify active OS kernel sandbox enforcement".into(),
+        ));
+    }
+    Ok(doc)
 }
 
 #[cfg(all(test, unix))]

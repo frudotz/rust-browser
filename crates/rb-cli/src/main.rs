@@ -997,7 +997,7 @@ fn main() {
                 std::process::exit(2);
             };
             if args.len() > 4 {
-                eprintln!("error: unexpected extra arguments to reader-sanitize");
+                eprintln!("error: unexpected_arguments");
                 std::process::exit(2);
             }
             let source_url = args
@@ -1005,28 +1005,26 @@ fn main() {
                 .map(String::as_str)
                 .unwrap_or("https://reader.invalid/local");
             let net_policy = NetworkPolicy::default();
-            if let Err(e) = net_policy.validate_url_syntax(source_url) {
-                eprintln!("invalid source URL: {e}");
+            if net_policy.validate_url_syntax(source_url).is_err() {
+                eprintln!("error: invalid_source_url");
                 std::process::exit(1);
             }
             // B4 fail-closed: mandatory OS-sandboxed worker (zero in-process HTML sanitization)!
             let Some(bin) = find_sibling_worker() else {
-                eprintln!(
-                    "error: sandboxed rb-parser-worker binary not found (in-process reader sanitization forbidden)"
-                );
+                eprintln!("error: sandboxed_worker_unavailable");
                 std::process::exit(1);
             };
             let raw_bytes = match read_bounded_regular_file(path, 4 * 1024 * 1024) {
                 Ok(b) => b,
-                Err(e) => {
-                    eprintln!("failed to read HTML file safely: {e}");
+                Err(category) => {
+                    eprintln!("error: {category}");
                     std::process::exit(2);
                 }
             };
             let html = match String::from_utf8(raw_bytes) {
                 Ok(s) => s,
                 Err(_) => {
-                    eprintln!("input HTML file is not valid UTF-8");
+                    eprintln!("error: invalid_utf8");
                     std::process::exit(2);
                 }
             };
@@ -1036,8 +1034,8 @@ fn main() {
             };
             match run_sandboxed_reader_sanitize(&bin, &req) {
                 Ok(doc) => println!("{}", serde_json::to_string_pretty(&doc).unwrap()),
-                Err(e) => {
-                    eprintln!("sandboxed reader sanitize failed: {e}");
+                Err(_) => {
+                    eprintln!("error: sandboxed_reader_sanitize_failed");
                     std::process::exit(1);
                 }
             }
@@ -1055,23 +1053,23 @@ fn main() {
                 match extra.as_str() {
                     "--os-key" => use_os_key = true,
                     "--safe-mode" => safe_mode = true,
-                    other => {
-                        eprintln!("error: unknown desktop-session option `{other}`");
+                    _ => {
+                        eprintln!("error: unknown_desktop_session_option");
                         std::process::exit(2);
                     }
                 }
             }
             let mgr = match ProfileManager::new(profiles_root) {
                 Ok(m) => m,
-                Err(e) => {
-                    eprintln!("profile manager init failed: {e}");
+                Err(_) => {
+                    eprintln!("error: profile_root_invalid");
                     std::process::exit(1);
                 }
             };
             let profile = match mgr.open_or_create(ProfileKind::Human, profile_name) {
                 Ok(p) => p,
-                Err(e) => {
-                    eprintln!("failed to open Human profile: {e}");
+                Err(_) => {
+                    eprintln!("error: profile_boundary_violation");
                     std::process::exit(1);
                 }
             };
@@ -1095,15 +1093,15 @@ fn main() {
             let runtime =
                 match DesktopBrowserRuntime::boot_human_session(profile, key_provider, &cfg) {
                     Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("desktop session boot failed: {e}");
+                    Err(_) => {
+                        eprintln!("error: desktop_session_boot_failed");
                         std::process::exit(1);
                     }
                 };
             let browsing_snap = match runtime.browsing_state().snapshot() {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("browsing state integrity check failed: {e}");
+                    eprintln!("error: {}", e.redacted_category());
                     let _ = runtime.prepared_launch().cleanup();
                     std::process::exit(1);
                 }
@@ -1127,8 +1125,8 @@ fn main() {
                 "tabs_restored": runtime.shell().tabs().len(),
                 "clean_shutdown": true,
             });
-            if let Err(e) = runtime.shutdown_cleanly() {
-                eprintln!("desktop session clean shutdown failed: {e}");
+            if runtime.shutdown_cleanly().is_err() {
+                eprintln!("error: desktop_session_shutdown_failed");
                 std::process::exit(1);
             }
             println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());

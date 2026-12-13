@@ -31,13 +31,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(not(unix))]
+use std::io::BufRead;
+use std::io::{BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(all(unix, test))]
+use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 #[cfg(unix)]
@@ -53,12 +55,17 @@ use rb_governor::{SignalState, TabLiveProbe};
 use rb_net_proxy::ProxyConfig;
 use rb_net_proxy::filter::ContentFilter;
 use rb_net_proxy::{LocalEnforcementProxy, ProxyError, ProxyStats};
+#[cfg(all(unix, test))]
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use url::Host;
 use zeroize::Zeroize;
 
 pub const MAX_CDP_MSG_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const MAX_CDP_EXCHANGE_FRAMES: usize = 128;
+const MAX_CDP_EXCHANGE_BYTES: usize = 16 * 1024 * 1024;
+const CDP_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum CdpError {
@@ -82,6 +89,360 @@ pub enum CdpError {
     Protocol(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(unix)]
+fn wait_for_cdp_fd(
+    fd: libc::c_int,
+    writable: bool,
+    deadline: std::time::Instant,
+) -> Result<(), CdpError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CdpError::Io(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )));
+        }
+        let timeout_ms = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: if writable {
+                libc::POLLOUT
+            } else {
+                libc::POLLIN
+            },
+            revents: 0,
+        };
+        // SAFETY: `descriptor` points to one initialized pollfd for the duration of this call.
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if result > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(CdpError::Io(std::io::Error::from(
+                    std::io::ErrorKind::InvalidInput,
+                )));
+            }
+            return Ok(());
+        }
+        if result == 0 {
+            return Err(CdpError::Io(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CdpError::Io(error));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_pipe_frame(
+    file: &mut File,
+    mut bytes: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(), CdpError> {
+    while !bytes.is_empty() {
+        wait_for_cdp_fd(file.as_raw_fd(), true, deadline)?;
+        match file.write(bytes) {
+            Ok(0) => {
+                return Err(CdpError::Protocol("CDP pipe closed while writing".into()));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(CdpError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_nonblocking_fd(fd: libc::c_int) -> Result<(), std::io::Error> {
+    // SAFETY: `fd` is an open descriptor owned by the current CDP client.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpPipeFrame {
+    pub id: u64,
+    pub method: String,
+    pub params: Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[cfg(all(unix, test))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpPipeResponse {
+    pub id: u64,
+    #[serde(default)]
+    pub result: Value,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+/// A strictly IPC/pipe-backed CDP transport. This type has no TCP constructor or endpoint.
+#[cfg(all(unix, test))]
+pub(crate) struct CdpPipeTransport {
+    reader: BufReader<UnixStream>,
+    next_id: u64,
+}
+
+#[cfg(all(unix, test))]
+fn wait_for_cdp_io(
+    stream: &UnixStream,
+    writable: bool,
+    deadline: std::time::Instant,
+) -> Result<(), CdpError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CdpError::Io(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )));
+        }
+        let timeout_ms = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: if writable {
+                libc::POLLOUT
+            } else {
+                libc::POLLIN
+            },
+            revents: 0,
+        };
+        // SAFETY: `descriptor` points to one initialized pollfd for the duration of this call.
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if result > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(CdpError::Io(std::io::Error::from(
+                    std::io::ErrorKind::InvalidInput,
+                )));
+            }
+            return Ok(());
+        }
+        if result == 0 {
+            return Err(CdpError::Io(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CdpError::Io(error));
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+impl CdpPipeTransport {
+    pub(crate) fn from_stream(stream: UnixStream) -> Result<Self, CdpError> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            next_id: 1,
+        })
+    }
+
+    pub fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let frame = CdpPipeFrame {
+            id,
+            method: method.to_string(),
+            params,
+            session_id: session_id.map(str::to_string),
+        };
+        let mut wire = serde_json::to_vec(&frame).map_err(|e| CdpError::Protocol(e.to_string()))?;
+        if wire.len() > MAX_CDP_MSG_BYTES {
+            return Err(CdpError::MessageTooLarge);
+        }
+        wire.push(0);
+        let deadline = std::time::Instant::now() + CDP_EXCHANGE_TIMEOUT;
+        let mut exchange_bytes = wire.len();
+        let mut exchange_frames = 1;
+        if exchange_bytes > MAX_CDP_EXCHANGE_BYTES {
+            return Err(CdpError::MessageTooLarge);
+        }
+        let mut written = 0;
+        while written < wire.len() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Io(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )));
+            }
+            wait_for_cdp_io(self.reader.get_ref(), true, deadline)?;
+            let count = match self.reader.get_mut().write(&wire[written..]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => result?,
+            };
+            if std::time::Instant::now() >= deadline {
+                return Err(CdpError::Io(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )));
+            }
+            if count == 0 {
+                return Err(CdpError::Protocol("CDP pipe closed while writing".into()));
+            }
+            written += count;
+        }
+        self.reader.get_mut().flush()?;
+        loop {
+            let mut buf = Vec::new();
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(CdpError::Io(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )));
+                }
+                if self.reader.buffer().is_empty() {
+                    wait_for_cdp_io(self.reader.get_ref(), false, deadline)?;
+                }
+                let mut byte = [0u8; 1];
+                let count = match self.reader.read(&mut byte) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    result => result?,
+                };
+                if std::time::Instant::now() >= deadline {
+                    return Err(CdpError::Io(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )));
+                }
+                if count == 0 {
+                    return Err(CdpError::Protocol(
+                        "CDP pipe closed before NUL frame terminator".into(),
+                    ));
+                }
+                exchange_bytes = exchange_bytes.saturating_add(count);
+                if exchange_bytes > MAX_CDP_EXCHANGE_BYTES {
+                    return Err(CdpError::MessageTooLarge);
+                }
+                if byte[0] == 0 {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > MAX_CDP_MSG_BYTES {
+                    return Err(CdpError::MessageTooLarge);
+                }
+            }
+            exchange_frames += 1;
+            if exchange_frames > MAX_CDP_EXCHANGE_FRAMES {
+                return Err(CdpError::Protocol(
+                    "CDP exchange frame budget exceeded".into(),
+                ));
+            }
+            let val: Value =
+                serde_json::from_slice(&buf).map_err(|e| CdpError::Protocol(e.to_string()))?;
+            if val.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = val.get("error") {
+                return Err(CdpError::Protocol(error.to_string()));
+            }
+            return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    pub fn inspect_and_navigate(
+        &mut self,
+        target_url: &str,
+        net_policy: &NetworkPolicy,
+    ) -> Result<Value, CdpError> {
+        let target_url = net_policy
+            .validate_url_syntax(target_url)
+            .map_err(CdpError::NetPolicy)?;
+        if target_url.scheme() != "https" {
+            return Err(CdpError::Protocol("CDP target must use HTTPS".into()));
+        }
+        let targets = self.exchange("Target.getTargets", json!({}), None)?;
+        let page_id = targets["targetInfos"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["type"] == "page")
+                    .and_then(|item| item["targetId"].as_str())
+            })
+            .ok_or_else(|| CdpError::Protocol("no CDP page target".into()))?;
+        let attached = self.exchange(
+            "Target.attachToTarget",
+            json!({ "targetId": page_id, "flatten": true }),
+            None,
+        )?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("missing CDP sessionId".into()))?;
+        let initial_frame = self.exchange("Page.getFrameTree", json!({}), Some(session_id))?;
+        let expected_frame_id = initial_frame["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("missing main CDP frameId".into()))?;
+        let navigation = self.exchange(
+            "Page.navigate",
+            json!({ "url": target_url.as_str() }),
+            Some(session_id),
+        )?;
+        let (navigation_frame_id, loader_id) = page_navigate_loader_id(&navigation)?;
+        if navigation_frame_id != expected_frame_id {
+            return Err(CdpError::Protocol(
+                "Page.navigate committed a different frameId".into(),
+            ));
+        }
+        let committed_frame = self.exchange("Page.getFrameTree", json!({}), Some(session_id))?;
+        let committed_url = verify_committed_main_frame(
+            &committed_frame["frameTree"]["frame"],
+            expected_frame_id,
+            &loader_id,
+            net_policy,
+        )?;
+        let dom = self.exchange(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.location.href",
+                "returnByValue": true
+            }),
+            Some(session_id),
+        )?;
+        if dom.get("exceptionDetails").is_some() {
+            return Err(CdpError::Protocol(
+                "Runtime.evaluate returned exceptionDetails".into(),
+            ));
+        }
+        let final_url = dom["result"]["value"].as_str().ok_or_else(|| {
+            CdpError::Protocol("Runtime.evaluate response did not verify DOM location".into())
+        })?;
+        let final_url = net_policy
+            .validate_url_syntax(final_url)
+            .map_err(CdpError::NetPolicy)?;
+        if final_url.scheme() != "https" || final_url != committed_url {
+            return Err(CdpError::Protocol(
+                "final CDP URL did not match the committed main frame".into(),
+            ));
+        }
+        Ok(dom)
+    }
 }
 
 pub struct CdpLaunchConfig {
@@ -177,6 +538,7 @@ pub struct CdpPipeClient {
     redirect_order: VecDeque<String>,
     /// Count of browser-side requests blocked by `Fetch.requestPaused` policy/adblock/downgrade.
     cdp_blocked_requests: AtomicUsize,
+    operation_deadline: Option<std::time::Instant>,
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -225,6 +587,71 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
 fn is_our_proxy_origin(origin: &str, proxy_port: u16) -> bool {
     origin == format!("http://127.0.0.1:{proxy_port}")
         || origin == format!("127.0.0.1:{proxy_port}")
+}
+
+fn page_navigate_loader_id(result: &Value) -> Result<(String, String), CdpError> {
+    if let Some(error_text) = result.get("errorText") {
+        match error_text.as_str() {
+            Some("") => {}
+            Some(_) => {
+                return Err(CdpError::Protocol(
+                    "Page.navigate returned a navigation error".into(),
+                ));
+            }
+            None => {
+                return Err(CdpError::Protocol(
+                    "Page.navigate returned an invalid errorText".into(),
+                ));
+            }
+        }
+    }
+    let frame_id = result
+        .get("frameId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CdpError::Protocol("Page.navigate omitted frameId".into()))?;
+    let loader_id = result
+        .get("loaderId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CdpError::Protocol("Page.navigate omitted loaderId".into()))?;
+    Ok((frame_id.to_string(), loader_id.to_string()))
+}
+
+fn verify_committed_main_frame(
+    frame: &Value,
+    expected_frame_id: &str,
+    expected_loader_id: &str,
+    net_policy: &NetworkPolicy,
+) -> Result<url::Url, CdpError> {
+    if frame.get("id").and_then(Value::as_str) != Some(expected_frame_id)
+        || frame.get("loaderId").and_then(Value::as_str) != Some(expected_loader_id)
+    {
+        return Err(CdpError::Protocol(
+            "committed CDP frameId or loaderId did not match Page.navigate".into(),
+        ));
+    }
+    let url = frame
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::Protocol("committed main frame omitted URL".into()))?;
+    let mut url = net_policy.validate_url_syntax(url)?;
+    if let Some(fragment) = frame.get("urlFragment") {
+        match fragment.as_str() {
+            Some("") => {}
+            Some(value) if value.starts_with('#') && url.fragment().is_none() => {
+                url.set_fragment(Some(&value[1..]));
+            }
+            _ => return Err(CdpError::Protocol("invalid committed URL fragment".into())),
+        }
+    }
+    let url = net_policy.validate_url_syntax(url.as_str())?;
+    if url.scheme() != "https" {
+        return Err(CdpError::Protocol(
+            "committed main frame URL must use HTTPS".into(),
+        ));
+    }
+    Ok(url)
 }
 
 const ISOLATED_WORLD_NAME: &str = "rb-evict-isolated";
@@ -331,10 +758,27 @@ impl CdpPipeClient {
             return Err(CdpError::HumanProfileForbidden);
         }
         profile.verify_directory_identity()?;
-        if !Path::new(&cfg.chrome_binary).exists() {
-            return Err(CdpError::Launch(format!(
-                "Chrome binary not found at {}",
+        if !cfg.chrome_binary.is_absolute() {
+            return Err(CdpError::Launch(
+                "Chrome binary path must be absolute".into(),
+            ));
+        }
+        let chrome_binary = std::fs::canonicalize(&cfg.chrome_binary).map_err(|error| {
+            CdpError::Launch(format!(
+                "failed to canonicalize Chrome binary path {}: {error}",
                 cfg.chrome_binary.display()
+            ))
+        })?;
+        let metadata = std::fs::metadata(&chrome_binary).map_err(|error| {
+            CdpError::Launch(format!(
+                "failed to inspect Chrome binary {}: {error}",
+                chrome_binary.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(CdpError::Launch(format!(
+                "Chrome binary is not a file at {}",
+                chrome_binary.display()
             )));
         }
 
@@ -354,7 +798,7 @@ impl CdpPipeClient {
         let child_r = p2c_r.as_raw_fd();
         let child_w = c2p_w.as_raw_fd();
 
-        let mut cmd = Command::new(&cfg.chrome_binary);
+        let mut cmd = Command::new(&chrome_binary);
         cmd.arg("--remote-debugging-pipe")
             .arg(format!("--user-data-dir={}", profile.data_dir().display()))
             // Mandatory B1 #2 proxy + DNS + QUIC + WebRTC escape lockdown:
@@ -417,6 +861,9 @@ impl CdpPipeClient {
         drop(c2p_w);
         let tx = unsafe { File::from_raw_fd(p2c_w.into_raw_fd()) };
         let rx = BufReader::new(unsafe { File::from_raw_fd(c2p_r.into_raw_fd()) });
+        set_nonblocking_fd(tx.as_raw_fd()).map_err(|error| CdpError::Launch(error.to_string()))?;
+        set_nonblocking_fd(rx.get_ref().as_raw_fd())
+            .map_err(|error| CdpError::Launch(error.to_string()))?;
 
         Ok(Self {
             child,
@@ -434,6 +881,7 @@ impl CdpPipeClient {
             redirect_tracks: HashMap::new(),
             redirect_order: VecDeque::new(),
             cdp_blocked_requests: AtomicUsize::new(0),
+            operation_deadline: None,
         })
     }
 
@@ -456,6 +904,13 @@ impl CdpPipeClient {
         &self.profile
     }
 
+    pub fn is_workflow_safe(&self) -> bool {
+        self.profile.kind() == ProfileKind::Ephemeral
+            && !self.net_policy.allow_http
+            && !self.net_policy.allow_loopback_for_tests
+            && self.allowed_loopback_ports.is_empty()
+    }
+
     pub fn proxy_stats(&self) -> &Arc<ProxyStats> {
         self.proxy.stats()
     }
@@ -469,12 +924,32 @@ impl CdpPipeClient {
     }
 
     /// Fire-and-forget CDP message with guaranteed wire-buffer zeroization after write.
+    #[cfg(not(unix))]
     fn send_no_wait(
         &mut self,
         method: &str,
         params: Value,
         session_id: Option<&str>,
     ) -> Result<u64, CdpError> {
+        let now = std::time::Instant::now();
+        self.send_no_wait_until(
+            method,
+            params,
+            session_id,
+            self.operation_deadline
+                .map(|deadline| deadline.min(now + CDP_EXCHANGE_TIMEOUT))
+                .unwrap_or(now + CDP_EXCHANGE_TIMEOUT),
+        )
+        .map(|(id, _)| id)
+    }
+
+    fn send_no_wait_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, usize), CdpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(sid) = session_id {
@@ -482,10 +957,18 @@ impl CdpPipeClient {
         }
         let mut wire = serde_json::to_vec(&msg).map_err(|e| CdpError::Protocol(e.to_string()))?;
         wire.push(0u8);
-        let write_res = self.tx.write_all(&wire).and_then(|_| self.tx.flush());
+        if wire.len() > MAX_CDP_MSG_BYTES {
+            wire.zeroize();
+            return Err(CdpError::MessageTooLarge);
+        }
+        let wire_len = wire.len();
+        #[cfg(unix)]
+        let write_res = write_pipe_frame(&mut self.tx, &wire, deadline);
+        #[cfg(not(unix))]
+        let write_res = self.tx.write_all(&wire).map_err(CdpError::Io);
         wire.zeroize();
         write_res?;
-        Ok(id)
+        Ok((id, wire_len))
     }
 
     /// Evaluate browser-side B1 #2 policy for a `Fetch.requestPaused` request (covers subresources,
@@ -605,7 +1088,18 @@ impl CdpPipeClient {
     }
 
     /// Handle asynchronous CDP events (`Fetch.*`, `Network.webSocket*`, `WebAudio.*`, `Target.*`).
-    fn handle_event(&mut self, msg: &Value) -> Result<(), CdpError> {
+    fn send_event_command(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<u64, CdpError> {
+        self.send_no_wait_until(method, params, session_id, deadline)
+            .map(|(id, _)| id)
+    }
+
+    fn handle_event(&mut self, msg: &Value, deadline: std::time::Instant) -> Result<(), CdpError> {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return Ok(());
         };
@@ -644,27 +1138,30 @@ impl CdpPipeClient {
                     } else {
                         json!({ "response": "CancelAuth" })
                     };
-                    let _ = self.send_no_wait(
+                    let _ = self.send_event_command(
                         "Fetch.continueWithAuth",
                         json!({ "requestId": req_id, "authChallengeResponse": auth_resp }),
                         session_id,
+                        deadline,
                     );
                 }
             }
             "Fetch.requestPaused" => {
                 if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
                     if self.check_paused_request_allowed(params) {
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Fetch.continueRequest",
                             json!({ "requestId": req_id }),
                             session_id,
+                            deadline,
                         );
                     } else {
                         self.cdp_blocked_requests.fetch_add(1, Ordering::Relaxed);
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Fetch.failRequest",
                             json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
                             session_id,
+                            deadline,
                         );
                     }
                 }
@@ -766,13 +1263,14 @@ impl CdpPipeClient {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
 
-                    let fetch_id = self.send_no_wait(
+                    let fetch_id = self.send_event_command(
                         "Fetch.enable",
                         json!({
                             "patterns": [{ "urlPattern": "*" }],
                             "handleAuthRequests": true
                         }),
                         Some(child_sid),
+                        deadline,
                     )?;
 
                     if target_type == "iframe" {
@@ -786,35 +1284,52 @@ impl CdpPipeClient {
                         );
                         self.pending_acks
                             .insert(fetch_id, (child_sid.to_string(), DomainAck::Fetch));
-                        let page_id =
-                            self.send_no_wait("Page.enable", json!({}), Some(child_sid))?;
+                        let page_id = self.send_event_command(
+                            "Page.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(page_id, (child_sid.to_string(), DomainAck::Page));
-                        let net_id =
-                            self.send_no_wait("Network.enable", json!({}), Some(child_sid))?;
+                        let net_id = self.send_event_command(
+                            "Network.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(net_id, (child_sid.to_string(), DomainAck::Network));
-                        let wa_id =
-                            self.send_no_wait("WebAudio.enable", json!({}), Some(child_sid))?;
+                        let wa_id = self.send_event_command(
+                            "WebAudio.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(wa_id, (child_sid.to_string(), DomainAck::WebAudio));
-                        let rt_id =
-                            self.send_no_wait("Runtime.enable", json!({}), Some(child_sid))?;
+                        let rt_id = self.send_event_command(
+                            "Runtime.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(rt_id, (child_sid.to_string(), DomainAck::Runtime));
-                        let preload_id = self.send_no_wait(
+                        let preload_id = self.send_event_command(
                             "Page.addScriptToEvaluateOnNewDocument",
                             json!({
                                 "source": ISOLATED_PRELOAD_LISTENER_JS,
                                 "worldName": ISOLATED_WORLD_NAME
                             }),
                             Some(child_sid),
+                            deadline,
                         )?;
                         self.pending_acks.insert(
                             preload_id,
                             (child_sid.to_string(), DomainAck::IsolatedPreload),
                         );
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Target.setAutoAttach",
                             json!({
                                 "autoAttach": true,
@@ -822,13 +1337,15 @@ impl CdpPipeClient {
                                 "flatten": true
                             }),
                             Some(child_sid),
+                            deadline,
                         );
                     }
                     if waiting {
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
                             Some(child_sid),
+                            deadline,
                         );
                     }
                 }
@@ -850,23 +1367,83 @@ impl CdpPipeClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, CdpError> {
+        let now = std::time::Instant::now();
+        let deadline = self
+            .operation_deadline
+            .map(|deadline| deadline.min(now + CDP_EXCHANGE_TIMEOUT))
+            .unwrap_or(now + CDP_EXCHANGE_TIMEOUT);
+        #[cfg(unix)]
+        let (id, mut exchange_bytes) =
+            self.send_no_wait_until(method, params, session_id, deadline)?;
+        #[cfg(not(unix))]
         let id = self.send_no_wait(method, params, session_id)?;
+        #[cfg(not(unix))]
+        let mut exchange_bytes = 0usize;
+        let mut exchange_frames = 1usize;
 
         loop {
             let mut buf = Vec::new();
-            let n = self
-                .rx
-                .by_ref()
-                .take((MAX_CDP_MSG_BYTES + 1) as u64)
-                .read_until(0u8, &mut buf)?;
-            if n == 0 {
-                return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
+            #[cfg(unix)]
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err(CdpError::Io(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )));
+                }
+                if self.rx.buffer().is_empty() {
+                    wait_for_cdp_fd(self.rx.get_ref().as_raw_fd(), false, deadline)?;
+                }
+                let mut byte = [0u8; 1];
+                let count = match self.rx.read(&mut byte) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    result => result?,
+                };
+                if std::time::Instant::now() >= deadline {
+                    return Err(CdpError::Io(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )));
+                }
+                if count == 0 {
+                    return Err(CdpError::Protocol(
+                        "CDP pipe closed before NUL frame terminator".into(),
+                    ));
+                }
+                exchange_bytes = exchange_bytes.saturating_add(count);
+                if exchange_bytes > MAX_CDP_EXCHANGE_BYTES {
+                    return Err(CdpError::MessageTooLarge);
+                }
+                if byte[0] == 0 {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > MAX_CDP_MSG_BYTES {
+                    return Err(CdpError::MessageTooLarge);
+                }
             }
-            if buf.len() > MAX_CDP_MSG_BYTES {
-                return Err(CdpError::MessageTooLarge);
-            }
-            if buf.last() == Some(&0u8) {
+            #[cfg(not(unix))]
+            {
+                let n = self
+                    .rx
+                    .by_ref()
+                    .take((MAX_CDP_MSG_BYTES + 1) as u64)
+                    .read_until(0u8, &mut buf)?;
+                if n == 0 {
+                    return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
+                }
+                if buf.len() > MAX_CDP_MSG_BYTES || buf.last() != Some(&0u8) {
+                    return Err(CdpError::MessageTooLarge);
+                }
+                exchange_bytes = exchange_bytes.saturating_add(buf.len());
+                if exchange_bytes > MAX_CDP_EXCHANGE_BYTES {
+                    return Err(CdpError::MessageTooLarge);
+                }
                 buf.pop();
+            }
+            exchange_frames += 1;
+            if exchange_frames > MAX_CDP_EXCHANGE_FRAMES {
+                return Err(CdpError::Protocol(
+                    "CDP exchange frame budget exceeded".into(),
+                ));
             }
             if buf.is_empty() {
                 continue;
@@ -882,7 +1459,7 @@ impl CdpPipeClient {
             if val.get("id").is_some() {
                 self.process_response_ack(&val);
             } else if val.get("method").is_some() {
-                self.handle_event(&val)?;
+                self.handle_event(&val, deadline)?;
             }
         }
     }
@@ -973,11 +1550,82 @@ impl CdpPipeClient {
             }
         }
 
-        self.call(
+        let result = self.call(
             "Page.navigate",
             json!({ "url": parsed.as_str() }),
             Some(session_id),
-        )
+        )?;
+        page_navigate_loader_id(&result)?;
+        Ok(result)
+    }
+
+    /// Navigate through the browser-owned policy hooks and verify the committed main frame URL.
+    pub fn navigate_and_verify(&mut self, raw_url: &str) -> Result<String, CdpError> {
+        if !self.is_workflow_safe() {
+            return Err(CdpError::PolicyDenied(
+                "CDP session is not bound to a hardened ephemeral profile".into(),
+            ));
+        }
+        let session_id = self.attach_initial_page()?;
+        let initial_tree = self.call("Page.getFrameTree", json!({}), Some(&session_id))?;
+        let expected_frame_id = initial_tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("missing main CDP frameId".into()))?
+            .to_string();
+        let navigation = self.safe_navigate(&session_id, raw_url)?;
+        let (navigation_frame_id, loader_id) = page_navigate_loader_id(&navigation)?;
+        if navigation_frame_id != expected_frame_id {
+            return Err(CdpError::Protocol(
+                "Page.navigate committed a different frameId".into(),
+            ));
+        }
+        if !self.wait_document_complete(&session_id, 100) {
+            return Err(CdpError::Protocol(
+                "CDP document did not reach the complete state".into(),
+            ));
+        }
+        let committed_tree = self.call("Page.getFrameTree", json!({}), Some(&session_id))?;
+        let committed_url = verify_committed_main_frame(
+            &committed_tree["frameTree"]["frame"],
+            &expected_frame_id,
+            &loader_id,
+            &self.net_policy,
+        )?;
+        let evaluated = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.location.href",
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+            Some(&session_id),
+        )?;
+        if evaluated.get("exceptionDetails").is_some() {
+            return Err(CdpError::Protocol(
+                "Runtime.evaluate returned exceptionDetails".into(),
+            ));
+        }
+        let final_url = evaluated["result"]["value"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("missing final document URL".into()))?;
+        let final_url = self.net_policy.validate_url_syntax(final_url)?;
+        if final_url.scheme() != "https" || final_url != committed_url {
+            return Err(CdpError::Protocol(
+                "final URL did not match the committed main frame".into(),
+            ));
+        }
+        Ok(final_url.to_string())
+    }
+
+    pub fn navigate_and_verify_until(
+        &mut self,
+        raw_url: &str,
+        deadline: std::time::Instant,
+    ) -> Result<String, CdpError> {
+        let previous_deadline = self.operation_deadline.replace(deadline);
+        let result = self.navigate_and_verify(raw_url);
+        self.operation_deadline = previous_deadline;
+        result
     }
 
     /// Private helper — NEVER `pub` so arbitrary JS cannot be evaluated outside policy boundaries.
@@ -1291,6 +1939,188 @@ impl Drop for CdpPipeClient {
 mod tests {
     use super::*;
     use rb_core::profile::ProfileManager;
+    #[cfg(unix)]
+    use std::io::BufRead;
+
+    #[cfg(unix)]
+    fn pipe_response(stream: &mut UnixStream, value: Value) {
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        bytes.push(0);
+        stream.write_all(&bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdp_pipe_requires_a_nul_terminated_response() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut request = Vec::new();
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            reader.read_until(0, &mut request).unwrap();
+            server.write_all(br#"{"id":1,"result":{}}"#).unwrap();
+        });
+        let mut transport = CdpPipeTransport::from_stream(client).unwrap();
+        let response = transport.exchange("Runtime.enable", json!({}), None);
+        assert!(
+            matches!(response, Err(CdpError::Protocol(ref message)) if message.contains("NUL frame terminator")),
+            "unexpected truncated-frame result: {response:?}"
+        );
+        responder.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdp_pipe_rejects_protocol_errors_and_enforces_frame_budget() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut request = Vec::new();
+            reader.read_until(0, &mut request).unwrap();
+            pipe_response(&mut server, json!({"id":1,"error":{"message":"rejected"}}));
+        });
+        let mut transport = CdpPipeTransport::from_stream(client).unwrap();
+        let response = transport.exchange("Runtime.enable", json!({}), None);
+        assert!(
+            matches!(response, Err(CdpError::Protocol(ref message)) if message.contains("rejected")),
+            "unexpected protocol-error result: {response:?}"
+        );
+        responder.join().unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut request = Vec::new();
+            reader.read_until(0, &mut request).unwrap();
+            for _ in 0..MAX_CDP_EXCHANGE_FRAMES {
+                pipe_response(&mut server, json!({"id":999,"result":{}}));
+            }
+        });
+        let mut transport = CdpPipeTransport::from_stream(client).unwrap();
+        let response = transport.exchange("Runtime.enable", json!({}), None);
+        assert!(
+            matches!(response, Err(CdpError::Protocol(ref message)) if message.contains("frame budget")),
+            "unexpected frame-budget result: {response:?}"
+        );
+        responder.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdp_pipe_rejects_policy_disallowed_final_evaluated_url() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut frame_tree_calls = 0;
+            loop {
+                let mut request = Vec::new();
+                if reader.read_until(0, &mut request).unwrap() == 0 {
+                    break;
+                }
+                let parsed: Value = serde_json::from_slice(&request[..request.len() - 1]).unwrap();
+                let id = parsed["id"].as_u64().unwrap();
+                let result = match parsed["method"].as_str().unwrap() {
+                    "Target.getTargets" => json!({
+                        "targetInfos": [{ "type": "page", "targetId": "page" }]
+                    }),
+                    "Target.attachToTarget" => json!({"sessionId":"session"}),
+                    "Page.getFrameTree" => {
+                        frame_tree_calls += 1;
+                        if frame_tree_calls == 1 {
+                            json!({"frameTree":{"frame":{"id":"main-frame"}}})
+                        } else {
+                            json!({"frameTree":{"frame":{
+                                "id":"main-frame",
+                                "loaderId":"new-loader",
+                                "url":"https://example.com/"
+                            }}})
+                        }
+                    }
+                    "Page.navigate" => json!({
+                        "frameId":"main-frame",
+                        "loaderId":"new-loader"
+                    }),
+                    "Runtime.evaluate" => json!({
+                        "result":{"type":"string","value":"file:///etc/passwd"}
+                    }),
+                    method => panic!("unexpected CDP method {method}"),
+                };
+                pipe_response(&mut server, json!({"id":id,"result":result}));
+            }
+        });
+        let mut transport = CdpPipeTransport::from_stream(client).unwrap();
+        assert!(matches!(
+            transport.inspect_and_navigate("https://example.com/", &NetworkPolicy::default()),
+            Err(CdpError::NetPolicy(_))
+        ));
+        drop(transport);
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn page_navigate_error_text_is_rejected() {
+        let result = page_navigate_loader_id(&json!({
+            "frameId":"main-frame",
+            "loaderId":"new-loader",
+            "errorText":"net::ERR_CONNECTION_REFUSED"
+        }));
+        assert!(
+            matches!(result, Err(CdpError::Protocol(message)) if message.contains("navigation error"))
+        );
+    }
+
+    #[test]
+    fn stale_main_frame_with_different_loader_id_is_rejected() {
+        let result = verify_committed_main_frame(
+            &json!({
+                "id":"main-frame",
+                "loaderId":"previous-loader",
+                "url":"https://previous.example/"
+            }),
+            "main-frame",
+            "new-loader",
+            &NetworkPolicy::default(),
+        );
+        assert!(matches!(result, Err(CdpError::Protocol(message)) if message.contains("loaderId")));
+    }
+
+    #[test]
+    fn committed_main_frame_preserves_url_fragment() {
+        let committed = verify_committed_main_frame(
+            &json!({
+                "id":"main-frame",
+                "loaderId":"new-loader",
+                "url":"https://example.com/page",
+                "urlFragment":"#section"
+            }),
+            "main-frame",
+            "new-loader",
+            &NetworkPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(committed.as_str(), "https://example.com/page#section");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdp_pipe_stall_observes_absolute_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut request = Vec::new();
+            reader.read_until(0, &mut request).unwrap();
+            std::thread::sleep(CDP_EXCHANGE_TIMEOUT + std::time::Duration::from_secs(1));
+            pipe_response(&mut server, json!({"id":1,"result":{}}));
+        });
+        let mut transport = CdpPipeTransport::from_stream(client).unwrap();
+        let started = std::time::Instant::now();
+        let response = transport.exchange("Runtime.enable", json!({}), None);
+        assert!(
+            matches!(response, Err(CdpError::Io(ref error)) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)),
+            "unexpected stall result: {response:?}"
+        );
+        assert!(started.elapsed() < CDP_EXCHANGE_TIMEOUT + std::time::Duration::from_secs(2));
+        responder.join().unwrap();
+    }
 
     #[test]
     fn refuses_human_profile_before_spawning_anything() {

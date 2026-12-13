@@ -24,6 +24,70 @@ use rb_core::win_ipc::{BoundPrivateRuntimeDir, bind_private_named_pipe};
 use rb_mcp_server::McpServer;
 use rb_parser_worker::sandbox::find_sibling_worker_binary;
 
+#[cfg(any(unix, windows))]
+fn configured_cdp_browser_binary(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut cli_binary = None;
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--cdp-browser-binary" {
+            if cli_binary.is_some() {
+                return Err("--cdp-browser-binary may be specified only once".into());
+            }
+            cli_binary = Some(
+                args.get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "--cdp-browser-binary requires a path".to_string())?,
+            );
+        }
+    }
+    let binary =
+        cli_binary.or_else(|| std::env::var_os("RB_DAEMON_CDP_BROWSER_BINARY").map(PathBuf::from));
+    if binary
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err("RB_DAEMON_CDP_BROWSER_BINARY must not be empty".into());
+    }
+    // Fail closed on bare/relative names: a bare `chrome` would resolve through PATH at spawn time.
+    if let Some(path) = binary.as_ref()
+        && !path.is_absolute()
+    {
+        return Err(format!(
+            "CDP browser binary must be an absolute path: {}",
+            path.display()
+        ));
+    }
+    Ok(binary)
+}
+
+#[cfg(any(unix, windows))]
+fn daemon_auth(token: SecretToken, cdp_configured: bool) -> AuthContext {
+    let mut capabilities = vec![
+        Capability::GovernorRead,
+        Capability::ParseSemantic,
+        Capability::ReaderSanitize,
+        Capability::WorkflowRun,
+        Capability::SessionManage,
+    ];
+    if cdp_configured {
+        capabilities.push(Capability::CdpNavigate);
+    }
+    AuthContext::new(token, capabilities)
+}
+
+#[cfg(any(unix, windows))]
+fn daemon_state(
+    auth: AuthContext,
+    profile_root: PathBuf,
+    worker_bin: Option<PathBuf>,
+    cdp_browser_binary: Option<PathBuf>,
+) -> Result<DaemonState, rb_core::profile::ProfileError> {
+    match cdp_browser_binary {
+        Some(binary) => DaemonState::new_with_cdp_launcher(auth, profile_root, worker_bin, binary),
+        None => DaemonState::new(auth, profile_root, worker_bin),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -40,6 +104,15 @@ fn main() {
         }
         return;
     }
+
+    #[cfg(any(unix, windows))]
+    let cdp_browser_binary = match configured_cdp_browser_binary(&args) {
+        Ok(binary) => binary,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
 
     #[cfg(unix)]
     if let Some(pos) = args.iter().position(|a| a == "--socket") {
@@ -68,17 +141,15 @@ fn main() {
             std::process::exit(1);
         }
 
-        let auth = AuthContext::new(
-            tok,
-            [
-                Capability::GovernorRead,
-                Capability::ParseSemantic,
-                Capability::SessionManage,
-            ],
-        );
+        let auth = daemon_auth(tok, cdp_browser_binary.is_some());
         let state = Arc::new(
-            DaemonState::new(auth, parent.join("profiles"), find_sibling_worker_binary())
-                .expect("failed to initialize daemon state"),
+            daemon_state(
+                auth,
+                parent.join("profiles"),
+                find_sibling_worker_binary(),
+                cdp_browser_binary.clone(),
+            )
+            .expect("failed to initialize daemon state"),
         );
 
         eprintln!(
@@ -134,19 +205,13 @@ fn main() {
             }
         };
 
-        let auth = AuthContext::new(
-            tok,
-            [
-                Capability::GovernorRead,
-                Capability::ParseSemantic,
-                Capability::SessionManage,
-            ],
-        );
+        let auth = daemon_auth(tok, cdp_browser_binary.is_some());
         let state = Arc::new(
-            DaemonState::new(
+            daemon_state(
                 auth,
                 bound_runtime.path().join("profiles"),
                 find_sibling_worker_binary(),
+                cdp_browser_binary.clone(),
             )
             .expect("failed to initialize daemon state"),
         );
@@ -165,6 +230,65 @@ fn main() {
     }
 
     eprintln!(
-        "Usage: rb-agent-daemon [--mcp-stdio | --socket <0700_dir/daemon.sock> | --pipe <\\\\.\\pipe\\rust-browser-id> --runtime-dir <dir>]"
+        "Usage: rb-agent-daemon [--mcp-stdio | --socket <0700_dir/daemon.sock> | --pipe <\\\\.\\pipe\\rust-browser-id> --runtime-dir <dir>] [--cdp-browser-binary <path>]"
     );
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_capability_is_added_only_for_configured_browser() {
+        let token = SecretToken::generate().unwrap();
+        assert!(!daemon_auth(token, false).has_capability(Capability::CdpNavigate));
+
+        let token = SecretToken::generate().unwrap();
+        assert!(daemon_auth(token, true).has_capability(Capability::CdpNavigate));
+    }
+
+    #[test]
+    fn cdp_browser_argument_requires_one_path() {
+        let path = if cfg!(windows) {
+            r"C:\opt\chrome.exe"
+        } else {
+            "/opt/chrome"
+        };
+        assert_eq!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into(),
+                path.into()
+            ])
+            .unwrap(),
+            Some(PathBuf::from(path))
+        );
+        assert!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into()
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cdp_browser_argument_rejects_bare_relative_name() {
+        assert!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into(),
+                "chrome".into()
+            ])
+            .is_err()
+        );
+        assert!(
+            configured_cdp_browser_binary(&[
+                "rb-agent-daemon".into(),
+                "--cdp-browser-binary".into(),
+                "bin/chrome".into()
+            ])
+            .is_err()
+        );
+    }
 }

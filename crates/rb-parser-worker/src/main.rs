@@ -400,7 +400,15 @@ fn main() {
     };
 
     match parse_semantic(&req) {
-        Ok(doc) => {
+        Ok(mut doc) => {
+            #[cfg(target_os = "linux")]
+            {
+                doc.policy_proof.os_sandbox = Some(linux_status.mechanism_name().to_string());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                doc.policy_proof.os_sandbox = verified_live_os_sandbox();
+            }
             let out = serde_json::to_vec(&doc).expect("serialize doc");
             if let Err(e) = io::stdout().write_all(&out) {
                 eprintln!("stdout write error: {e}");

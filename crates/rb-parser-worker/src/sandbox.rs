@@ -1129,7 +1129,14 @@ pub fn run_sandboxed_parse(
         let cmd = build_sandboxed_command(worker_bin, &[])?;
         run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?
     };
-    serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+    let doc: SemanticDocument = serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| SandboxError::InvalidOutput(e.to_string()))?;
+    if doc.policy_proof.os_sandbox.is_none() {
+        return Err(SandboxError::InvalidOutput(
+            "semantic worker did not prove live OS sandbox enforcement".into(),
+        ));
+    }
+    Ok(doc)
 }
 
 /// Run the B4 Tier-1 Offline Reader HTML sanitizer (`--reader-sanitize`) strictly inside the

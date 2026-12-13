@@ -20,6 +20,7 @@
 //!   special-purpose ranges + `allowed_loopback_ports`) and dials strictly pre-validated pinned IPs.
 //! - Applies Class K-Filter content blocking (`adblock-rust`, MPL-2.0) before outbound dial.
 
+pub mod fetch;
 pub mod filter;
 
 use base64::Engine as _;
@@ -27,9 +28,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use filter::ContentFilter;
 use rb_core::crypto::{CryptoError, SecretToken, ct_eq};
 use rb_core::net_policy::{NetPolicyError, NetworkPolicy, canonical_host, is_blocked_ip};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::collections::HashMap;
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,6 +47,13 @@ pub const MAX_INFO_RESPONSES: usize = 4;
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 64;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_GLOBAL_ACTIVE_PROXY_WORKERS: usize = 128;
+const MAX_GLOBAL_ACTIVE_PROXY_TASKS: usize = 128;
+const MAX_GLOBAL_ACTIVE_DNS_LOOKUPS: usize = 16;
+const PROXY_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+static GLOBAL_ACTIVE_PROXY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_ACTIVE_PROXY_TASKS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -154,16 +164,315 @@ struct ProxyRuntime {
     filter: ContentFilter,
     stats: Arc<ProxyStats>,
     active_conns: AtomicUsize,
-    shutdown: AtomicBool,
+    next_stream_id: AtomicUsize,
+    active_streams: Mutex<HashMap<usize, TcpStream>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct ActiveConnGuard {
     runtime: Arc<ProxyRuntime>,
+    stream_id: usize,
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
+        self.runtime
+            .active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.stream_id);
         self.runtime.active_conns.fetch_sub(1, Ordering::AcqRel);
+        GLOBAL_ACTIVE_PROXY_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TrackedStreamGuard<'a> {
+    runtime: &'a ProxyRuntime,
+    stream_id: usize,
+}
+
+struct ProxyTaskGuard;
+
+impl Drop for ProxyTaskGuard {
+    fn drop(&mut self) {
+        GLOBAL_ACTIVE_PROXY_TASKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_proxy_task() -> Option<ProxyTaskGuard> {
+    let mut active = GLOBAL_ACTIVE_PROXY_TASKS.load(Ordering::Acquire);
+    loop {
+        if active >= MAX_GLOBAL_ACTIVE_PROXY_TASKS {
+            return None;
+        }
+        match GLOBAL_ACTIVE_PROXY_TASKS.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ProxyTaskGuard),
+            Err(observed) => active = observed,
+        }
+    }
+}
+
+struct DnsLookupGuard<'a> {
+    active_count: &'a AtomicUsize,
+}
+
+impl Drop for DnsLookupGuard<'_> {
+    fn drop(&mut self) {
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_dns_lookup_from(
+    active_count: &AtomicUsize,
+    capacity: usize,
+) -> Option<DnsLookupGuard<'_>> {
+    try_acquire_bounded_slot(active_count, capacity).then(|| DnsLookupGuard { active_count })
+}
+
+fn try_acquire_dns_lookup() -> Option<DnsLookupGuard<'static>> {
+    try_acquire_dns_lookup_from(&GLOBAL_ACTIVE_DNS_LOOKUPS, MAX_GLOBAL_ACTIVE_DNS_LOOKUPS)
+}
+
+fn try_acquire_bounded_slot(active_count: &AtomicUsize, capacity: usize) -> bool {
+    let mut active = active_count.load(Ordering::Acquire);
+    loop {
+        if active >= capacity {
+            return false;
+        }
+        match active_count.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => active = observed,
+        }
+    }
+}
+
+fn set_relay_timeout(
+    stream: &TcpStream,
+    writing: bool,
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    if shutdown.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "proxy is shutting down",
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "proxy relay deadline exceeded",
+        ));
+    }
+    let timeout = idle_timeout.min(remaining);
+    if writing {
+        stream.set_write_timeout(Some(timeout))
+    } else {
+        stream.set_read_timeout(Some(timeout))
+    }
+}
+
+fn write_all_until(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        set_relay_timeout(stream, true, deadline, idle_timeout, shutdown)?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "proxy relay wrote zero bytes",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn relay_stream_until(
+    reader: &mut TcpStream,
+    writer: &mut TcpStream,
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<u64> {
+    let mut buffer = [0u8; 16 * 1024];
+    let mut copied = 0u64;
+    loop {
+        set_relay_timeout(reader, false, deadline, idle_timeout, shutdown)?;
+        let count = match reader.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(copied);
+        }
+        write_all_until(writer, &buffer[..count], deadline, idle_timeout, shutdown)?;
+        copied = copied.saturating_add(count as u64);
+    }
+}
+
+fn copy_reader_until<R: Read>(
+    reader: &mut R,
+    source: &TcpStream,
+    writer: &mut TcpStream,
+    limit: Option<u64>,
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<u64> {
+    let mut buffer = [0u8; 16 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let read_len = match limit {
+            Some(limit) if copied >= limit => return Ok(copied),
+            Some(limit) => buffer
+                .len()
+                .min(usize::try_from(limit - copied).unwrap_or(usize::MAX)),
+            None => buffer.len(),
+        };
+        set_relay_timeout(source, false, deadline, idle_timeout, shutdown)?;
+        let count = match reader.read(&mut buffer[..read_len]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(copied);
+        }
+        write_all_until(writer, &buffer[..count], deadline, idle_timeout, shutdown)?;
+        copied = copied.saturating_add(count as u64);
+    }
+}
+
+fn read_exact_from_buf_until(
+    reader: &mut BufReader<TcpStream>,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        set_relay_timeout(reader.get_ref(), false, deadline, idle_timeout, shutdown)?;
+        match reader.read(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "proxy relay body ended early",
+                ));
+            }
+            Ok(read) => {
+                let remaining = bytes;
+                bytes = &mut remaining[read..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn read_crlf_line_until(
+    reader: &mut BufReader<TcpStream>,
+    source: &TcpStream,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    line.clear();
+    loop {
+        if line.len() >= max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy relay line exceeded limit",
+            ));
+        }
+        set_relay_timeout(source, false, deadline, idle_timeout, shutdown)?;
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "proxy relay line ended early",
+                ));
+            }
+            Ok(_) => line.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        if line.ends_with(b"\r\n") {
+            return Ok(());
+        }
+        if byte[0] == b'\n' || (line.len() >= 2 && line[line.len() - 2] == b'\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy relay line contained a bare LF or CR",
+            ));
+        }
+    }
+}
+
+fn run_cancellable_proxy_task<T: Send + 'static>(
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+    task: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T, u16> + Send + 'static,
+) -> Result<T, u16> {
+    let guard = try_acquire_proxy_task().ok_or(503u16)?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let task_shutdown = Arc::clone(&shutdown);
+    thread::Builder::new()
+        .name("rb-net-proxy-task".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = sender.send(task(deadline, task_shutdown));
+        })
+        .map_err(|_| 503u16)?;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(503);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(504);
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(502),
+        }
+    }
+}
+
+impl Drop for TrackedStreamGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.stream_id);
     }
 }
 
@@ -189,7 +498,9 @@ impl LocalEnforcementProxy {
             filter,
             stats: Arc::clone(&stats),
             active_conns: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
+            next_stream_id: AtomicUsize::new(1),
+            active_streams: Mutex::new(HashMap::new()),
+            shutdown: Arc::new(AtomicBool::new(false)),
         });
 
         let rt = Arc::clone(&runtime);
@@ -228,9 +539,23 @@ impl LocalEnforcementProxy {
 
     fn stop_inner(&mut self) {
         self.runtime.shutdown.store(true, Ordering::Release);
+        {
+            let streams = self
+                .runtime
+                .active_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for stream in streams.values() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
+        }
+        let deadline = Instant::now() + PROXY_SHUTDOWN_WAIT;
+        while self.runtime.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -256,7 +581,19 @@ fn accept_loop(listener: TcpListener, rt: Arc<ProxyRuntime>) {
                 }
                 let guard = ActiveConnGuard {
                     runtime: Arc::clone(&rt),
+                    stream_id: rt.next_stream_id.fetch_add(1, Ordering::Relaxed),
                 };
+                let tracked_stream = match stream.try_clone() {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        drop(guard);
+                        continue;
+                    }
+                };
+                rt.active_streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(guard.stream_id, tracked_stream);
                 let rt_worker = Arc::clone(&rt);
                 let _ = thread::Builder::new()
                     .name("rb-net-proxy-conn".into())
@@ -277,9 +614,25 @@ fn accept_loop(listener: TcpListener, rt: Arc<ProxyRuntime>) {
 
 fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     let limit = rt.cfg.max_active_connections.max(1);
+    let mut global = GLOBAL_ACTIVE_PROXY_WORKERS.load(Ordering::Acquire);
+    loop {
+        if global >= MAX_GLOBAL_ACTIVE_PROXY_WORKERS {
+            return false;
+        }
+        match GLOBAL_ACTIVE_PROXY_WORKERS.compare_exchange_weak(
+            global,
+            global + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => global = observed,
+        }
+    }
     let mut cur = rt.active_conns.load(Ordering::Acquire);
     loop {
         if cur >= limit {
+            GLOBAL_ACTIVE_PROXY_WORKERS.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
         match rt.active_conns.compare_exchange_weak(
@@ -294,31 +647,65 @@ fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     }
 }
 
+fn track_proxy_stream<'a>(
+    runtime: &'a ProxyRuntime,
+    stream: &TcpStream,
+) -> io::Result<TrackedStreamGuard<'a>> {
+    let stream_id = runtime.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    runtime
+        .active_streams
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(stream_id, stream.try_clone()?);
+    Ok(TrackedStreamGuard { runtime, stream_id })
+}
+
 /// Read raw header bytes up to `\r\n\r\n` with BOTH byte limit AND true per-syscall absolute deadline.
 fn read_raw_header_bytes(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, u16> {
     let mut raw = Vec::new();
     let mut single = [0u8; 1];
     loop {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(503);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(408);
         }
         let remaining = deadline.saturating_duration_since(now);
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        let timeout = (if shutdown.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        })
+        .max(Duration::from_millis(1));
+        let _ = reader.get_ref().set_read_timeout(Some(timeout));
 
-        let n = reader.read(&mut single).map_err(|e| {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
-                408u16
-            } else {
-                400u16
+        let n = match reader.read(&mut single) {
+            Ok(n) => n,
+            Err(error)
+                if shutdown.is_some()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                continue;
             }
-        })?;
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(408);
+            }
+            Err(_) => return Err(400),
+        };
         if n == 0 {
             return Err(400);
         }
@@ -346,8 +733,9 @@ struct ParsedRequest {
 fn parse_http_request(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<ParsedRequest, u16> {
-    let raw = read_raw_header_bytes(reader, deadline)?;
+    let raw = read_raw_header_bytes(reader, deadline, Some(shutdown))?;
     let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
     let mut req = httparse::Request::new(&mut hdr_buf);
     match req.parse(&raw) {
@@ -388,8 +776,9 @@ struct ParsedResponse {
 fn parse_http_response(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<ParsedResponse, u16> {
-    let raw = read_raw_header_bytes(reader, deadline).map_err(|_| 502u16)?;
+    let raw = read_raw_header_bytes(reader, deadline, Some(shutdown)).map_err(|_| 502u16)?;
     let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
     let mut resp = httparse::Response::new(&mut hdr_buf);
     match resp.parse(&raw) {
@@ -454,6 +843,7 @@ fn extract_dynamic_connection_tokens(headers: &[(String, String)]) -> Result<Vec
 fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     let _ = stream.set_read_timeout(Some(rt.cfg.io_timeout));
     let _ = stream.set_write_timeout(Some(rt.cfg.io_timeout));
+    let operation_deadline = Instant::now() + rt.cfg.io_timeout + rt.cfg.connect_timeout;
 
     let Ok(mut writer_stream) = stream.try_clone() else {
         return;
@@ -461,7 +851,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     let mut reader = BufReader::new(stream);
     let header_deadline = Instant::now() + rt.cfg.io_timeout;
 
-    let parsed = match parse_http_request(&mut reader, header_deadline) {
+    let parsed = match parse_http_request(&mut reader, header_deadline, &rt.shutdown) {
         Ok(p) => p,
         Err(code) => {
             rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
@@ -538,6 +928,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             reader,
             &mut writer_stream,
             rt,
+            operation_deadline,
         );
     } else {
         handle_http_forward(
@@ -549,6 +940,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             &mut reader,
             &mut writer_stream,
             rt,
+            operation_deadline,
         );
     }
 }
@@ -650,7 +1042,18 @@ fn enforce_loopback_port_restriction(ip: IpAddr, port: u16, cfg: &ProxyConfig) -
     cfg.allowed_loopback_ports.contains(&port)
 }
 
-fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<SocketAddr>), u16> {
+fn resolve_and_pin_url(
+    raw_url: &str,
+    cfg: &ProxyConfig,
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(Url, Vec<SocketAddr>), u16> {
+    if shutdown.load(Ordering::Acquire) {
+        return Err(503);
+    }
+    if Instant::now() >= deadline {
+        return Err(504);
+    }
     let url = cfg
         .net_policy
         .validate_url_syntax(raw_url)
@@ -679,11 +1082,19 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
             {
                 return Err(403);
             }
-            let addrs: Vec<IpAddr> = (dom, port)
-                .to_socket_addrs()
-                .map_err(|_| 502u16)?
-                .map(|sa| sa.ip())
-                .collect();
+            let domain = dom.to_string();
+            let dns_slot = try_acquire_dns_lookup().ok_or(503u16)?;
+            let addrs: Vec<IpAddr> =
+                run_cancellable_proxy_task(deadline, shutdown, move |deadline, shutdown| {
+                    let _dns_slot = dns_slot;
+                    if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return Err(504);
+                    }
+                    (domain.as_str(), port)
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.map(|address| address.ip()).collect())
+                        .map_err(|_| 502u16)
+                })?;
             if addrs.is_empty() {
                 return Err(502);
             }
@@ -705,15 +1116,33 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
     }
 }
 
-fn connect_pinned_any(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
-    let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no pinned addresses");
-    for addr in addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
+fn connect_pinned_any(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+) -> Result<TcpStream, u16> {
+    let addrs = addrs.to_vec();
+    run_cancellable_proxy_task(deadline, shutdown, move |deadline, shutdown| {
+        let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no pinned addresses");
+        for addr in addrs {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(503);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(504);
+            }
+            match TcpStream::connect_timeout(&addr, remaining) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_err = error,
+            }
         }
-    }
-    Err(last_err)
+        if last_err.kind() == io::ErrorKind::TimedOut {
+            Err(504)
+        } else {
+            Err(502)
+        }
+    })
 }
 
 fn handle_connect(
@@ -722,6 +1151,7 @@ fn handle_connect(
     client_reader: BufReader<TcpStream>,
     client_writer: &mut TcpStream,
     rt: &ProxyRuntime,
+    deadline: Instant,
 ) {
     let Some((host_display, port)) = parse_authority(authority) else {
         rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
@@ -762,54 +1192,87 @@ fn handle_connect(
     }
 
     // 2. NetworkPolicy syntax + DNS + all-IP validation + pinned IP dial!
-    let (_url, pinned_addrs) = match resolve_and_pin_url(&synthetic_url, &rt.cfg) {
-        Ok(v) => v,
-        Err(code) => {
-            if code == 403 {
-                rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+    let (_url, pinned_addrs) =
+        match resolve_and_pin_url(&synthetic_url, &rt.cfg, deadline, Arc::clone(&rt.shutdown)) {
+            Ok(v) => v,
+            Err(code) => {
+                if code == 403 {
+                    rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
+                return;
             }
-            let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
-            return;
-        }
-    };
+        };
 
-    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, rt.cfg.connect_timeout) else {
+    if rt.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, deadline, Arc::clone(&rt.shutdown))
+    else {
         let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
         return;
     };
-    let _ = upstream.set_read_timeout(Some(rt.cfg.io_timeout));
-    let _ = upstream.set_write_timeout(Some(rt.cfg.io_timeout));
+    let Ok(_upstream_guard) = track_proxy_stream(rt, &upstream) else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
 
     rt.stats.allowed_connect.fetch_add(1, Ordering::Relaxed);
-    if client_writer
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
-        || client_writer.flush().is_err()
+    if write_all_until(
+        client_writer,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        deadline,
+        rt.cfg.io_timeout,
+        &rt.shutdown,
+    )
+    .is_err()
     {
         return;
     }
 
     let buffered = client_reader.buffer().to_vec();
-    if !buffered.is_empty() && upstream.write_all(&buffered).is_err() {
+    if !buffered.is_empty()
+        && write_all_until(
+            &mut upstream,
+            &buffered,
+            deadline,
+            rt.cfg.io_timeout,
+            &rt.shutdown,
+        )
+        .is_err()
+    {
         return;
     }
     let mut client_in = client_reader.into_inner();
-    let _ = client_in.set_read_timeout(Some(rt.cfg.io_timeout));
     let Ok(mut upstream_in) = upstream.try_clone() else {
         return;
     };
     let Ok(mut client_out) = client_writer.try_clone() else {
         return;
     };
+    let shutdown = Arc::clone(&rt.shutdown);
+    let idle_timeout = rt.cfg.io_timeout;
 
     let rev = thread::Builder::new()
         .name("rb-net-proxy-tunnel".into())
         .spawn(move || {
-            let _ = io::copy(&mut upstream_in, &mut client_out);
+            let _ = relay_stream_until(
+                &mut upstream_in,
+                &mut client_out,
+                deadline,
+                idle_timeout,
+                &shutdown,
+            );
             let _ = client_out.shutdown(Shutdown::Write);
         });
 
-    let _ = io::copy(&mut client_in, &mut upstream);
+    let _ = relay_stream_until(
+        &mut client_in,
+        &mut upstream,
+        deadline,
+        idle_timeout,
+        &rt.shutdown,
+    );
     let _ = upstream.shutdown(Shutdown::Write);
     if let Ok(h) = rev {
         let _ = h.join();
@@ -925,18 +1388,23 @@ fn validate_upstream_response_framing(
 /// (rejecting obs-fold, invalid header names, control characters, and framing/routing trailers).
 fn copy_validated_chunked(
     reader: &mut BufReader<TcpStream>,
+    source: &TcpStream,
     writer: &mut TcpStream,
+    deadline: Instant,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
-        line.clear();
-        let n = reader.by_ref().take(4096).read_until(b'\n', &mut line)?;
-        if n == 0 || !line.ends_with(b"\r\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid chunk size line",
-            ));
-        }
+        read_crlf_line_until(
+            reader,
+            source,
+            &mut line,
+            4096,
+            deadline,
+            idle_timeout,
+            shutdown,
+        )?;
         let hex_part = std::str::from_utf8(&line[..line.len() - 2])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk line"))?;
         // Strictly reject chunk extensions (`;`) and whitespace around chunk size.
@@ -952,20 +1420,27 @@ fn copy_validated_chunked(
         let chunk_size = u64::from_str_radix(hex_part, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
 
-        writer.write_all(format!("{chunk_size:x}\r\n").as_bytes())?;
+        write_all_until(
+            writer,
+            format!("{chunk_size:x}\r\n").as_bytes(),
+            deadline,
+            idle_timeout,
+            shutdown,
+        )?;
         if chunk_size == 0 {
             // Read complete trailer section up to empty `\r\n` and validate via `httparse`.
             let mut trailer_buf = Vec::new();
             let mut trailer_lines = 0usize;
             loop {
-                line.clear();
-                let tn = reader.by_ref().take(4096).read_until(b'\n', &mut line)?;
-                if tn == 0 || !line.ends_with(b"\r\n") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated chunk trailers",
-                    ));
-                }
+                read_crlf_line_until(
+                    reader,
+                    source,
+                    &mut line,
+                    4096,
+                    deadline,
+                    idle_timeout,
+                    shutdown,
+                )?;
                 if trailer_buf.len() + line.len() > MAX_HEADER_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1020,11 +1495,19 @@ fn copy_validated_chunked(
                     }
                 }
             }
-            writer.write_all(b"\r\n")?;
+            write_all_until(writer, b"\r\n", deadline, idle_timeout, shutdown)?;
             return Ok(());
         }
 
-        let copied = io::copy(&mut reader.by_ref().take(chunk_size), writer)?;
+        let copied = copy_reader_until(
+            &mut reader.by_ref().take(chunk_size),
+            source,
+            writer,
+            Some(chunk_size),
+            deadline,
+            idle_timeout,
+            shutdown,
+        )?;
         if copied != chunk_size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1032,14 +1515,14 @@ fn copy_validated_chunked(
             ));
         }
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        read_exact_from_buf_until(reader, &mut crlf, deadline, idle_timeout, shutdown)?;
         if &crlf != b"\r\n" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "missing chunk CRLF terminator",
             ));
         }
-        writer.write_all(b"\r\n")?;
+        write_all_until(writer, b"\r\n", deadline, idle_timeout, shutdown)?;
     }
 }
 
@@ -1065,6 +1548,7 @@ fn handle_http_forward(
     client_reader: &mut BufReader<TcpStream>,
     client_writer: &mut TcpStream,
     rt: &ProxyRuntime,
+    deadline: Instant,
 ) {
     if !matches!(
         method,
@@ -1122,7 +1606,12 @@ fn handle_http_forward(
     }
 
     // 3. Resolve DNS ONCE, validate ALL IPs + loopback port policy, and connect to pinned IP!
-    let (url, pinned_addrs) = match resolve_and_pin_url(parsed_url.as_str(), &rt.cfg) {
+    let (url, pinned_addrs) = match resolve_and_pin_url(
+        parsed_url.as_str(),
+        &rt.cfg,
+        deadline,
+        Arc::clone(&rt.shutdown),
+    ) {
         Ok(v) => v,
         Err(code) => {
             if code == 403 {
@@ -1135,23 +1624,33 @@ fn handle_http_forward(
 
     // Read exact declared client request body length (reject truncated EOF!).
     let mut req_body = vec![0u8; body_len];
-    if body_len > 0 {
-        let _ = client_reader
-            .get_ref()
-            .set_read_timeout(Some(rt.cfg.io_timeout));
-        if client_reader.read_exact(&mut req_body).is_err() {
-            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-            let _ = write_error_response(client_writer, 400, "Bad Request", Some("truncated-body"));
-            return;
-        }
+    if body_len > 0
+        && read_exact_from_buf_until(
+            client_reader,
+            &mut req_body,
+            deadline,
+            rt.cfg.io_timeout,
+            &rt.shutdown,
+        )
+        .is_err()
+    {
+        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+        let _ = write_error_response(client_writer, 400, "Bad Request", Some("truncated-body"));
+        return;
     }
 
-    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, rt.cfg.connect_timeout) else {
+    if rt.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, deadline, Arc::clone(&rt.shutdown))
+    else {
         let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
         return;
     };
-    let _ = upstream.set_read_timeout(Some(rt.cfg.io_timeout));
-    let _ = upstream.set_write_timeout(Some(rt.cfg.io_timeout));
+    let Ok(_upstream_guard) = track_proxy_stream(rt, &upstream) else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
 
     // Reconstruct canonical origin-form HTTP/1.1 request, stripping Proxy-Authorization & hop-by-hop headers.
     let mut path_and_query = url.path().to_string();
@@ -1190,9 +1689,23 @@ fn handle_http_forward(
     }
     out.push_str("\r\n");
 
-    if upstream.write_all(out.as_bytes()).is_err()
-        || (!req_body.is_empty() && upstream.write_all(&req_body).is_err())
-        || upstream.flush().is_err()
+    if write_all_until(
+        &mut upstream,
+        out.as_bytes(),
+        deadline,
+        rt.cfg.io_timeout,
+        &rt.shutdown,
+    )
+    .is_err()
+        || (!req_body.is_empty()
+            && write_all_until(
+                &mut upstream,
+                &req_body,
+                deadline,
+                rt.cfg.io_timeout,
+                &rt.shutdown,
+            )
+            .is_err())
     {
         let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
         return;
@@ -1200,10 +1713,11 @@ fn handle_http_forward(
 
     // Parse upstream response headers (looping past valid 1xx informational responses; rejecting 101).
     let mut up_reader = BufReader::new(upstream);
-    let resp_deadline = Instant::now() + rt.cfg.io_timeout;
+    let response_header_deadline = Instant::now() + rt.cfg.io_timeout;
+    let resp_deadline = deadline.min(response_header_deadline);
     let mut info_count = 0usize;
     let resp_headers = loop {
-        let parsed = match parse_http_response(&mut up_reader, resp_deadline) {
+        let parsed = match parse_http_response(&mut up_reader, resp_deadline, &rt.shutdown) {
             Ok(h) => h,
             Err(_) => {
                 let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
@@ -1283,7 +1797,14 @@ fn handle_http_forward(
                 let _ = write_error_response(client_writer, 403, "Forbidden", Some("adblock"));
                 return;
             }
-            if resolve_and_pin_url(next_url.as_str(), &rt.cfg).is_err() {
+            if resolve_and_pin_url(
+                next_url.as_str(),
+                &rt.cfg,
+                deadline,
+                Arc::clone(&rt.shutdown),
+            )
+            .is_err()
+            {
                 rt.stats.blocked_redirect.fetch_add(1, Ordering::Relaxed);
                 let _ =
                     write_error_response(client_writer, 403, "Forbidden", Some("redirect-policy"));
@@ -1319,31 +1840,65 @@ fn handle_http_forward(
     }
     resp_wire.push_str("Connection: close\r\n\r\n");
 
-    if client_writer.write_all(resp_wire.as_bytes()).is_err() {
+    if write_all_until(
+        client_writer,
+        resp_wire.as_bytes(),
+        deadline,
+        rt.cfg.io_timeout,
+        &rt.shutdown,
+    )
+    .is_err()
+    {
         return;
     }
 
-    let _ = up_reader
-        .get_ref()
-        .set_read_timeout(Some(rt.cfg.io_timeout));
+    let Ok(upstream_source) = up_reader.get_ref().try_clone() else {
+        return;
+    };
     match resp_framing {
         UpstreamBodyFraming::None => {}
         UpstreamBodyFraming::ContentLength(len) => {
-            if let Ok(copied) = io::copy(&mut up_reader.by_ref().take(len), client_writer)
-                && copied != len
-            {
+            if !matches!(
+                copy_reader_until(
+                    &mut up_reader,
+                    &upstream_source,
+                    client_writer,
+                    Some(len),
+                    deadline,
+                    rt.cfg.io_timeout,
+                    &rt.shutdown,
+                ),
+                Ok(copied) if copied == len
+            ) {
                 let _ = client_writer.shutdown(Shutdown::Both);
                 return;
             }
         }
         UpstreamBodyFraming::Chunked => {
-            if copy_validated_chunked(&mut up_reader, client_writer).is_err() {
+            if copy_validated_chunked(
+                &mut up_reader,
+                &upstream_source,
+                client_writer,
+                deadline,
+                rt.cfg.io_timeout,
+                &rt.shutdown,
+            )
+            .is_err()
+            {
                 let _ = client_writer.shutdown(Shutdown::Both);
                 return;
             }
         }
         UpstreamBodyFraming::CloseDelimited => {
-            let _ = io::copy(&mut up_reader, client_writer);
+            let _ = copy_reader_until(
+                &mut up_reader,
+                &upstream_source,
+                client_writer,
+                None,
+                deadline,
+                rt.cfg.io_timeout,
+                &rt.shutdown,
+            );
         }
     }
     let _ = client_writer.flush();
@@ -1413,6 +1968,91 @@ fn write_error_response(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dns_lookup_slot_tracker_enforces_its_capacity() {
+        let active = AtomicUsize::new(0);
+        assert!(try_acquire_bounded_slot(&active, 2));
+        assert!(try_acquire_bounded_slot(&active, 2));
+        assert!(!try_acquire_bounded_slot(&active, 2));
+        active.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_bounded_slot(&active, 2));
+        assert_eq!(active.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn dns_lookup_guard_saturation_never_underflows_active_count() {
+        let active = AtomicUsize::new(0);
+        let mut guards = vec![
+            try_acquire_dns_lookup_from(&active, 2).unwrap(),
+            try_acquire_dns_lookup_from(&active, 2).unwrap(),
+        ];
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        for _ in 0..3 {
+            assert!(try_acquire_dns_lookup_from(&active, 2).is_none());
+            assert_eq!(active.load(Ordering::Acquire), 2);
+        }
+        drop(guards.pop());
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        guards.push(try_acquire_dns_lookup_from(&active, 2).unwrap());
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rejects_bare_lf_in_chunk_trailer() {
+        let source_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut source_writer = TcpStream::connect(source_listener.local_addr().unwrap()).unwrap();
+        let (source, _) = source_listener.accept().unwrap();
+        source_writer
+            .write_all(b"0\r\nX-Test: first\nsecond\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(source.try_clone().unwrap());
+
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sink_writer = TcpStream::connect(sink_listener.local_addr().unwrap()).unwrap();
+        let (_sink_reader, _) = sink_listener.accept().unwrap();
+
+        let error = copy_validated_chunked(
+            &mut reader,
+            &source,
+            &mut sink_writer,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn proxy_relays_stop_at_the_absolute_deadline_or_cancellation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        let shutdown = AtomicBool::new(false);
+        let expired = relay_stream_until(
+            &mut reader,
+            &mut writer,
+            Instant::now(),
+            Duration::from_secs(1),
+            &shutdown,
+        )
+        .unwrap_err();
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+
+        shutdown.store(true, Ordering::Release);
+        let cancelled = relay_stream_until(
+            &mut reader,
+            &mut writer,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+            &shutdown,
+        )
+        .unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+    }
+
     fn spawn_test_http_server(
         hits: Arc<AtomicUsize>,
         responder: impl Fn(&str) -> String + Send + Sync + 'static,
@@ -1446,6 +2086,48 @@ mod tests {
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
+    }
+
+    #[test]
+    fn proxy_shutdown_cancels_tracked_workers_and_releases_capacity() {
+        let proxy =
+            LocalEnforcementProxy::start(ProxyConfig::default(), ContentFilter::empty()).unwrap();
+        let runtime = Arc::clone(&proxy.runtime);
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.write_all(b"G").unwrap();
+        for _ in 0..50 {
+            if runtime.active_conns.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runtime.active_conns.load(Ordering::Acquire), 1);
+        drop(proxy);
+        assert_eq!(runtime.active_conns.load(Ordering::Acquire), 0);
+        assert!(runtime.active_streams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_task_wait_observes_shared_shutdown_before_deadline() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result: Result<(), u16> = run_cancellable_proxy_task(
+            started + Duration::from_secs(1),
+            shutdown,
+            |_, shutdown| loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(503);
+                }
+                thread::sleep(Duration::from_millis(1));
+            },
+        );
+        assert_eq!(result, Err(503));
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 
     #[test]

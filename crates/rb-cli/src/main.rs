@@ -3,15 +3,23 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use rb_agent_daemon::bind_and_serve_unix_socket;
+#[cfg(windows)]
+use rb_agent_daemon::bind_and_serve_windows_pipe;
 #[cfg(any(unix, windows))]
-use rb_agent_daemon::DaemonClient;
+use rb_agent_daemon::{DaemonClient, DaemonState};
 use rb_core::SecurityInvariants;
 #[cfg(any(unix, windows))]
 use rb_core::crypto::{SecretToken, zeroize_bytes};
+#[cfg(unix)]
+use rb_core::ipc::bind_private_unix_socket;
 #[cfg(any(unix, windows))]
-use rb_core::ipc::Capability;
+use rb_core::ipc::{AuthContext, Capability};
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileKind, ProfileManager};
+#[cfg(windows)]
+use rb_core::win_ipc::bind_private_named_pipe;
 use rb_desktop::launch::{
     CefLaunchConfig, build_cef_launch_plan, prepare_verified_cef_launch,
     stage_cef_launch_without_lease,
@@ -43,6 +51,177 @@ use rb_updater::{
 
 fn find_sibling_worker() -> Option<PathBuf> {
     find_sibling_worker_binary()
+}
+
+#[cfg(any(unix, windows))]
+struct TemporaryWorkflowRuntime {
+    path: PathBuf,
+    active: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl TemporaryWorkflowRuntime {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for TemporaryWorkflowRuntime {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn run_ephemeral_local_workflow(
+    target_url: &str,
+    html: Option<&str>,
+) -> Result<serde_json::Value, &'static str> {
+    use std::sync::Arc;
+    use std::thread;
+
+    let token = SecretToken::generate().map_err(|_| "daemon_initialization_failed")?;
+    let token_text = token.as_str().to_string();
+    let runtime_nonce = SecretToken::generate().map_err(|_| "daemon_initialization_failed")?;
+    let runtime_path =
+        std::env::temp_dir().join(format!("rb-cli-workflow-{}", &runtime_nonce.as_str()[..24]));
+    let mut _runtime = TemporaryWorkflowRuntime::new(runtime_path.clone());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime_path)
+            .map_err(|_| "daemon_initialization_failed")?;
+        _runtime.arm();
+    }
+    #[cfg(windows)]
+    let _runtime_dir = {
+        let runtime_dir =
+            rb_core::win_ipc::BoundPrivateRuntimeDir::open_or_create_with_directory_hook(
+                &runtime_path,
+                |created| {
+                    if created {
+                        _runtime.arm();
+                    }
+                },
+            )
+            .map_err(|_| "daemon_initialization_failed")?;
+        runtime_dir
+    };
+    #[cfg(not(any(unix, windows)))]
+    std::fs::create_dir(&runtime_path).map_err(|_| "daemon_initialization_failed")?;
+
+    let auth = AuthContext::new(token, [Capability::WorkflowRun]);
+    let state = Arc::new(
+        DaemonState::new(auth, runtime_path.join("profiles"), find_sibling_worker())
+            .map_err(|_| "daemon_initialization_failed")?,
+    );
+
+    #[cfg(unix)]
+    let (endpoint, server) = {
+        let socket = runtime_path.join("daemon.sock");
+        let bound =
+            bind_private_unix_socket(&socket).map_err(|_| "daemon_initialization_failed")?;
+        let server_state = Arc::clone(&state);
+        (
+            socket.to_string_lossy().into_owned(),
+            thread::spawn(move || bind_and_serve_unix_socket(bound, server_state, Some(1))),
+        )
+    };
+
+    #[cfg(windows)]
+    let (endpoint, server) = {
+        let nonce = SecretToken::generate().map_err(|_| "daemon_initialization_failed")?;
+        let pipe = format!(
+            r"\\.\pipe\rust-browser-cli-workflow-{}",
+            &nonce.as_str()[..16]
+        );
+        let bound = bind_private_named_pipe(&pipe).map_err(|_| "daemon_initialization_failed")?;
+        let server_state = Arc::clone(&state);
+        (
+            pipe,
+            thread::spawn(move || bind_and_serve_windows_pipe(bound, server_state, Some(1))),
+        )
+    };
+
+    #[cfg(unix)]
+    let client_result = DaemonClient::connect(&PathBuf::from(&endpoint), token_text);
+    #[cfg(windows)]
+    let client_result = DaemonClient::connect_named_pipe(&endpoint, token_text);
+    let mut client = match client_result {
+        Ok(client) => client,
+        Err(_) => {
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::net::UnixStream::connect(&endpoint);
+            }
+            #[cfg(windows)]
+            {
+                let _ = rb_core::win_ipc::WindowsNamedPipeStream::connect(
+                    &endpoint,
+                    std::time::Duration::from_secs(1),
+                );
+            }
+            let _ = server.join();
+            return Err("daemon_connection_failed");
+        }
+    };
+    let call = client.call(
+        Capability::WorkflowRun,
+        "workflow.run",
+        workflow_request_params(target_url, html),
+    );
+    drop(client);
+    server
+        .join()
+        .map_err(|_| "daemon_shutdown_failed")?
+        .map_err(|_| "daemon_shutdown_failed")?;
+    let call = call.map_err(|_| "workflow_execution_failed")?;
+    if call.ok {
+        call.result.ok_or("workflow_execution_failed")
+    } else {
+        Err(workflow_error_category(call.error.as_deref()))
+    }
+}
+
+fn workflow_error_category(error: Option<&str>) -> &'static str {
+    match error.unwrap_or_default() {
+        "invalid_request" => "invalid_request",
+        "policy_rejected" => "policy_rejected",
+        "fetch_failed" => "fetch_failed",
+        "response_too_large" => "response_too_large",
+        "sandbox_unavailable" => "sandbox_unavailable",
+        "sandbox_execution_failed" => "sandbox_execution_failed",
+        "profile_failed" => "profile_failed",
+        "cleanup_failed" => "cleanup_failed",
+        "cdp_pipe_failed" => "cdp_pipe_failed",
+        "workflow_timeout" => "workflow_timeout",
+        "capability_denied" | "forbidden: missing capability `CdpNavigate`" => "capability_denied",
+        _ => "workflow_execution_failed",
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn workflow_request_params(target_url: &str, html: Option<&str>) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "target_url": target_url,
+        "profile_kind": "Ephemeral"
+    });
+    if let Some(html) = html {
+        params["html"] = serde_json::Value::String(html.to_string());
+    }
+    params
 }
 
 #[cfg(any(unix, windows))]
@@ -295,6 +474,7 @@ fn main() {
                     };
                     (out, code)
                 }
+
                 Err(error) => (
                     serde_json::json!({"error": error, "sandbox_verified": false, "negative_control_detected": false}),
                     2,
@@ -1307,6 +1487,112 @@ fn main() {
                 }
             }
         }
+        #[cfg(any(unix, windows))]
+        Some("agent-workflow") => {
+            let local = args.get(2).is_some_and(|arg| arg == "--ephemeral-local");
+            let (endpoint, token_file, target_url, options) = if local {
+                let Some(target_url) = args.get(3) else {
+                    eprintln!(
+                        "Usage: rb-cli agent-workflow --ephemeral-local <https-url> [html-file] [--json]"
+                    );
+                    std::process::exit(2);
+                };
+                (None, None, target_url.as_str(), &args[4..])
+            } else {
+                let (Some(endpoint), Some(token_file), Some(target_url)) =
+                    (args.get(2), args.get(3), args.get(4))
+                else {
+                    eprintln!(
+                        "Usage: rb-cli agent-workflow <socket_or_pipe> <token_file> <https-url> [html-file] [--json]"
+                    );
+                    std::process::exit(2);
+                };
+                (
+                    Some(endpoint.as_str()),
+                    Some(token_file.as_str()),
+                    target_url.as_str(),
+                    &args[5..],
+                )
+            };
+            if args.iter().skip(2).any(|arg| arg == "--ephemeral-local") && !local {
+                eprintln!("error: invalid_agent_workflow_options");
+                std::process::exit(2);
+            }
+            let mut html_path = None;
+            let mut json_output = false;
+            for option in options {
+                if option == "--json" && !json_output {
+                    json_output = true;
+                } else if option.starts_with('-') || html_path.is_some() {
+                    eprintln!("error: invalid_agent_workflow_options");
+                    std::process::exit(2);
+                } else {
+                    html_path = Some(option.as_str());
+                }
+            }
+            let html =
+                html_path.map(
+                    |path| match read_bounded_regular_file(path, 4 * 1024 * 1024) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(html) => html,
+                            Err(_) => {
+                                eprintln!("error: html_file_not_utf8");
+                                std::process::exit(2);
+                            }
+                        },
+                        Err(category) => {
+                            eprintln!("error: {category}");
+                            std::process::exit(2);
+                        }
+                    },
+                );
+            let output = if local {
+                run_ephemeral_local_workflow(target_url, html.as_deref())
+            } else {
+                let token = match read_verified_private_token(token_file.unwrap()) {
+                    Ok(token) => token,
+                    Err(_) => {
+                        eprintln!("error: daemon_token_unavailable");
+                        std::process::exit(2);
+                    }
+                };
+                #[cfg(unix)]
+                let client_result =
+                    DaemonClient::connect(&PathBuf::from(endpoint.unwrap()), token.as_str());
+                #[cfg(windows)]
+                let client_result =
+                    DaemonClient::connect_named_pipe(endpoint.unwrap(), token.as_str());
+                drop(token);
+                let mut client = match client_result {
+                    Ok(client) => client,
+                    Err(_) => {
+                        eprintln!("error: daemon_connection_failed");
+                        std::process::exit(1);
+                    }
+                };
+                match client.call(
+                    Capability::WorkflowRun,
+                    "workflow.run",
+                    workflow_request_params(target_url, html.as_deref()),
+                ) {
+                    Ok(response) if response.ok => {
+                        response.result.ok_or("workflow_execution_failed")
+                    }
+                    Ok(response) => Err(workflow_error_category(response.error.as_deref())),
+                    Err(_) => Err("workflow_execution_failed"),
+                }
+            };
+            match output {
+                Ok(output) if json_output => {
+                    println!("{}", serde_json::to_string(&output).unwrap());
+                }
+                Ok(output) => println!("{}", serde_json::to_string_pretty(&output).unwrap()),
+                Err(category) => {
+                    eprintln!("error: {category}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("mcp") => {
             let server = McpServer {
                 worker_bin: find_sibling_worker(),
@@ -1371,8 +1657,34 @@ fn main() {
                 "  daemon-invariants <socket_or_pipe> <token_file> Query authenticated daemon invariants"
             );
             eprintln!(
+                "  agent-workflow <socket_or_pipe> <token_file> <url> [html-file] [--json] | --ephemeral-local <url> [html-file] [--json] Run a sandboxed workflow through authenticated daemon IPC"
+            );
+            eprintln!(
                 "  mcp                                       Serve MCP JSON-RPC 2.0 on stdio"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workflow_error_tests {
+    use super::workflow_error_category;
+
+    #[test]
+    fn preserves_allowlisted_workflow_categories_and_hides_unknown_errors() {
+        for category in [
+            "policy_rejected",
+            "response_too_large",
+            "sandbox_unavailable",
+            "cdp_pipe_failed",
+            "cleanup_failed",
+            "workflow_timeout",
+        ] {
+            assert_eq!(workflow_error_category(Some(category)), category);
+        }
+        assert_eq!(
+            workflow_error_category(Some("internal filesystem path leaked")),
+            "workflow_execution_failed"
+        );
     }
 }

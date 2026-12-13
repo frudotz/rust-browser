@@ -1380,16 +1380,21 @@ fn apply_optional_nested_ui_restrictions(job: &OwnedWinHandle) -> Result<(), San
     )))
 }
 
-/// Launch `worker_bin` inside an ephemeral zero-capability Windows AppContainer + hardened Job
-/// Object + strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, enforcing a unified wall-clock deadline
-/// and output cap.
-pub(crate) fn run_windows_appcontainer_bounded(
+// Drop the job (and wait for the process) before deleting its image and profile.
+struct SuspendedWorker {
+    pid: u32,
+    job_guard: WinJobGuard,
+    thread_h: OwnedWinHandle,
+    parent_stdin: OwnedWinHandle,
+    parent_stdout: OwnedWinHandle,
+    _stage_dir_guard: StagedWorkerDir,
+    _profile: OwnedAppContainerProfile,
+}
+
+fn spawn_suspended(
     worker_bin: &Path,
     extra_args: &[&str],
-    stdin_payload: Option<Vec<u8>>,
-    timeout: Duration,
-    max_stdout_bytes: u64,
-) -> Result<Vec<u8>, SandboxError> {
+) -> Result<SuspendedWorker, SandboxError> {
     let canonical =
         fs::canonicalize(worker_bin).map_err(|e| SandboxError::InvalidWorkerPath(e.to_string()))?;
     if !canonical.is_file() {
@@ -1420,7 +1425,7 @@ pub(crate) fn run_windows_appcontainer_bounded(
 
     // Guard the ENTIRE inheritable-handle creation -> CreateProcessW -> child-handle close window
     // with `acquire_spawn_fd_lock()` so concurrent spawns cannot inherit these pipe handles (M5).
-    let (parent_stdin, parent_stdout, process_h, thread_h) = {
+    let (parent_stdin, parent_stdout, process_h, thread_h, pid) = {
         let _spawn_guard = rb_core::acquire_spawn_fd_lock();
 
         let (child_stdin, parent_stdin) = create_inheritable_pipe()?;
@@ -1550,6 +1555,7 @@ pub(crate) fn run_windows_appcontainer_bounded(
             parent_stdout,
             OwnedWinHandle::new(pi.h_process)?,
             OwnedWinHandle::new(pi.h_thread)?,
+            pi.dw_process_id,
         )
     };
 
@@ -1575,6 +1581,42 @@ pub(crate) fn run_windows_appcontainer_bounded(
         process: process_h,
     };
     apply_optional_nested_ui_restrictions(&job_guard.job)?;
+
+    Ok(SuspendedWorker {
+        pid,
+        job_guard,
+        thread_h,
+        parent_stdin,
+        parent_stdout,
+        _stage_dir_guard,
+        _profile: ac_profile,
+    })
+}
+
+/// Inspect a real AppContainer process with a stable PID and token. Its main thread
+/// is never resumed. Dropping the worker terminates the job even on probe failure.
+pub fn inspect_appcontainer_probe<T>(inspect: impl FnOnce(u32) -> T) -> Result<T, SandboxError> {
+    let image = std::env::current_exe().map_err(|e| SandboxError::Launch(e.to_string()))?;
+    let worker = spawn_suspended(&image, &[])?;
+    Ok(inspect(worker.pid))
+}
+
+/// Launch `worker_bin` inside an ephemeral zero-capability Windows AppContainer + hardened Job
+/// Object + strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, enforcing a unified wall-clock deadline
+/// and output cap.
+pub(crate) fn run_windows_appcontainer_bounded(
+    worker_bin: &Path,
+    extra_args: &[&str],
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+) -> Result<Vec<u8>, SandboxError> {
+    let worker = spawn_suspended(worker_bin, extra_args)?;
+    // Keep the staging directory and profile on the worker until after job cleanup.
+    let job_guard = worker.job_guard;
+    let thread_h = worker.thread_h;
+    let parent_stdin = worker.parent_stdin;
+    let parent_stdout = worker.parent_stdout;
 
     if unsafe { ResumeThread(thread_h.raw()) } == u32::MAX {
         return Err(SandboxError::Launch(format!(

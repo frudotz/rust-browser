@@ -17,6 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+#[cfg(windows)]
+pub use crate::win_sandbox::inspect_appcontainer_probe;
 use crate::{ParseRequest, SemanticDocument};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);

@@ -1,32 +1,11 @@
-use super::{ProcStatusSandboxFields, field, parse_proc_status_sandbox_fields};
-use serde::Serialize;
+use super::{LinuxRendererSandboxProof, NamespaceDifferences};
+use super::{field, parse_proc_status_sandbox_fields};
+
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[derive(Debug, Serialize)]
-pub struct NamespaceDifferences {
-    pub pid: bool,
-    pub net: bool,
-    pub mnt: bool,
-    pub user: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct LinuxRendererSandboxProof {
-    pub pid: u32,
-    pub parent_pid: u32,
-    pub status: ProcStatusSandboxFields,
-    pub different_namespaces: NamespaceDifferences,
-}
-
-impl LinuxRendererSandboxProof {
-    pub fn verify(&self) -> Result<(), &'static str> {
-        self.status.verify()
-    }
-}
 
 // Pin the proc directory so later reads cannot resolve to a recycled PID.
 struct Process(File);

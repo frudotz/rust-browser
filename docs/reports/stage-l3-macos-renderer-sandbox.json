@@ -1,0 +1,86 @@
+{
+  "scope": "LiveCefRenderer",
+  "platform": "macos",
+  "cef_version": "158.0.7",
+  "chromium_version": "158.0.8127.108",
+  "renderer_pid": 73971,
+  "sandbox_verified": true,
+  "negative_control_detected": true,
+  "positive": {
+    "browser_pid": 73964,
+    "no_sandbox": false,
+    "renderers": [
+      {
+        "file_write_data_denied": true,
+        "network_outbound_denied": true,
+        "pid": 73971,
+        "process_fork_denied": true,
+        "seatbelt_profile_applied": true
+      },
+      {
+        "file_write_data_denied": true,
+        "network_outbound_denied": true,
+        "pid": 73972,
+        "process_fork_denied": true,
+        "seatbelt_profile_applied": true
+      },
+      {
+        "file_write_data_denied": true,
+        "network_outbound_denied": true,
+        "pid": 73973,
+        "process_fork_denied": true,
+        "seatbelt_profile_applied": true
+      },
+      {
+        "file_write_data_denied": true,
+        "network_outbound_denied": true,
+        "pid": 73974,
+        "process_fork_denied": true,
+        "seatbelt_profile_applied": true
+      }
+    ],
+    "cef_module_verified": true,
+    "fixture_js_executed": true
+  },
+  "negative": {
+    "browser_pid": 73992,
+    "no_sandbox": true,
+    "renderers": [
+      {
+        "file_write_data_denied": false,
+        "network_outbound_denied": false,
+        "pid": 73999,
+        "process_fork_denied": false,
+        "seatbelt_profile_applied": false,
+        "rejection_reason": "Seatbelt profile inactive"
+      },
+      {
+        "file_write_data_denied": false,
+        "network_outbound_denied": false,
+        "pid": 74000,
+        "process_fork_denied": false,
+        "seatbelt_profile_applied": false,
+        "rejection_reason": "Seatbelt profile inactive"
+      },
+      {
+        "file_write_data_denied": false,
+        "network_outbound_denied": false,
+        "pid": 74001,
+        "process_fork_denied": false,
+        "seatbelt_profile_applied": false,
+        "rejection_reason": "Seatbelt profile inactive"
+      },
+      {
+        "file_write_data_denied": false,
+        "network_outbound_denied": false,
+        "pid": 74002,
+        "process_fork_denied": false,
+        "seatbelt_profile_applied": false,
+        "rejection_reason": "Seatbelt profile inactive"
+      }
+    ],
+    "cef_module_verified": true,
+    "fixture_js_executed": true
+  },
+  "seatbelt_profile_applied": true
+}

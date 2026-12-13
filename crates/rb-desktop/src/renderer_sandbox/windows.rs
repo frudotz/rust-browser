@@ -1,4 +1,5 @@
-use serde::Serialize;
+use super::WindowsRendererSandboxProof;
+
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -40,28 +41,6 @@ unsafe extern "system" {
         used: *mut u32,
     ) -> i32;
     fn IsTokenRestricted(token: RawHandle) -> i32;
-}
-
-#[derive(Debug, Serialize)]
-pub struct WindowsRendererSandboxProof {
-    pub pid: u32,
-    pub integrity_rid: u32,
-    pub app_container: bool,
-    pub restricted_token: bool,
-    pub dep_enabled: Option<bool>,
-    pub aslr_flags: Option<u32>,
-    pub prohibit_dynamic_code: Option<bool>,
-    pub disable_win32k_system_calls: Option<bool>,
-}
-
-impl WindowsRendererSandboxProof {
-    pub fn verify(&self) -> Result<(), &'static str> {
-        // An AppContainer or restricted SID list never overrides elevated integrity.
-        if !matches!(self.integrity_rid, 0 | 0x1000) {
-            return Err("token integrity must be Untrusted or Low");
-        }
-        Ok(())
-    }
 }
 
 fn open_process(pid: u32, access: u32) -> Result<OwnedHandle, &'static str> {

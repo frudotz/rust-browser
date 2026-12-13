@@ -1007,12 +1007,10 @@ fn main() {
                 eprintln!("error: unexpected extra arguments for cri-report");
                 std::process::exit(2);
             }
-            // Evidence-backed, platform-scoped security gates:
-            // `seatbelt_sandbox_100pct` remains FALSE because active Chromium renderer sandbox
-            // proofs on Linux and Windows remain open (3/3 OS parser worker kernel sandboxes and
-            // 3/3 OS-protected keystores are verified, plus macOS ARM64 CEF 158 renderer Seatbelt).
+            let matrix =
+                rb_desktop::renderer_sandbox::CrossPlatformRendererSandboxMatrix::reviewed();
             let security = SecurityGateStatus {
-                seatbelt_sandbox_100pct: false,
+                seatbelt_sandbox_100pct: matrix.all_tier1_verified(),
                 b1_network_ssrf_closed: true,
                 b1_eviction_signals_closed: true,
                 zero_alloy_permission_broadening: true,
@@ -1039,7 +1037,7 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage K (B4 OS-sandboxed offline reader sanitizer + 3/3 Tier-1 sandboxes, keystores & daemon IPC)",
+                    "stage": "Stage L3 (paired renderer sandbox evidence)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
@@ -1048,8 +1046,10 @@ fn main() {
                         "daemon_ipc_transport": ipc_transport,
                     },
                     "security_gates": security,
+                    "renderer_sandbox_matrix": matrix,
+                    "renderer_sandbox_100pct": matrix.all_tier1_verified(),
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN (macOS verified; Linux/Windows CEF renderer pending): OS parser worker sandboxes verified on macOS Seatbelt, Linux seccomp-bpf (optional runtime-reported Landlock LSM), and Windows ephemeral zero-capability AppContainer + Job Object; macOS ARM64 CEF 158.0.7 live Seatbelt active on 4/4 observed renderers & 7/7 helpers; Linux & Windows live CEF renderer sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "Stage L3 requires paired live CEF renderer proofs on macOS, Linux and Windows. See renderer_sandbox_matrix for reviewed evidence.",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
@@ -1324,7 +1324,7 @@ fn main() {
                 "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
             );
             eprintln!(
-                "  cri-report                                Print current Stage K CRI & security gate report"
+                "  cri-report                                Print current CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

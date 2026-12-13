@@ -45,3 +45,22 @@ fn live_kernel_pair_does_not_attest_cef() {
     let mismatch = run(&["--pid", &pid, "--executable", "missing-image"], 2);
     assert!(mismatch["error"].is_string());
 }
+
+#[test]
+fn cri_requires_live_linux_and_windows_pairs() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rb-cli"))
+        .arg("cri-report")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let matrix = &report["renderer_sandbox_matrix"];
+    assert_eq!(matrix["macos"]["scope"], "LiveCefRenderer");
+    assert_eq!(matrix["macos"]["negative_control_detected"], true);
+    for os in ["linux", "windows"] {
+        assert_eq!(matrix[os]["scope"], "KernelHarnessOnly");
+    }
+    assert_eq!(report["security_gates"]["seatbelt_sandbox_100pct"], false);
+    assert_eq!(report["renderer_sandbox_100pct"], false);
+    assert_eq!(report["report"]["verdict"], "BlockedSecurityGate");
+}

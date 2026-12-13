@@ -8,35 +8,8 @@ pub enum ProofScope {
     LiveCefRenderer,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct PlatformSandboxEvidence {
-    pub scope: ProofScope,
-    pub sandbox_verified: bool,
-    pub negative_control_detected: bool,
-}
-
-impl PlatformSandboxEvidence {
-    fn verified(self) -> bool {
-        self.scope == ProofScope::LiveCefRenderer
-            && self.sandbox_verified
-            && self.negative_control_detected
-    }
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct CrossPlatformRendererSandboxMatrix {
-    pub macos: PlatformSandboxEvidence,
-    pub linux: PlatformSandboxEvidence,
-    pub windows: PlatformSandboxEvidence,
-}
-
-impl CrossPlatformRendererSandboxMatrix {
-    pub fn all_tier1_verified(&self) -> bool {
-        [self.macos, self.linux, self.windows]
-            .into_iter()
-            .all(PlatformSandboxEvidence::verified)
-    }
-}
+mod evidence;
+pub use evidence::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcStatusSandboxFields {
@@ -122,15 +95,21 @@ pub fn parse_proc_status_sandbox_fields(
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxRendererSandboxProof as NativeProof, *};
+pub use linux::*;
+#[cfg(target_os = "linux")]
+pub type NativeProof = LinuxRendererSandboxProof;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{WindowsRendererSandboxProof as NativeProof, *};
+pub use windows::*;
+#[cfg(windows)]
+pub type NativeProof = WindowsRendererSandboxProof;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{MacosKernelProof as NativeProof, *};
+pub use macos::*;
+#[cfg(target_os = "macos")]
+pub type NativeProof = MacosKernelProof;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sample_child<T>(
@@ -209,45 +188,6 @@ mod tests {
                     .verify()
                     .is_err()
             );
-        }
-    }
-
-    #[test]
-    fn every_platform_requires_both_live_controls() {
-        let live = PlatformSandboxEvidence {
-            scope: ProofScope::LiveCefRenderer,
-            sandbox_verified: true,
-            negative_control_detected: true,
-        };
-        let mut matrix = CrossPlatformRendererSandboxMatrix {
-            macos: live,
-            linux: live,
-            windows: live,
-        };
-        assert!(matrix.all_tier1_verified());
-        for incomplete in [
-            PlatformSandboxEvidence {
-                scope: ProofScope::KernelHarnessOnly,
-                ..live
-            },
-            PlatformSandboxEvidence {
-                sandbox_verified: false,
-                ..live
-            },
-            PlatformSandboxEvidence {
-                negative_control_detected: false,
-                ..live
-            },
-        ] {
-            for platform in 0..3 {
-                let entry = |i| if i == platform { incomplete } else { live };
-                matrix = CrossPlatformRendererSandboxMatrix {
-                    macos: entry(0),
-                    linux: entry(1),
-                    windows: entry(2),
-                };
-                assert!(!matrix.all_tier1_verified());
-            }
         }
     }
 }

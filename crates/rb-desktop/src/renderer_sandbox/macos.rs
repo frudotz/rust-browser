@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use super::MacosKernelProof;
+
 use std::ffi::{c_char, c_int, c_void};
 use std::path::Path;
 use std::process::Command;
@@ -7,30 +8,6 @@ use std::time::{Duration, Instant};
 unsafe extern "C" {
     fn sandbox_check(pid: c_int, operation: *const c_char, filter: c_int, ...) -> c_int;
     fn proc_pidpath(pid: c_int, path: *mut c_void, size: u32) -> c_int;
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct MacosKernelProof {
-    pub pid: u32,
-    pub seatbelt_profile_applied: bool,
-    pub network_outbound_denied: bool,
-    pub file_write_data_denied: bool,
-    pub process_fork_denied: bool,
-}
-
-impl MacosKernelProof {
-    pub fn verify(&self) -> Result<(), &'static str> {
-        if !self.seatbelt_profile_applied {
-            return Err("Seatbelt profile inactive");
-        }
-        if !self.network_outbound_denied
-            || !self.file_write_data_denied
-            || !self.process_fork_denied
-        {
-            return Err("Seatbelt default operation checks did not deny");
-        }
-        Ok(())
-    }
 }
 
 fn image(pid: i32) -> Result<Vec<u8>, &'static str> {

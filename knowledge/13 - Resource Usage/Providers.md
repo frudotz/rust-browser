@@ -29,3 +29,9 @@ MCP araç kapsamı T3 orchestration, HTML, GitHub, uygulama bağlayıcıları ve
 
 ## 13.12.2026 · EVREN kullanıcı beyanı
 Bakiye üzerinden günlük toplam **25.000.000 token**'a kadar açık izin. Hesap geneli LLM, OCR, embedding, rerank, Laya, Clef ve tüm modeller dahil. 03:00 TSİ sıfırlama; prefix-cache istem tokenı **%3** ağırlık; **500.000 TPM** burst; **32** eşzamanlı istek. Ücret/1M token model kartına göre girdi, cache, çıktı ve düşünme ayrı; hafta içi 09:00–18:00 TSİ **×2**. Kalan kota ve tutar bilinmiyor. Rol: T3 Gemini birincil, EVREN rutin, Codex kritik kontrol. Claude yasak.
+
+## Phase 0.1 · Yönlendirme kararı
+- **Antigravity / Gemini birincil:** araştırma ve sentez yükü.
+- **Codex kritik inceleme:** bağımsız doğrulama, itiraz ve ölçüm kontrolü.
+- **EVREN rutin kasa senkronu:** vault notları, bağlantı ve frontmatter bakımı.
+- **Kullanılmayan:** Claude Code (haftalık limit dolu, yasak), Copilot, yerel modeller. Sağlayıcı bazında token/ücret telemetrisi hâlâ UNKNOWN. [[Consumption]]

@@ -1,0 +1,442 @@
+{
+  "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "runtime_style": "CEF_RUNTIME_STYLE_ALLOY",
+  "sandbox_enabled": true,
+  "results": {
+    "1": {
+      "median_total_mib": 246.415,
+      "median_browser_mib": 57.314,
+      "median_gpu_mib": 45.032,
+      "median_renderer_mib": 97.942,
+      "median_after_evict_19bg_mib": null,
+      "reps": [
+        {
+          "n_tabs": 1,
+          "before": {
+            "total_mib": 246.572,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 55.861,
+              "gpu": 48.595,
+              "renderer": 97.207,
+              "utility": 44.908,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 3
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 1,
+          "before": {
+            "total_mib": 246.415,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 58.549,
+              "gpu": 45.017,
+              "renderer": 97.957,
+              "utility": 44.893,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 3
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 1,
+          "before": {
+            "total_mib": 245.181,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 57.314,
+              "gpu": 45.032,
+              "renderer": 97.942,
+              "utility": 44.893,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 3
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        }
+      ]
+    },
+    "5": {
+      "median_total_mib": 511.249,
+      "median_browser_mib": 62.814,
+      "median_gpu_mib": 157.861,
+      "median_renderer_mib": 244.447,
+      "median_after_evict_19bg_mib": null,
+      "reps": [
+        {
+          "n_tabs": 5,
+          "before": {
+            "total_mib": 525.671,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 62.908,
+              "gpu": 170.548,
+              "renderer": 244.01,
+              "utility": 48.206,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 7
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 5,
+          "before": {
+            "total_mib": 509.155,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 62.236,
+              "gpu": 156.283,
+              "renderer": 244.494,
+              "utility": 46.143,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 7
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 5,
+          "before": {
+            "total_mib": 511.249,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 62.814,
+              "gpu": 157.861,
+              "renderer": 244.447,
+              "utility": 46.127,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 7
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        }
+      ]
+    },
+    "10": {
+      "median_total_mib": 779.741,
+      "median_browser_mib": 75.455,
+      "median_gpu_mib": 221.736,
+      "median_renderer_mib": 435.376,
+      "median_after_evict_19bg_mib": null,
+      "reps": [
+        {
+          "n_tabs": 10,
+          "before": {
+            "total_mib": 801.913,
+            "proc_count": 16,
+            "by_role_mib": {
+              "browser": 75.455,
+              "gpu": 243.033,
+              "renderer": 435.376,
+              "utility": 48.049,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 12,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 12
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 10,
+          "before": {
+            "total_mib": 772.725,
+            "proc_count": 16,
+            "by_role_mib": {
+              "browser": 73.127,
+              "gpu": 215.361,
+              "renderer": 436.314,
+              "utility": 47.924,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 12,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 12
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 10,
+          "before": {
+            "total_mib": 779.741,
+            "proc_count": 16,
+            "by_role_mib": {
+              "browser": 76.424,
+              "gpu": 221.736,
+              "renderer": 433.845,
+              "utility": 47.737,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 12,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 12
+            }
+          },
+          "after_evict": null,
+          "evicted": false,
+          "stderr_notes": []
+        }
+      ]
+    },
+    "20": {
+      "median_total_mib": 1300.223,
+      "median_browser_mib": 90.424,
+      "median_gpu_mib": 341.486,
+      "median_renderer_mib": 810.53,
+      "median_after_evict_19bg_mib": 1302.864,
+      "reps": [
+        {
+          "n_tabs": 20,
+          "before": {
+            "total_mib": 1316.458,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 90.424,
+              "gpu": 365.283,
+              "renderer": 809.718,
+              "utility": 51.034,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "after_evict": {
+            "total_mib": 1302.864,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 90.299,
+              "gpu": 349.455,
+              "renderer": 812.14,
+              "utility": 50.971,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "evicted": true,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 20,
+          "before": {
+            "total_mib": 1300.223,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 91.095,
+              "gpu": 341.486,
+              "renderer": 816.874,
+              "utility": 50.768,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "after_evict": {
+            "total_mib": 1303.817,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 90.924,
+              "gpu": 347.751,
+              "renderer": 814.437,
+              "utility": 50.705,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "evicted": true,
+          "stderr_notes": []
+        },
+        {
+          "n_tabs": 20,
+          "before": {
+            "total_mib": 1291.567,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 89.205,
+              "gpu": 340.673,
+              "renderer": 810.53,
+              "utility": 51.159,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "after_evict": {
+            "total_mib": 1293.52,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 89.033,
+              "gpu": 342.486,
+              "renderer": 810.89,
+              "utility": 51.112,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "sandbox_flags": {
+              "no_sandbox_seen": false,
+              "renderer_procs": 22
+            }
+          },
+          "evicted": true,
+          "stderr_notes": []
+        }
+      ]
+    }
+  }
+}

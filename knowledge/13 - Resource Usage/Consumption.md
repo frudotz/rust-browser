@@ -25,3 +25,14 @@ tags: [phase0]
 
 ## Token Efficiency Report
 İş paketleri aynı Codex oturum ailesinde yürütüldü. Sağlayıcı giriş, çıkış, cache, kalan kota, görev bazlı fiyat ve model başarı oranı UNKNOWN. Ücretli API başlatılmadı. Bir fiyat/kalite sıralaması çıkarılamaz. Kaynak taramasında dosya ve sembol seçimi, yerel hesapta Python/Node, kritik sentezde ayrı reviewer uygun iş bölümü sağladı. [P6b](../../poc/api/tokens.json) sentetik tarayıcı akışını ölçer. Bu araştırmanın sağlayıcı token tüketimini ölçmez. [[Providers]]
+
+## Phase 0.1 · Benchmark ve araç zinciri
+Araç zinciri: Rust `1.100.1`, GPUI `0.3.0`, CEF `158.0.7+g8900448+chromium-158.0.8127.108`, Chrome `158.0.8127.108`, Servo `v0.9.0-d3c09dcb1`; Apple M6 / macOS 27.2.1 arm64. Tüm Phase 0.1 verisi [benchmarks/phase01](../../benchmarks/phase01/README.md) altında, yeniden üretilebilir.
+
+|Paket|Yerel kanıt|Tekrar ve eksik|
+|---|---|---|
+|WP1–WP3 yaşam döngüsü|[lifecycle_results.json](../../benchmarks/phase01/lifecycle_results.json), [sustained_dwell.json](../../benchmarks/phase01/sustained_dwell.json)|5 tekrar/hücre; CDP purge Class E'de geçersiz|
+|WP4 GPUI/CEF|[gpui_shell_results.json](../../benchmarks/phase01/gpui_shell_results.json), [cef158_alloy_results.json](../../benchmarks/phase01/cef158_alloy_results.json)|Tek makine; Windows CEF sandbox NOT RUN|
+|WP5 Servo/çift motor|[servo_results.json](../../benchmarks/phase01/servo_results.json), [dual_engine_results.json](../../benchmarks/phase01/dual_engine_results.json)|Servo arm64 sandbox yok; 20 karma sekme|
+
+Sağlayıcı bazında Phase 0.1 token tüketimi, ücret ve kalan kota **UNKNOWN**; yerel CPU/RAM ölçümleri benchmark dosyalarında. [[Providers]] · [[Phase 0.1 Renderer and Lifecycle]] · [[Phase 0.1 Engines and GPUI CEF]] · [[Phase 0.1 Modular Core]]

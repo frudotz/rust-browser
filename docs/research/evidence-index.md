@@ -14,3 +14,6 @@
 
 ## Phase 0 mimari itirazı · 13.12.2026
 [Debloat ve yeniden inşa karar matrisi](debloat-vs-rebuild.md) · [Chrome 159, Brave ve Rust kontrol deneyleri](../../benchmarks/challenge/results.md) · [yöntem](../../benchmarks/challenge/README.md). Chrome 158 bulguları ayrı korunur.
+
+## Phase 0.1 renderer, yaşam döngüsü, GPUI+CEF ve motor deneyleri · 13.12.2026
+[Renderer profili ve yaşam döngüsü](phase01-renderer-and-lifecycle.md) · [GPUI+CEF, Servo ve çift motor maliyeti](phase01-engines-and-gpui-cef.md) · [Ortak modüler Rust çekirdek mimarisi](phase01-modular-core.md) · [Bağımsız mühendislik incelemesi (Codex)](phase01-independent-review.md) · [Phase 0.1 protokolü ve ham veriler](../../benchmarks/phase01/README.md). Phase 0.2 çıkış kapıları açık; üretim geliştirme başlatılmadı.

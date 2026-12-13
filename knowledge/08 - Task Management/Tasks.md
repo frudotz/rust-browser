@@ -36,3 +36,24 @@ F01|CEF / köken ve araç zinciri|motor|L|BLOCKED|iki platform P1 · güvenlik
 F02|UI / F01|UI|L|BLOCKED|P2 · QA
 F03|Servo / sandbox|motor|L|BLOCKED|P3 izole fixture · güvenlik
 F04|geniş laboratuvar / cihazlar|QA|L|BLOCKED|altı referans ve işlev eşliği · reviewer
+
+## Phase 0.1 · Renderer, motor ve modüler çekirdek
+Phase 0.1 araştırma iş paketleri. Ölçüm [benchmarks/phase01](../../benchmarks/phase01/README.md), teknik kaynak docs/research, yürütme kaydı bu kasa. Durum DONE/IN_REVIEW; üretim kodu başlatılmadı.
+
+ID | Kapsam | Sorumlu | Durum | Kanıt · kontrol
+---|---|---|---|---
+P01-WP1|Chrome Memory Saver kaynak ve bekleme analizi|lead|DONE|[[Phase 0.1 Renderer and Lifecycle]] · reviewer
+P01-WP2|Renderer anatomisi ve taban maliyeti|lead|DONE|[[Phase 0.1 Renderer and Lifecycle]] · reviewer
+P01-WP3|E1–E3 ve K1–K2 yaşam döngüsü deneyleri|lead|DONE|[[Phase 0.1 Renderer and Lifecycle]] · reviewer
+P01-WP4|GPUI 0.3.0 kabuk ve CEF 158.0.7 Alloy|lead|DONE|[[Phase 0.1 Engines and GPUI CEF]] · reviewer
+P01-WP5|Servo v0.9.0 ve tek/çift motor kıyası|lead|DONE|[[Phase 0.1 Engines and GPUI CEF]] · reviewer
+P01-WP6|Modüler Rust çekirdek ve crate sınırları|lead|DONE|[[Phase 0.1 Modular Core]] · reviewer
+P01-WP7|Phase 0.2 geçiş kapıları ve yol haritası|lead|DONE|[[Phase 0.1 Modular Core]] · reviewer
+
+## Phase 0.2 · Açık çıkış kapıları
+Bağımsız Codex incelemesi Phase 0.2'ye devam dedi; Phase 1 üretim kodu bu kapılar kapanana kadar başlamaz. Ayrıntı [inceleme](../../docs/research/phase01-independent-review.md).
+- Windows CEF sandbox doğrulaması: `NOT RUN`, yalnız macOS Seatbelt kanıtlandı.
+- Gerçek reklam filtresi A/B: planlandı, henüz koşulmadı.
+- Odak-içi restore p95 ≤500 ms: ölçülmedi (K1 p95 ≈3,0 sn, neden ayrıştırılamıyor).
+- Sıcak havuz doğrulaması: GPUI+CEF tek süreçte 1/3/5 canlı görünüm ve tam kapanış onayı (`22 → 22` renderer, `22 → 22` sorunu) kanıtlanmalı.
+- K2 güvenlik BLOCKER: varsayılan kapalı, şifreli, sır sızdırmayan negatif testler; %50/%70 günlük hedefler hâlâ açık.

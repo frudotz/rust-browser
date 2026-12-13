@@ -1,0 +1,835 @@
+{
+  "timestamp": "2026-12-13T00:28:07.388Z",
+  "reps": 5,
+  "medians": {
+    "E1_freeze_total_save_pct": 0.93,
+    "E1_freeze_renderer_save_pct": 0.08,
+    "E2_purge_total_save_pct": 5.62,
+    "E2_purge_renderer_save_pct": 6.66,
+    "E2_base_total_MiB": 814.76,
+    "E2_after_total_MiB": 769.88,
+    "E3_same_site_total_save_pct": 34.6,
+    "E3_same_site_renderer_save_pct": 46.76,
+    "K1a_protected_total_save_pct": 48.32,
+    "K1a_protected_renderer_save_pct": 56.2,
+    "K1b_all_bg_total_save_pct": 58.26,
+    "K1b_all_bg_renderer_save_pct": 69.67,
+    "K1_base_total_MiB": 817.45,
+    "K1a_after_total_MiB": 423.08,
+    "K1b_after_total_MiB": 341.58,
+    "K1_restore_p50_ms": 2806,
+    "K1_restore_p95_ms": 3042.4,
+    "K2_snapshot_bytes_19tabs": 2672
+  },
+  "freezeRuns": [
+    {
+      "rep": 1,
+      "base": {
+        "totalMiB": 822.463,
+        "procCount": 31,
+        "rendererMiB": 583.911,
+        "rendererCount": 27,
+        "browserMiB": 103.096,
+        "gpuMiB": 111.345,
+        "otherMiB": 24.111
+      },
+      "e1_freeze": {
+        "totalMiB": 813.744,
+        "procCount": 31,
+        "rendererMiB": 583.427,
+        "rendererCount": 27,
+        "browserMiB": 102.283,
+        "gpuMiB": 103.939,
+        "otherMiB": 24.096
+      },
+      "e2_freeze_purge": {
+        "totalMiB": 775.167,
+        "procCount": 31,
+        "rendererMiB": 545.021,
+        "rendererCount": 27,
+        "browserMiB": 102.205,
+        "gpuMiB": 103.939,
+        "otherMiB": 24.002
+      },
+      "e1_total_save_pct": 1.06,
+      "e1_renderer_save_pct": 0.08,
+      "e2_total_save_pct": 5.75,
+      "e2_renderer_save_pct": 6.66,
+      "verification": {
+        "bgTotal": 19,
+        "jsStateKept": 19,
+        "editorCount": 4,
+        "formStateKept": 4,
+        "resumeP50Ms": 0.52,
+        "resumeP95Ms": 1.02
+      }
+    },
+    {
+      "rep": 2,
+      "base": {
+        "totalMiB": 799.306,
+        "procCount": 31,
+        "rendererMiB": 563.895,
+        "rendererCount": 27,
+        "browserMiB": 100.299,
+        "gpuMiB": 110.97,
+        "otherMiB": 24.143
+      },
+      "e1_freeze": {
+        "totalMiB": 791.994,
+        "procCount": 31,
+        "rendererMiB": 563.52,
+        "rendererCount": 27,
+        "browserMiB": 100.252,
+        "gpuMiB": 104.142,
+        "otherMiB": 24.08
+      },
+      "e2_freeze_purge": {
+        "totalMiB": 756.901,
+        "procCount": 31,
+        "rendererMiB": 528.521,
+        "rendererCount": 27,
+        "browserMiB": 100.189,
+        "gpuMiB": 104.142,
+        "otherMiB": 24.049
+      },
+      "e1_total_save_pct": 0.91,
+      "e1_renderer_save_pct": 0.07,
+      "e2_total_save_pct": 5.31,
+      "e2_renderer_save_pct": 6.27,
+      "verification": {
+        "bgTotal": 19,
+        "jsStateKept": 19,
+        "editorCount": 4,
+        "formStateKept": 4,
+        "resumeP50Ms": 0.51,
+        "resumeP95Ms": 0.95
+      }
+    },
+    {
+      "rep": 3,
+      "base": {
+        "totalMiB": 813.556,
+        "procCount": 31,
+        "rendererMiB": 576.316,
+        "rendererCount": 27,
+        "browserMiB": 102.205,
+        "gpuMiB": 111.079,
+        "otherMiB": 23.955
+      },
+      "e1_freeze": {
+        "totalMiB": 805.993,
+        "procCount": 31,
+        "rendererMiB": 575.832,
+        "rendererCount": 27,
+        "browserMiB": 102.236,
+        "gpuMiB": 103.986,
+        "otherMiB": 23.939
+      },
+      "e2_freeze_purge": {
+        "totalMiB": 769.884,
+        "procCount": 31,
+        "rendererMiB": 539.911,
+        "rendererCount": 27,
+        "browserMiB": 102.127,
+        "gpuMiB": 103.986,
+        "otherMiB": 23.861
+      },
+      "e1_total_save_pct": 0.93,
+      "e1_renderer_save_pct": 0.08,
+      "e2_total_save_pct": 5.37,
+      "e2_renderer_save_pct": 6.32,
+      "verification": {
+        "bgTotal": 19,
+        "jsStateKept": 19,
+        "editorCount": 4,
+        "formStateKept": 4,
+        "resumeP50Ms": 0.52,
+        "resumeP95Ms": 0.97
+      }
+    },
+    {
+      "rep": 4,
+      "base": {
+        "totalMiB": 814.759,
+        "procCount": 31,
+        "rendererMiB": 577.489,
+        "rendererCount": 27,
+        "browserMiB": 102.096,
+        "gpuMiB": 111.142,
+        "otherMiB": 24.033
+      },
+      "e1_freeze": {
+        "totalMiB": 807.197,
+        "procCount": 31,
+        "rendererMiB": 577.051,
+        "rendererCount": 27,
+        "browserMiB": 102.08,
+        "gpuMiB": 104.048,
+        "otherMiB": 24.018
+      },
+      "e2_freeze_purge": {
+        "totalMiB": 768.947,
+        "procCount": 31,
+        "rendererMiB": 538.958,
+        "rendererCount": 27,
+        "browserMiB": 102.002,
+        "gpuMiB": 104.048,
+        "otherMiB": 23.939
+      },
+      "e1_total_save_pct": 0.93,
+      "e1_renderer_save_pct": 0.08,
+      "e2_total_save_pct": 5.62,
+      "e2_renderer_save_pct": 6.67,
+      "verification": {
+        "bgTotal": 19,
+        "jsStateKept": 19,
+        "editorCount": 4,
+        "formStateKept": 4,
+        "resumeP50Ms": 0.51,
+        "resumeP95Ms": 0.96
+      }
+    },
+    {
+      "rep": 5,
+      "base": {
+        "totalMiB": 821.4,
+        "procCount": 31,
+        "rendererMiB": 580.692,
+        "rendererCount": 27,
+        "browserMiB": 107.408,
+        "gpuMiB": 109.329,
+        "otherMiB": 23.971
+      },
+      "e1_freeze": {
+        "totalMiB": 815.369,
+        "procCount": 31,
+        "rendererMiB": 580.317,
+        "rendererCount": 27,
+        "browserMiB": 107.346,
+        "gpuMiB": 103.751,
+        "otherMiB": 23.955
+      },
+      "e2_freeze_purge": {
+        "totalMiB": 773.807,
+        "procCount": 31,
+        "rendererMiB": 538.833,
+        "rendererCount": 27,
+        "browserMiB": 107.33,
+        "gpuMiB": 103.72,
+        "otherMiB": 23.924
+      },
+      "e1_total_save_pct": 0.73,
+      "e1_renderer_save_pct": 0.06,
+      "e2_total_save_pct": 5.79,
+      "e2_renderer_save_pct": 7.21,
+      "verification": {
+        "bgTotal": 19,
+        "jsStateKept": 19,
+        "editorCount": 4,
+        "formStateKept": 4,
+        "resumeP50Ms": 0.5,
+        "resumeP95Ms": 1.04
+      }
+    }
+  ],
+  "sameSiteRuns": [
+    {
+      "rep": 1,
+      "default_5sites_20tabs": {
+        "totalMiB": 813.244,
+        "procCount": 31,
+        "rendererMiB": 577.176,
+        "rendererCount": 27,
+        "browserMiB": 101.236,
+        "gpuMiB": 110.782,
+        "otherMiB": 24.049
+      },
+      "process_per_site_5sites_20tabs": {
+        "totalMiB": 530.599,
+        "procCount": 16,
+        "rendererMiB": 307.875,
+        "rendererCount": 12,
+        "browserMiB": 92.392,
+        "gpuMiB": 109.017,
+        "otherMiB": 21.314
+      },
+      "total_save_pct": 34.76,
+      "renderer_save_pct": 46.66
+    },
+    {
+      "rep": 2,
+      "default_5sites_20tabs": {
+        "totalMiB": 814.025,
+        "procCount": 31,
+        "rendererMiB": 577.457,
+        "rendererCount": 27,
+        "browserMiB": 102.674,
+        "gpuMiB": 109.986,
+        "otherMiB": 23.908
+      },
+      "process_per_site_5sites_20tabs": {
+        "totalMiB": 532.396,
+        "procCount": 16,
+        "rendererMiB": 308.531,
+        "rendererCount": 12,
+        "browserMiB": 93.142,
+        "gpuMiB": 109.501,
+        "otherMiB": 21.221
+      },
+      "total_save_pct": 34.6,
+      "renderer_save_pct": 46.57
+    },
+    {
+      "rep": 3,
+      "default_5sites_20tabs": {
+        "totalMiB": 813.728,
+        "procCount": 31,
+        "rendererMiB": 577.113,
+        "rendererCount": 27,
+        "browserMiB": 101.486,
+        "gpuMiB": 111.048,
+        "otherMiB": 24.08
+      },
+      "process_per_site_5sites_20tabs": {
+        "totalMiB": 534.63,
+        "procCount": 16,
+        "rendererMiB": 307.266,
+        "rendererCount": 12,
+        "browserMiB": 96.596,
+        "gpuMiB": 109.439,
+        "otherMiB": 21.33
+      },
+      "total_save_pct": 34.3,
+      "renderer_save_pct": 46.76
+    },
+    {
+      "rep": 4,
+      "default_5sites_20tabs": {
+        "totalMiB": 817.525,
+        "procCount": 31,
+        "rendererMiB": 582.364,
+        "rendererCount": 27,
+        "browserMiB": 101.064,
+        "gpuMiB": 110.157,
+        "otherMiB": 23.939
+      },
+      "process_per_site_5sites_20tabs": {
+        "totalMiB": 533.943,
+        "procCount": 16,
+        "rendererMiB": 307.188,
+        "rendererCount": 12,
+        "browserMiB": 96.861,
+        "gpuMiB": 108.61,
+        "otherMiB": 21.283
+      },
+      "total_save_pct": 34.69,
+      "renderer_save_pct": 47.25
+    },
+    {
+      "rep": 5,
+      "default_5sites_20tabs": {
+        "totalMiB": 812.915,
+        "procCount": 31,
+        "rendererMiB": 576.863,
+        "rendererCount": 27,
+        "browserMiB": 102.189,
+        "gpuMiB": 109.876,
+        "otherMiB": 23.986
+      },
+      "process_per_site_5sites_20tabs": {
+        "totalMiB": 535.208,
+        "procCount": 16,
+        "rendererMiB": 307.063,
+        "rendererCount": 12,
+        "browserMiB": 98.236,
+        "gpuMiB": 108.501,
+        "otherMiB": 21.408
+      },
+      "total_save_pct": 34.16,
+      "renderer_save_pct": 46.77
+    }
+  ],
+  "discardRuns": [
+    {
+      "rep": 1,
+      "base": {
+        "totalMiB": 817.447,
+        "procCount": 31,
+        "rendererMiB": 581.098,
+        "rendererCount": 27,
+        "browserMiB": 101.596,
+        "gpuMiB": 110.782,
+        "otherMiB": 23.971
+      },
+      "k1a_discard_protected": {
+        "totalMiB": 421.116,
+        "procCount": 17,
+        "rendererMiB": 253.486,
+        "rendererCount": 13,
+        "browserMiB": 96.721,
+        "gpuMiB": 49.579,
+        "otherMiB": 21.33
+      },
+      "k1b_discard_all_bg": {
+        "totalMiB": 341.188,
+        "procCount": 13,
+        "rendererMiB": 176.262,
+        "rendererCount": 9,
+        "browserMiB": 95.33,
+        "gpuMiB": 48.954,
+        "otherMiB": 20.643
+      },
+      "k1a_discarded_ok": 15,
+      "k1b_discarded_ok": 19,
+      "k1a_total_save_pct": 48.48,
+      "k1a_renderer_save_pct": 56.38,
+      "k1b_total_save_pct": 58.26,
+      "k1b_renderer_save_pct": 69.67,
+      "snapshotTotalBytes": 2672,
+      "restoreP50Ms": 2936,
+      "restoreP95Ms": 3145.5,
+      "restoreDetails": [
+        {
+          "idx": 1,
+          "arch": "spa",
+          "reloadMs": 2601.9,
+          "snapshotInjectMs": 0.37,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 125
+        },
+        {
+          "idx": 2,
+          "arch": "editor",
+          "reloadMs": 2975.1,
+          "snapshotInjectMs": 1.73,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": false,
+          "k2FormRestored": true,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 3,
+          "arch": "canvas",
+          "reloadMs": 2770.5,
+          "snapshotInjectMs": 0.68,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 4,
+          "arch": "minimal",
+          "reloadMs": 2936,
+          "snapshotInjectMs": 0.74,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 5,
+          "arch": "article",
+          "reloadMs": 3145.5,
+          "snapshotInjectMs": 0.84,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 225
+        }
+      ]
+    },
+    {
+      "rep": 2,
+      "base": {
+        "totalMiB": 818.712,
+        "procCount": 31,
+        "rendererMiB": 580.598,
+        "rendererCount": 27,
+        "browserMiB": 102.627,
+        "gpuMiB": 111.298,
+        "otherMiB": 24.189
+      },
+      "k1a_discard_protected": {
+        "totalMiB": 423.334,
+        "procCount": 17,
+        "rendererMiB": 254.783,
+        "rendererCount": 13,
+        "browserMiB": 96.955,
+        "gpuMiB": 50.111,
+        "otherMiB": 21.486
+      },
+      "k1b_discard_all_bg": {
+        "totalMiB": 341.579,
+        "procCount": 13,
+        "rendererMiB": 175.668,
+        "rendererCount": 9,
+        "browserMiB": 95.564,
+        "gpuMiB": 49.548,
+        "otherMiB": 20.799
+      },
+      "k1a_discarded_ok": 15,
+      "k1b_discarded_ok": 19,
+      "k1a_total_save_pct": 48.29,
+      "k1a_renderer_save_pct": 56.12,
+      "k1b_total_save_pct": 58.28,
+      "k1b_renderer_save_pct": 69.74,
+      "snapshotTotalBytes": 2672,
+      "restoreP50Ms": 2519.3,
+      "restoreP95Ms": 3154.5,
+      "restoreDetails": [
+        {
+          "idx": 1,
+          "arch": "spa",
+          "reloadMs": 2519.3,
+          "snapshotInjectMs": 0.55,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 125
+        },
+        {
+          "idx": 2,
+          "arch": "editor",
+          "reloadMs": 2796.1,
+          "snapshotInjectMs": 1.8,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": false,
+          "k2FormRestored": true,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 3,
+          "arch": "canvas",
+          "reloadMs": 1846.8,
+          "snapshotInjectMs": 0.75,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 4,
+          "arch": "minimal",
+          "reloadMs": 3154.5,
+          "snapshotInjectMs": 0.78,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 5,
+          "arch": "article",
+          "reloadMs": 2444.1,
+          "snapshotInjectMs": 0.85,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 225
+        }
+      ]
+    },
+    {
+      "rep": 3,
+      "base": {
+        "totalMiB": 814.228,
+        "procCount": 31,
+        "rendererMiB": 576.91,
+        "rendererCount": 27,
+        "browserMiB": 102.111,
+        "gpuMiB": 111.267,
+        "otherMiB": 23.939
+      },
+      "k1a_discard_protected": {
+        "totalMiB": 420.819,
+        "procCount": 17,
+        "rendererMiB": 252.673,
+        "rendererCount": 13,
+        "browserMiB": 97.127,
+        "gpuMiB": 49.751,
+        "otherMiB": 21.268
+      },
+      "k1b_discard_all_bg": {
+        "totalMiB": 341.079,
+        "procCount": 13,
+        "rendererMiB": 175.731,
+        "rendererCount": 9,
+        "browserMiB": 95.564,
+        "gpuMiB": 49.173,
+        "otherMiB": 20.611
+      },
+      "k1a_discarded_ok": 15,
+      "k1b_discarded_ok": 19,
+      "k1a_total_save_pct": 48.32,
+      "k1a_renderer_save_pct": 56.2,
+      "k1b_total_save_pct": 58.11,
+      "k1b_renderer_save_pct": 69.54,
+      "snapshotTotalBytes": 2672,
+      "restoreP50Ms": 2678.4,
+      "restoreP95Ms": 2964.3,
+      "restoreDetails": [
+        {
+          "idx": 1,
+          "arch": "spa",
+          "reloadMs": 2678.4,
+          "snapshotInjectMs": 0.81,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 125
+        },
+        {
+          "idx": 2,
+          "arch": "editor",
+          "reloadMs": 2420.8,
+          "snapshotInjectMs": 1.71,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": false,
+          "k2FormRestored": true,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 3,
+          "arch": "canvas",
+          "reloadMs": 2964.3,
+          "snapshotInjectMs": 0.72,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 4,
+          "arch": "minimal",
+          "reloadMs": 2552.8,
+          "snapshotInjectMs": 0.72,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 5,
+          "arch": "article",
+          "reloadMs": 2806.3,
+          "snapshotInjectMs": 0.9,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 225
+        }
+      ]
+    },
+    {
+      "rep": 4,
+      "base": {
+        "totalMiB": 815.681,
+        "procCount": 31,
+        "rendererMiB": 577.145,
+        "rendererCount": 27,
+        "browserMiB": 104.486,
+        "gpuMiB": 110.017,
+        "otherMiB": 24.033
+      },
+      "k1a_discard_protected": {
+        "totalMiB": 423.084,
+        "procCount": 17,
+        "rendererMiB": 253.642,
+        "rendererCount": 13,
+        "browserMiB": 99.596,
+        "gpuMiB": 48.517,
+        "otherMiB": 21.33
+      },
+      "k1b_discard_all_bg": {
+        "totalMiB": 343.454,
+        "procCount": 13,
+        "rendererMiB": 176.668,
+        "rendererCount": 9,
+        "browserMiB": 98.205,
+        "gpuMiB": 47.939,
+        "otherMiB": 20.643
+      },
+      "k1a_discarded_ok": 15,
+      "k1b_discarded_ok": 19,
+      "k1a_total_save_pct": 48.13,
+      "k1a_renderer_save_pct": 56.05,
+      "k1b_total_save_pct": 57.89,
+      "k1b_renderer_save_pct": 69.39,
+      "snapshotTotalBytes": 2672,
+      "restoreP50Ms": 2936.3,
+      "restoreP95Ms": 3042.4,
+      "restoreDetails": [
+        {
+          "idx": 1,
+          "arch": "spa",
+          "reloadMs": 2936.3,
+          "snapshotInjectMs": 0.79,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 125
+        },
+        {
+          "idx": 2,
+          "arch": "editor",
+          "reloadMs": 2956.6,
+          "snapshotInjectMs": 1.65,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": false,
+          "k2FormRestored": true,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 3,
+          "arch": "canvas",
+          "reloadMs": 3042.4,
+          "snapshotInjectMs": 0.31,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 4,
+          "arch": "minimal",
+          "reloadMs": 2811.4,
+          "snapshotInjectMs": 0.76,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 5,
+          "arch": "article",
+          "reloadMs": 2311.5,
+          "snapshotInjectMs": 0.91,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 225
+        }
+      ]
+    },
+    {
+      "rep": 5,
+      "base": {
+        "totalMiB": 854.463,
+        "procCount": 31,
+        "rendererMiB": 602.255,
+        "rendererCount": 27,
+        "browserMiB": 107.299,
+        "gpuMiB": 116.564,
+        "otherMiB": 28.346
+      },
+      "k1a_discard_protected": {
+        "totalMiB": 435.303,
+        "procCount": 17,
+        "rendererMiB": 262.329,
+        "rendererCount": 13,
+        "browserMiB": 99.83,
+        "gpuMiB": 49.767,
+        "otherMiB": 23.377
+      },
+      "k1b_discard_all_bg": {
+        "totalMiB": 349.642,
+        "procCount": 13,
+        "rendererMiB": 181.012,
+        "rendererCount": 9,
+        "browserMiB": 97.705,
+        "gpuMiB": 48.861,
+        "otherMiB": 22.064
+      },
+      "k1a_discarded_ok": 15,
+      "k1b_discarded_ok": 19,
+      "k1a_total_save_pct": 49.06,
+      "k1a_renderer_save_pct": 56.44,
+      "k1b_total_save_pct": 59.08,
+      "k1b_renderer_save_pct": 69.94,
+      "snapshotTotalBytes": 2672,
+      "restoreP50Ms": 2806,
+      "restoreP95Ms": 3019.9,
+      "restoreDetails": [
+        {
+          "idx": 1,
+          "arch": "spa",
+          "reloadMs": 2776.7,
+          "snapshotInjectMs": 0.75,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 125
+        },
+        {
+          "idx": 2,
+          "arch": "editor",
+          "reloadMs": 2860.5,
+          "snapshotInjectMs": 1.7,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": false,
+          "k2FormRestored": true,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 3,
+          "arch": "canvas",
+          "reloadMs": 2806,
+          "snapshotInjectMs": 0.57,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 4,
+          "arch": "minimal",
+          "reloadMs": 2718.8,
+          "snapshotInjectMs": 0.77,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 0
+        },
+        {
+          "idx": 5,
+          "arch": "article",
+          "reloadMs": 3019.9,
+          "snapshotInjectMs": 0.85,
+          "nativeJsMarkerSurvived": false,
+          "nativeFormSurvived": null,
+          "k2FormRestored": null,
+          "nativeScrollY": 0,
+          "k2ScrollY": 225
+        }
+      ]
+    }
+  ]
+}

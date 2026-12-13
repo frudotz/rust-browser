@@ -1,0 +1,98 @@
+{
+  "binary_bytes": 11077296,
+  "binary_mib": 10.56,
+  "median_rusage_mib": 30.876,
+  "median_startup_ms": 45.11,
+  "runs": [
+    {
+      "rep": 1,
+      "ready": "GPUI_READY pid=79838",
+      "startup_ms": 353.36,
+      "rusage_mib": 31.001,
+      "footprint_mib": 31.001,
+      "cpu_ms": 114.05,
+      "top_cats": {
+        "Malloc Small": 12.92,
+        "IOSurface": 3.97,
+        "IOAccelerator (graphics)": 3.94,
+        "__DATA_DIRTY": 1.55,
+        "Owned physical footprint (unmapped)": 1.5,
+        "__DATA": 1.46,
+        "Owned physical footprint (unmapped) (graphics)": 1.12,
+        "Malloc Metadata": 1.06
+      }
+    },
+    {
+      "rep": 2,
+      "ready": "GPUI_READY pid=79854",
+      "startup_ms": 51.9,
+      "rusage_mib": 30.876,
+      "footprint_mib": 30.876,
+      "cpu_ms": 65.95,
+      "top_cats": {
+        "Malloc Small": 12.88,
+        "IOSurface": 3.97,
+        "IOAccelerator (graphics)": 3.94,
+        "__DATA_DIRTY": 1.55,
+        "Owned physical footprint (unmapped)": 1.5,
+        "__DATA": 1.46,
+        "Owned physical footprint (unmapped) (graphics)": 1.12,
+        "Malloc Metadata": 1.05
+      }
+    },
+    {
+      "rep": 3,
+      "ready": "GPUI_READY pid=79868",
+      "startup_ms": 42.96,
+      "rusage_mib": 30.954,
+      "footprint_mib": 30.954,
+      "cpu_ms": 65.5,
+      "top_cats": {
+        "Malloc Small": 12.94,
+        "IOSurface": 3.97,
+        "IOAccelerator (graphics)": 3.94,
+        "__DATA_DIRTY": 1.55,
+        "Owned physical footprint (unmapped)": 1.5,
+        "__DATA": 1.46,
+        "Owned physical footprint (unmapped) (graphics)": 1.12,
+        "Malloc Metadata": 1.03
+      }
+    },
+    {
+      "rep": 4,
+      "ready": "GPUI_READY pid=79872",
+      "startup_ms": 43.33,
+      "rusage_mib": 30.845,
+      "footprint_mib": 30.845,
+      "cpu_ms": 67.64,
+      "top_cats": {
+        "Malloc Small": 12.89,
+        "IOSurface": 3.97,
+        "IOAccelerator (graphics)": 3.94,
+        "__DATA_DIRTY": 1.55,
+        "Owned physical footprint (unmapped)": 1.5,
+        "__DATA": 1.46,
+        "Owned physical footprint (unmapped) (graphics)": 1.12,
+        "Malloc Metadata": 1.03
+      }
+    },
+    {
+      "rep": 5,
+      "ready": "GPUI_READY pid=79887",
+      "startup_ms": 45.11,
+      "rusage_mib": 30.798,
+      "footprint_mib": 30.798,
+      "cpu_ms": 65.59,
+      "top_cats": {
+        "Malloc Small": 12.84,
+        "IOSurface": 3.97,
+        "IOAccelerator (graphics)": 3.94,
+        "__DATA_DIRTY": 1.55,
+        "Owned physical footprint (unmapped)": 1.5,
+        "__DATA": 1.46,
+        "Owned physical footprint (unmapped) (graphics)": 1.12,
+        "Malloc Metadata": 1.05
+      }
+    }
+  ]
+}

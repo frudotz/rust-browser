@@ -28,6 +28,7 @@ graph LR
 - Adaylar ve kanıtlar — [[Engines]] · [[Rust]] · [[Agent]] · [[Upstream]] · [[Sources]]
 - Karar ve risk — [[Architecture]] · [[ADR]] · [[Decisions]] · [[Questions]] · [[Security]] · [[Threats]]
 - Deney — [[Efficiency]] · [[Debloat vs Rebuild]] · [[Results]] · [[Design]]
+- Phase 0.1 — [[Phase 0.1 Renderer and Lifecycle]] · [[Phase 0.1 Engines and GPUI CEF]] · [[Phase 0.1 Modular Core]]
 - Kaynak ve devam — [[Providers]] · [[Consumption]] · [[Checkpoints]]
 
-Sıradaki iş F01 ve F04 için ortam ve lisans kanıtının tamamlanması. [Öncelikler](../../docs/research/performance-backlog.md). Teknik tekil kaynak docs/research, deney verisi benchmarks ve poc, yürütme durumu bu kasa. Kasa dışı göreli bağlantılar için repository kökü erişilebilir olmalı. Topluluk eklentisi gerekmez.
+**Phase 0.2 çıkış kapıları kapanmadan Phase 1 üretim kodu başlamaz:** Windows CEF sandbox, reklam filtresi A/B, restore p95 ≤500 ms, sıcak havuz doğrulaması ([inceleme](../../docs/research/phase01-independent-review.md)). Sıradaki iş F01 ve F04 için ortam ve lisans kanıtının tamamlanması. [Öncelikler](../../docs/research/performance-backlog.md). Teknik tekil kaynak docs/research, deney verisi benchmarks ve poc, yürütme durumu bu kasa. Kasa dışı göreli bağlantılar için repository kökü erişilebilir olmalı. Topluluk eklentisi gerekmez.

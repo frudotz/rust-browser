@@ -1,0 +1,131 @@
+{
+  "purge_ratio_used": 0.0666,
+  "results": {
+    "20": [
+      {
+        "policy": "stock",
+        "avg_mib": 980.68,
+        "save_pct": 0.0,
+        "mispred_rate_pct": 0.0,
+        "short_mispred_10m": 0.0,
+        "evictions": 0.0
+      },
+      {
+        "policy": "chrome_max_2h",
+        "avg_mib": 868.83,
+        "save_pct": 11.41,
+        "mispred_rate_pct": 2.73,
+        "short_mispred_10m": 1.2,
+        "evictions": 18.8
+      },
+      {
+        "policy": "lru_15m",
+        "avg_mib": 599.57,
+        "save_pct": 38.86,
+        "mispred_rate_pct": 10.51,
+        "short_mispred_10m": 12.0,
+        "evictions": 70.2
+      },
+      {
+        "policy": "lru_5m",
+        "avg_mib": 538.15,
+        "save_pct": 45.12,
+        "mispred_rate_pct": 23.95,
+        "short_mispred_10m": 74.0,
+        "evictions": 145.8
+      },
+      {
+        "policy": "predictive_tiered",
+        "avg_mib": 621.61,
+        "save_pct": 36.61,
+        "mispred_rate_pct": 9.49,
+        "short_mispred_10m": 8.4,
+        "evictions": 61.0
+      }
+    ],
+    "50": [
+      {
+        "policy": "stock",
+        "avg_mib": 1999.8,
+        "save_pct": 0.0,
+        "mispred_rate_pct": 0.0,
+        "short_mispred_10m": 0.0,
+        "evictions": 0.0
+      },
+      {
+        "policy": "chrome_max_2h",
+        "avg_mib": 1557.42,
+        "save_pct": 22.12,
+        "mispred_rate_pct": 7.32,
+        "short_mispred_10m": 1.6,
+        "evictions": 57.0
+      },
+      {
+        "policy": "lru_15m",
+        "avg_mib": 969.8,
+        "save_pct": 51.5,
+        "mispred_rate_pct": 27.49,
+        "short_mispred_10m": 57.0,
+        "evictions": 183.8
+      },
+      {
+        "policy": "lru_5m",
+        "avg_mib": 807.29,
+        "save_pct": 59.63,
+        "mispred_rate_pct": 53.42,
+        "short_mispred_10m": 141.8,
+        "evictions": 331.0
+      },
+      {
+        "policy": "predictive_tiered",
+        "avg_mib": 1002.71,
+        "save_pct": 49.86,
+        "mispred_rate_pct": 16.71,
+        "short_mispred_10m": 17.8,
+        "evictions": 119.2
+      }
+    ],
+    "100": [
+      {
+        "policy": "stock",
+        "avg_mib": 3681.2,
+        "save_pct": 0.0,
+        "mispred_rate_pct": 0.0,
+        "short_mispred_10m": 0.0,
+        "evictions": 0.0
+      },
+      {
+        "policy": "chrome_max_2h",
+        "avg_mib": 2521.22,
+        "save_pct": 31.51,
+        "mispred_rate_pct": 10.83,
+        "short_mispred_10m": 2.8,
+        "evictions": 107.8
+      },
+      {
+        "policy": "lru_15m",
+        "avg_mib": 1401.62,
+        "save_pct": 61.92,
+        "mispred_rate_pct": 46.64,
+        "short_mispred_10m": 69.4,
+        "evictions": 331.4
+      },
+      {
+        "policy": "lru_5m",
+        "avg_mib": 1146.17,
+        "save_pct": 68.86,
+        "mispred_rate_pct": 67.76,
+        "short_mispred_10m": 116.0,
+        "evictions": 452.8
+      },
+      {
+        "policy": "predictive_tiered",
+        "avg_mib": 1474.51,
+        "save_pct": 59.94,
+        "mispred_rate_pct": 30.14,
+        "short_mispred_10m": 32.4,
+        "evictions": 228.8
+      }
+    ]
+  }
+}

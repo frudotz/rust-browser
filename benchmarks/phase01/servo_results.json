@@ -1,0 +1,473 @@
+{
+  "timestamp": "2026-12-13T00:58:37Z",
+  "servo_version": "0.9.0-d3c09dcb1",
+  "platform": "aarch64-apple-darwin",
+  "sandbox_check": {
+    "sandbox_supported_arm64": false,
+    "panic_verified": true,
+    "message": "Sandboxing is not supported on Windows, iOS, ARM, RISC-V targets and android. (thread main, at components/servo/servo.rs:1533)"
+  },
+  "headed_single_process": {
+    "minimal": {
+      "median_mib": 325.19,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 324.517,
+            "procs": 1,
+            "cpu_ms": 414.72
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 325.189,
+            "procs": 1,
+            "cpu_ms": 254.77
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 325.314,
+            "procs": 1,
+            "cpu_ms": 257.96
+          }
+        }
+      ]
+    },
+    "article": {
+      "median_mib": 376.06,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 375.58,
+            "procs": 1,
+            "cpu_ms": 299.59
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 376.064,
+            "procs": 1,
+            "cpu_ms": 292.46
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 376.642,
+            "procs": 1,
+            "cpu_ms": 295.41
+          }
+        }
+      ]
+    },
+    "spa": {
+      "median_mib": 424.56,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 424.564,
+            "procs": 1,
+            "cpu_ms": 339.46
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 424.283,
+            "procs": 1,
+            "cpu_ms": 334.46
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 426.205,
+            "procs": 1,
+            "cpu_ms": 358.72
+          }
+        }
+      ]
+    },
+    "editor": {
+      "median_mib": 358.05,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 357.924,
+            "procs": 1,
+            "cpu_ms": 272.37
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 358.049,
+            "procs": 1,
+            "cpu_ms": 268.67
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 358.174,
+            "procs": 1,
+            "cpu_ms": 269.41
+          }
+        }
+      ]
+    },
+    "canvas": {
+      "median_mib": 451.03,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 451.033,
+            "procs": 1,
+            "cpu_ms": 2156.36
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 446.596,
+            "procs": 1,
+            "cpu_ms": 2180.98
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 456.689,
+            "procs": 1,
+            "cpu_ms": 2220.25
+          }
+        }
+      ]
+    }
+  },
+  "headless_single_process": {
+    "minimal": {
+      "median_mib": 123.42,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 95.267,
+            "procs": 1,
+            "cpu_ms": 182.82
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 123.454,
+            "procs": 1,
+            "cpu_ms": 178.98
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 123.423,
+            "procs": 1,
+            "cpu_ms": 176.69
+          }
+        }
+      ]
+    },
+    "article": {
+      "median_mib": 150.34,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 143.986,
+            "procs": 1,
+            "cpu_ms": 211.43
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 150.345,
+            "procs": 1,
+            "cpu_ms": 208.93
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 176.454,
+            "procs": 1,
+            "cpu_ms": 206.46
+          }
+        }
+      ]
+    },
+    "spa": {
+      "median_mib": 195.74,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 195.736,
+            "procs": 1,
+            "cpu_ms": 240.35
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 195.345,
+            "procs": 1,
+            "cpu_ms": 242.46
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 196.33,
+            "procs": 1,
+            "cpu_ms": 242.84
+          }
+        }
+      ]
+    },
+    "editor": {
+      "median_mib": 160.78,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 128.986,
+            "procs": 1,
+            "cpu_ms": 189.42
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 160.783,
+            "procs": 1,
+            "cpu_ms": 190.17
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 161.001,
+            "procs": 1,
+            "cpu_ms": 191.56
+          }
+        }
+      ]
+    },
+    "canvas": {
+      "median_mib": 229.42,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 229.501,
+            "procs": 1,
+            "cpu_ms": 2207.38
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 229.423,
+            "procs": 1,
+            "cpu_ms": 2212.05
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 229.251,
+            "procs": 1,
+            "cpu_ms": 2212.58
+          }
+        }
+      ]
+    }
+  },
+  "headed_multiprocess_unsandboxed": {
+    "article": {
+      "median_mib": 385.5,
+      "median_procs": 2,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 386.362,
+            "procs": 2,
+            "cpu_ms": 289.68
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 385.331,
+            "procs": 2,
+            "cpu_ms": 293.69
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 385.502,
+            "procs": 2,
+            "cpu_ms": 302.13
+          }
+        }
+      ]
+    },
+    "spa": {
+      "median_mib": 439.33,
+      "median_procs": 2,
+      "runs": [
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 439.581,
+            "procs": 2,
+            "cpu_ms": 341.24
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 439.034,
+            "procs": 2,
+            "cpu_ms": 339.08
+          }
+        },
+        {
+          "alive": true,
+          "exit_code": null,
+          "snap": {
+            "total_mib": 439.331,
+            "procs": 2,
+            "cpu_ms": 342.64
+          }
+        }
+      ]
+    }
+  },
+  "webdriver_compat": {
+    "webdriver_ready": true,
+    "archetypes": {
+      "minimal": {
+        "load_ms": 1221.5,
+        "canvasFrames": null,
+        "imgLoaded": [],
+        "ready": true,
+        "doc": "Minimal-0",
+        "archetype": "minimal",
+        "webgl": null,
+        "shadowText": null,
+        "contentEditable": null,
+        "spaRecords": null
+      },
+      "article": {
+        "load_ms": 1238.5,
+        "webgl": null,
+        "archetype": "article",
+        "shadowText": null,
+        "spaRecords": null,
+        "imgLoaded": [
+          true
+        ],
+        "canvasFrames": null,
+        "contentEditable": null,
+        "doc": "Article-0",
+        "ready": true
+      },
+      "spa": {
+        "load_ms": 1252.5,
+        "shadowText": "Shadow ready for SPA-0",
+        "spaRecords": 2500,
+        "archetype": "spa",
+        "contentEditable": null,
+        "canvasFrames": null,
+        "doc": "SPA-0",
+        "imgLoaded": [],
+        "webgl": null,
+        "ready": true
+      },
+      "editor": {
+        "load_ms": 1219.8,
+        "contentEditable": true,
+        "webgl": null,
+        "shadowText": null,
+        "imgLoaded": [],
+        "spaRecords": null,
+        "ready": true,
+        "archetype": "editor",
+        "canvasFrames": null,
+        "doc": "Editor-0"
+      },
+      "canvas": {
+        "load_ms": 1236.7,
+        "contentEditable": null,
+        "imgLoaded": [
+          true,
+          true,
+          true
+        ],
+        "ready": true,
+        "doc": "Canvas-0",
+        "archetype": "canvas",
+        "shadowText": null,
+        "spaRecords": null,
+        "webgl": true,
+        "canvasFrames": 107
+      }
+    }
+  }
+}

@@ -47,8 +47,19 @@ enum Action {
 }
 
 impl Companion {
+    fn click(&mut self, action: &Action, count: usize, cx: &mut Context<Self>) {
+        if matches!(action, Action::Approve(..)) && count != 1 {
+            self.act(&Action::CancelReview, cx);
+            return;
+        }
+        self.act(action, cx);
+    }
+
     fn act(&mut self, action: &Action, cx: &mut Context<Self>) {
-        self.message.clear();
+        // Keep the list stationary when a multi-line notice is visible.
+        if !matches!(action, Action::Review(..)) {
+            self.message.clear();
+        }
         if !matches!(action, Action::Approve(..)) {
             self.approval.clear();
         }
@@ -209,7 +220,9 @@ impl Render for Companion {
                 .bg(rgb(0x24364b))
                 .hover(|s| s.bg(rgb(0x365679)))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.act(&action, cx)))
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.click(&action, event.click_count(), cx)
+                }))
         };
         let row = || div().flex().flex_wrap().gap_1().items_center();
         let kind = app.launch().plan.profile_kind;
@@ -543,6 +556,28 @@ fn native_smoke(cx: &mut Context<Companion>) {
                             }
                             assert_eq!(app.downloads.open(0).unwrap(), "fixture");
                             println!("RB_NATIVE_NAV_DOWNLOAD_OK");
+                        }
+                        5 if app.launch().plan.profile_kind == ProfileKind::Human && !app.safe_mode() => {
+                            // run() always gives native smoke a fresh throwaway profile.
+                            let src = tempfile::tempdir().unwrap();
+                            std::fs::write(src.path().join("manifest.json"),
+                                r#"{"manifest_version":3,"version":"1","name":"Review fixture","permissions":["storage"]}"#).unwrap();
+                            app.stage_extension("fixture", src.path()).unwrap();
+                            let digest = app.extensions()[0].digest.to_owned();
+                            drop(guard);
+                            let review = Action::Review("fixture".into(), digest.clone());
+                            let confirm = Action::Approve("fixture".into(), digest);
+                            let notice = "First line\nSecond line\nThird line";
+                            this.message = notice.into();
+                            this.click(&review, 1, cx);
+                            assert_eq!(this.message, notice);
+                            this.click(&confirm, 2, cx);
+                            this.click(&confirm, 1, cx);
+                            assert_eq!(this.shell.borrow().as_ref().unwrap().extensions()[0].status, "quarantined");
+                            this.click(&review, 1, cx);
+                            this.click(&confirm, 1, cx);
+                            assert_eq!(this.shell.borrow().as_ref().unwrap().extensions()[0].status, "approved");
+                            println!("RB_NATIVE_REVIEW_OK");
                         }
                         _ => {
                             println!("RB_NATIVE_TABS_OK");

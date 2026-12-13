@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rb_cdp::CdpPipeClient;
+use rb_cdp::{CdpLaunchConfig, CdpPipeClient};
 use rb_core::crypto::SecretToken;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind, ProfileManager};
@@ -31,6 +31,8 @@ pub struct AgentWorkflowRequest {
     pub previous_hash: Option<String>,
     #[serde(default)]
     pub cdp_session_id: Option<String>,
+    #[serde(default)]
+    pub cdp_mode: Option<CdpMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +175,7 @@ pub struct AgentWorkflowOrchestrator {
     worker_bin: Option<PathBuf>,
     net_policy: NetworkPolicy,
     policy: WorkflowPolicy,
+    cdp_browser_binary: Option<PathBuf>,
     cdp_profiles: Mutex<HashMap<String, ProfileHandle>>,
     cdp_sessions: Mutex<HashMap<String, CdpPipeClient>>,
 }
@@ -193,12 +196,29 @@ impl AgentWorkflowOrchestrator {
         runtime_root: impl AsRef<std::path::Path>,
         worker_bin: Option<PathBuf>,
     ) -> Result<Self, ProfileError> {
+        Self::new_inner(runtime_root, worker_bin, None)
+    }
+
+    pub fn new_with_cdp_launcher(
+        runtime_root: impl AsRef<std::path::Path>,
+        worker_bin: Option<PathBuf>,
+        cdp_browser_binary: PathBuf,
+    ) -> Result<Self, ProfileError> {
+        Self::new_inner(runtime_root, worker_bin, Some(cdp_browser_binary))
+    }
+
+    fn new_inner(
+        runtime_root: impl AsRef<std::path::Path>,
+        worker_bin: Option<PathBuf>,
+        cdp_browser_binary: Option<PathBuf>,
+    ) -> Result<Self, ProfileError> {
         let ephemeral_profile_root = runtime_root.as_ref().join("ephemeral-workflows");
         Ok(Self {
             profiles: ProfileManager::new(ephemeral_profile_root)?,
             worker_bin,
             net_policy: NetworkPolicy::default(),
             policy: WorkflowPolicy::default(),
+            cdp_browser_binary,
             cdp_profiles: Mutex::new(HashMap::new()),
             cdp_sessions: Mutex::new(HashMap::new()),
         })
@@ -278,6 +298,11 @@ impl AgentWorkflowOrchestrator {
         if cdp_session_id.is_some_and(|id| !Self::valid_cdp_session_id(id)) {
             return Err(AgentWorkflowError::InvalidRequest);
         }
+        if request.cdp_mode == Some(CdpMode::Tier0Only) && cdp_session_id.is_some() {
+            return Err(AgentWorkflowError::InvalidRequest);
+        }
+        let cdp_requested =
+            request.cdp_mode == Some(CdpMode::Pipe) || request.cdp_session_id.is_some();
         let target = self
             .net_policy
             .validate_url_syntax(&request.target_url)
@@ -293,7 +318,7 @@ impl AgentWorkflowOrchestrator {
             allowed: true,
             category: WorkflowAuditCategory::Ok,
         }];
-        let (handle, pending_cdp_session) = if let Some(session_id) = cdp_session_id {
+        let (handle, mut pending_cdp_session) = if let Some(session_id) = cdp_session_id {
             let session = self.cdp_sessions.lock().remove(session_id);
             let reserved = self.cdp_profiles.lock().remove(session_id);
             match (session, reserved) {
@@ -330,6 +355,21 @@ impl AgentWorkflowOrchestrator {
         if profile.handle().verify_directory_identity().is_err() {
             drop(pending_cdp_session);
             return Err(AgentWorkflowError::ProfileFailed);
+        }
+        if cdp_requested && pending_cdp_session.is_none() {
+            let browser_binary = self
+                .cdp_browser_binary
+                .as_ref()
+                .ok_or(AgentWorkflowError::CdpPipeFailed)?;
+            let session = CdpPipeClient::launch(
+                profile.handle().clone(),
+                CdpLaunchConfig {
+                    chrome_binary: browser_binary.clone(),
+                    ..CdpLaunchConfig::default()
+                },
+            )
+            .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
+            pending_cdp_session = Some(session);
         }
         let mut cdp_session = pending_cdp_session;
         let cdp_mode = if let Some(session) = cdp_session.as_mut() {

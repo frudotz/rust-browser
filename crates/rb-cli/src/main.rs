@@ -107,9 +107,16 @@ fn run_ephemeral_local_workflow(
     }
     #[cfg(windows)]
     let _runtime_dir = {
-        let runtime_dir = rb_core::win_ipc::BoundPrivateRuntimeDir::open_or_create(&runtime_path)
+        let runtime_dir =
+            rb_core::win_ipc::BoundPrivateRuntimeDir::open_or_create_with_directory_hook(
+                &runtime_path,
+                |created| {
+                    if created {
+                        _runtime.arm();
+                    }
+                },
+            )
             .map_err(|_| "daemon_initialization_failed")?;
-        _runtime.arm();
         runtime_dir
     };
     #[cfg(not(any(unix, windows)))]

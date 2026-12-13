@@ -43,6 +43,66 @@ fn response(
 }
 
 #[test]
+fn workflow_pipe_mode_requires_capability_and_configured_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = SecretToken::generate().unwrap();
+    let token_text = token.as_str().to_string();
+    let state = DaemonState::new(
+        AuthContext::new(token, [Capability::WorkflowRun]),
+        tmp.path().join("profiles"),
+        Some(tmp.path().join("unused-worker")),
+    )
+    .unwrap();
+    let request = IpcEnvelope {
+        token: token_text,
+        required_capability: Capability::WorkflowRun,
+        request_id: 1,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>pipe requested</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_mode":"pipe"
+        }),
+    };
+    let (response, reason) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+    assert!(!response.ok);
+    assert_eq!(reason, AuditReason::CapabilityDenied);
+
+    let token = SecretToken::generate().unwrap();
+    let token_text = token.as_str().to_string();
+    let state = DaemonState::new_with_cdp_launcher(
+        AuthContext::new(token, [Capability::WorkflowRun, Capability::CdpNavigate]),
+        tmp.path().join("profiles-with-cdp"),
+        Some(tmp.path().join("unused-worker")),
+        tmp.path().join("missing-browser"),
+    )
+    .unwrap();
+    let request = IpcEnvelope {
+        token: token_text,
+        required_capability: Capability::WorkflowRun,
+        request_id: 2,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>pipe requested</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_mode":"pipe"
+        }),
+    };
+    let (response, _) = state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+    assert!(!response.ok);
+    assert_eq!(response.error.as_deref(), Some("cdp_pipe_failed"));
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("ephemeral-workflows"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
 fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() {
     let tmp = tempfile::tempdir().unwrap();
     let token = SecretToken::generate().unwrap();
@@ -161,6 +221,7 @@ fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() 
             profile_path: None,
             previous_hash: None,
             cdp_session_id: None,
+            cdp_mode: None,
         });
     assert!(matches!(
         oversized_request,

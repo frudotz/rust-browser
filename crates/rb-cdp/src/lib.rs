@@ -406,17 +406,19 @@ impl CdpPipeTransport {
             json!({ "url": target_url.as_str() }),
             Some(session_id),
         )?;
-        if navigation["frameId"].as_str() != Some(expected_frame_id) {
+        let (navigation_frame_id, loader_id) = page_navigate_loader_id(&navigation)?;
+        if navigation_frame_id != expected_frame_id {
             return Err(CdpError::Protocol(
                 "Page.navigate committed a different frameId".into(),
             ));
         }
         let committed_frame = self.exchange("Page.getFrameTree", json!({}), Some(session_id))?;
-        if committed_frame["frameTree"]["frame"]["id"].as_str() != Some(expected_frame_id) {
-            return Err(CdpError::Protocol(
-                "committed CDP frameId did not match the main frame".into(),
-            ));
-        }
+        let committed_url = verify_committed_main_frame(
+            &committed_frame["frameTree"]["frame"],
+            expected_frame_id,
+            &loader_id,
+            net_policy,
+        )?;
         let dom = self.exchange(
             "Runtime.evaluate",
             json!({
@@ -436,8 +438,10 @@ impl CdpPipeTransport {
         let final_url = net_policy
             .validate_url_syntax(final_url)
             .map_err(CdpError::NetPolicy)?;
-        if final_url.scheme() != "https" {
-            return Err(CdpError::Protocol("final CDP URL must use HTTPS".into()));
+        if final_url.scheme() != "https" || final_url != committed_url {
+            return Err(CdpError::Protocol(
+                "final CDP URL did not match the committed main frame".into(),
+            ));
         }
         Ok(dom)
     }
@@ -585,6 +589,61 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
 fn is_our_proxy_origin(origin: &str, proxy_port: u16) -> bool {
     origin == format!("http://127.0.0.1:{proxy_port}")
         || origin == format!("127.0.0.1:{proxy_port}")
+}
+
+fn page_navigate_loader_id(result: &Value) -> Result<(String, String), CdpError> {
+    if let Some(error_text) = result.get("errorText") {
+        match error_text.as_str() {
+            Some("") => {}
+            Some(_) => {
+                return Err(CdpError::Protocol(
+                    "Page.navigate returned a navigation error".into(),
+                ));
+            }
+            None => {
+                return Err(CdpError::Protocol(
+                    "Page.navigate returned an invalid errorText".into(),
+                ));
+            }
+        }
+    }
+    let frame_id = result
+        .get("frameId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CdpError::Protocol("Page.navigate omitted frameId".into()))?;
+    let loader_id = result
+        .get("loaderId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CdpError::Protocol("Page.navigate omitted loaderId".into()))?;
+    Ok((frame_id.to_string(), loader_id.to_string()))
+}
+
+fn verify_committed_main_frame(
+    frame: &Value,
+    expected_frame_id: &str,
+    expected_loader_id: &str,
+    net_policy: &NetworkPolicy,
+) -> Result<url::Url, CdpError> {
+    if frame.get("id").and_then(Value::as_str) != Some(expected_frame_id)
+        || frame.get("loaderId").and_then(Value::as_str) != Some(expected_loader_id)
+    {
+        return Err(CdpError::Protocol(
+            "committed CDP frameId or loaderId did not match Page.navigate".into(),
+        ));
+    }
+    let url = frame
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::Protocol("committed main frame omitted URL".into()))?;
+    let url = net_policy.validate_url_syntax(url)?;
+    if url.scheme() != "https" {
+        return Err(CdpError::Protocol(
+            "committed main frame URL must use HTTPS".into(),
+        ));
+    }
+    Ok(url)
 }
 
 const ISOLATED_WORLD_NAME: &str = "rb-evict-isolated";
@@ -840,6 +899,7 @@ impl CdpPipeClient {
     }
 
     /// Fire-and-forget CDP message with guaranteed wire-buffer zeroization after write.
+    #[cfg(not(unix))]
     fn send_no_wait(
         &mut self,
         method: &str,
@@ -1003,7 +1063,18 @@ impl CdpPipeClient {
     }
 
     /// Handle asynchronous CDP events (`Fetch.*`, `Network.webSocket*`, `WebAudio.*`, `Target.*`).
-    fn handle_event(&mut self, msg: &Value) -> Result<(), CdpError> {
+    fn send_event_command(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<u64, CdpError> {
+        self.send_no_wait_until(method, params, session_id, deadline)
+            .map(|(id, _)| id)
+    }
+
+    fn handle_event(&mut self, msg: &Value, deadline: std::time::Instant) -> Result<(), CdpError> {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return Ok(());
         };
@@ -1042,27 +1113,30 @@ impl CdpPipeClient {
                     } else {
                         json!({ "response": "CancelAuth" })
                     };
-                    let _ = self.send_no_wait(
+                    let _ = self.send_event_command(
                         "Fetch.continueWithAuth",
                         json!({ "requestId": req_id, "authChallengeResponse": auth_resp }),
                         session_id,
+                        deadline,
                     );
                 }
             }
             "Fetch.requestPaused" => {
                 if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
                     if self.check_paused_request_allowed(params) {
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Fetch.continueRequest",
                             json!({ "requestId": req_id }),
                             session_id,
+                            deadline,
                         );
                     } else {
                         self.cdp_blocked_requests.fetch_add(1, Ordering::Relaxed);
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Fetch.failRequest",
                             json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
                             session_id,
+                            deadline,
                         );
                     }
                 }
@@ -1164,13 +1238,14 @@ impl CdpPipeClient {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
 
-                    let fetch_id = self.send_no_wait(
+                    let fetch_id = self.send_event_command(
                         "Fetch.enable",
                         json!({
                             "patterns": [{ "urlPattern": "*" }],
                             "handleAuthRequests": true
                         }),
                         Some(child_sid),
+                        deadline,
                     )?;
 
                     if target_type == "iframe" {
@@ -1184,35 +1259,52 @@ impl CdpPipeClient {
                         );
                         self.pending_acks
                             .insert(fetch_id, (child_sid.to_string(), DomainAck::Fetch));
-                        let page_id =
-                            self.send_no_wait("Page.enable", json!({}), Some(child_sid))?;
+                        let page_id = self.send_event_command(
+                            "Page.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(page_id, (child_sid.to_string(), DomainAck::Page));
-                        let net_id =
-                            self.send_no_wait("Network.enable", json!({}), Some(child_sid))?;
+                        let net_id = self.send_event_command(
+                            "Network.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(net_id, (child_sid.to_string(), DomainAck::Network));
-                        let wa_id =
-                            self.send_no_wait("WebAudio.enable", json!({}), Some(child_sid))?;
+                        let wa_id = self.send_event_command(
+                            "WebAudio.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(wa_id, (child_sid.to_string(), DomainAck::WebAudio));
-                        let rt_id =
-                            self.send_no_wait("Runtime.enable", json!({}), Some(child_sid))?;
+                        let rt_id = self.send_event_command(
+                            "Runtime.enable",
+                            json!({}),
+                            Some(child_sid),
+                            deadline,
+                        )?;
                         self.pending_acks
                             .insert(rt_id, (child_sid.to_string(), DomainAck::Runtime));
-                        let preload_id = self.send_no_wait(
+                        let preload_id = self.send_event_command(
                             "Page.addScriptToEvaluateOnNewDocument",
                             json!({
                                 "source": ISOLATED_PRELOAD_LISTENER_JS,
                                 "worldName": ISOLATED_WORLD_NAME
                             }),
                             Some(child_sid),
+                            deadline,
                         )?;
                         self.pending_acks.insert(
                             preload_id,
                             (child_sid.to_string(), DomainAck::IsolatedPreload),
                         );
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Target.setAutoAttach",
                             json!({
                                 "autoAttach": true,
@@ -1220,13 +1312,15 @@ impl CdpPipeClient {
                                 "flatten": true
                             }),
                             Some(child_sid),
+                            deadline,
                         );
                     }
                     if waiting {
-                        let _ = self.send_no_wait(
+                        let _ = self.send_event_command(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
                             Some(child_sid),
+                            deadline,
                         );
                     }
                 }
@@ -1340,7 +1434,7 @@ impl CdpPipeClient {
             if val.get("id").is_some() {
                 self.process_response_ack(&val);
             } else if val.get("method").is_some() {
-                self.handle_event(&val)?;
+                self.handle_event(&val, deadline)?;
             }
         }
     }
@@ -1431,11 +1525,13 @@ impl CdpPipeClient {
             }
         }
 
-        self.call(
+        let result = self.call(
             "Page.navigate",
             json!({ "url": parsed.as_str() }),
             Some(session_id),
-        )
+        )?;
+        page_navigate_loader_id(&result)?;
+        Ok(result)
     }
 
     /// Navigate through the browser-owned policy hooks and verify the committed main frame URL.
@@ -1452,7 +1548,8 @@ impl CdpPipeClient {
             .ok_or_else(|| CdpError::Protocol("missing main CDP frameId".into()))?
             .to_string();
         let navigation = self.safe_navigate(&session_id, raw_url)?;
-        if navigation["frameId"].as_str() != Some(expected_frame_id.as_str()) {
+        let (navigation_frame_id, loader_id) = page_navigate_loader_id(&navigation)?;
+        if navigation_frame_id != expected_frame_id {
             return Err(CdpError::Protocol(
                 "Page.navigate committed a different frameId".into(),
             ));
@@ -1463,11 +1560,12 @@ impl CdpPipeClient {
             ));
         }
         let committed_tree = self.call("Page.getFrameTree", json!({}), Some(&session_id))?;
-        if committed_tree["frameTree"]["frame"]["id"].as_str() != Some(expected_frame_id.as_str()) {
-            return Err(CdpError::Protocol(
-                "committed CDP frameId did not match the main frame".into(),
-            ));
-        }
+        let committed_url = verify_committed_main_frame(
+            &committed_tree["frameTree"]["frame"],
+            &expected_frame_id,
+            &loader_id,
+            &self.net_policy,
+        )?;
         let evaluated = self.call(
             "Runtime.evaluate",
             json!({
@@ -1486,8 +1584,10 @@ impl CdpPipeClient {
             .as_str()
             .ok_or_else(|| CdpError::Protocol("missing final document URL".into()))?;
         let final_url = self.net_policy.validate_url_syntax(final_url)?;
-        if final_url.scheme() != "https" {
-            return Err(CdpError::Protocol("final URL must use HTTPS".into()));
+        if final_url.scheme() != "https" || final_url != committed_url {
+            return Err(CdpError::Protocol(
+                "final URL did not match the committed main frame".into(),
+            ));
         }
         Ok(final_url.to_string())
     }
@@ -1885,6 +1985,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let responder = std::thread::spawn(move || {
             let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut frame_tree_calls = 0;
             loop {
                 let mut request = Vec::new();
                 if reader.read_until(0, &mut request).unwrap() == 0 {
@@ -1897,10 +1998,22 @@ mod tests {
                         "targetInfos": [{ "type": "page", "targetId": "page" }]
                     }),
                     "Target.attachToTarget" => json!({"sessionId":"session"}),
-                    "Page.getFrameTree" => json!({
-                        "frameTree":{"frame":{"id":"main-frame"}}
+                    "Page.getFrameTree" => {
+                        frame_tree_calls += 1;
+                        if frame_tree_calls == 1 {
+                            json!({"frameTree":{"frame":{"id":"main-frame"}}})
+                        } else {
+                            json!({"frameTree":{"frame":{
+                                "id":"main-frame",
+                                "loaderId":"new-loader",
+                                "url":"https://example.com/"
+                            }}})
+                        }
+                    }
+                    "Page.navigate" => json!({
+                        "frameId":"main-frame",
+                        "loaderId":"new-loader"
                     }),
-                    "Page.navigate" => json!({"frameId":"main-frame"}),
                     "Runtime.evaluate" => json!({
                         "result":{"type":"string","value":"file:///etc/passwd"}
                     }),
@@ -1916,6 +2029,33 @@ mod tests {
         ));
         drop(transport);
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn page_navigate_error_text_is_rejected() {
+        let result = page_navigate_loader_id(&json!({
+            "frameId":"main-frame",
+            "loaderId":"new-loader",
+            "errorText":"net::ERR_CONNECTION_REFUSED"
+        }));
+        assert!(
+            matches!(result, Err(CdpError::Protocol(message)) if message.contains("navigation error"))
+        );
+    }
+
+    #[test]
+    fn stale_main_frame_with_different_loader_id_is_rejected() {
+        let result = verify_committed_main_frame(
+            &json!({
+                "id":"main-frame",
+                "loaderId":"previous-loader",
+                "url":"https://previous.example/"
+            }),
+            "main-frame",
+            "new-loader",
+            &NetworkPolicy::default(),
+        );
+        assert!(matches!(result, Err(CdpError::Protocol(message)) if message.contains("loaderId")));
     }
 
     #[cfg(unix)]

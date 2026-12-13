@@ -126,14 +126,38 @@ impl DaemonState {
         profile_root: impl AsRef<Path>,
         worker_bin: Option<PathBuf>,
     ) -> Result<Self, rb_core::profile::ProfileError> {
+        Self::new_inner(auth, profile_root, worker_bin, None)
+    }
+
+    pub fn new_with_cdp_launcher(
+        auth: AuthContext,
+        profile_root: impl AsRef<Path>,
+        worker_bin: Option<PathBuf>,
+        cdp_browser_binary: PathBuf,
+    ) -> Result<Self, rb_core::profile::ProfileError> {
+        Self::new_inner(auth, profile_root, worker_bin, Some(cdp_browser_binary))
+    }
+
+    fn new_inner(
+        auth: AuthContext,
+        profile_root: impl AsRef<Path>,
+        worker_bin: Option<PathBuf>,
+        cdp_browser_binary: Option<PathBuf>,
+    ) -> Result<Self, rb_core::profile::ProfileError> {
         let profile_root = profile_root.as_ref();
+        let workflow_root = profile_root.parent().unwrap_or(profile_root);
+        let workflow = match cdp_browser_binary {
+            Some(binary) => workflow::AgentWorkflowOrchestrator::new_with_cdp_launcher(
+                workflow_root,
+                worker_bin.clone(),
+                binary,
+            )?,
+            None => workflow::AgentWorkflowOrchestrator::new(workflow_root, worker_bin.clone())?,
+        };
         Ok(Self {
             auth,
             profiles: ProfileManager::new(profile_root)?,
-            workflow: workflow::AgentWorkflowOrchestrator::new(
-                profile_root.parent().unwrap_or(profile_root),
-                worker_bin.clone(),
-            )?,
+            workflow,
             governor: ResourceGovernor::new(GovernorConfig::default()),
             net_policy: NetworkPolicy::default(),
             auth_policy: ExternalAuthPolicy::default(),
@@ -393,7 +417,8 @@ impl DaemonState {
                                 "invalid workflow request".into(),
                             )
                         })?;
-                    if req.cdp_session_id.is_some()
+                    if (req.cdp_session_id.is_some()
+                        || req.cdp_mode == Some(workflow::CdpMode::Pipe))
                         && !self.auth.has_capability(Capability::CdpNavigate)
                     {
                         return Err((AuditReason::CapabilityDenied, "capability_denied".into()));
@@ -888,6 +913,117 @@ pub struct DaemonClient {
     next_id: u64,
 }
 
+#[cfg(unix)]
+fn connect_unix_socket_until(
+    socket_path: &Path,
+    deadline: Instant,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    let status_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if fd_flags < 0
+        || status_flags < 0
+        || unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+        || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path_bytes = socket_path.as_os_str().as_bytes();
+    let path_capacity = address.sun_path.len();
+    if path_bytes.is_empty() || path_bytes.len() >= path_capacity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unix socket path is empty or too long",
+        ));
+    }
+    for (destination, source) in address.sun_path.iter_mut().zip(path_bytes) {
+        *destination = *source as libc::c_char;
+    }
+    address.sun_path[path_bytes.len()] = 0;
+    let address_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    let result = unsafe {
+        libc::connect(
+            raw_fd,
+            (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            address_len,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) | Some(libc::EALREADY)
+        ) {
+            return Err(error);
+        }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Unix socket connect deadline exceeded",
+                ));
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut descriptor = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+            if ready == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Unix socket connect deadline exceeded",
+                ));
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            let mut socket_error: libc::c_int = 0;
+            let mut socket_error_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let status = unsafe {
+                libc::getsockopt(
+                    raw_fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut socket_error as *mut libc::c_int).cast(),
+                    &mut socket_error_len,
+                )
+            };
+            if status != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if socket_error != 0 {
+                return Err(std::io::Error::from_raw_os_error(socket_error));
+            }
+            break;
+        }
+    }
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::os::unix::net::UnixStream::from(fd))
+}
+
 #[cfg(any(unix, windows))]
 impl Drop for DaemonClient {
     fn drop(&mut self) {
@@ -899,7 +1035,7 @@ impl Drop for DaemonClient {
 impl DaemonClient {
     #[cfg(unix)]
     pub fn connect(socket_path: &Path, token: impl Into<String>) -> Result<Self, IpcError> {
-        let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+        let stream = connect_unix_socket_until(socket_path, Instant::now() + SOCKET_IO_TIMEOUT)?;
         stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
         let _ = verify_peer_uid(&stream)?;
@@ -974,5 +1110,20 @@ impl DaemonClient {
             });
         }
         Ok(resp)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod daemon_connect_tests {
+    use super::*;
+
+    #[test]
+    fn unix_client_connect_fails_promptly_for_missing_socket() {
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = runtime.path().join("missing.sock");
+        let started = Instant::now();
+        let result = DaemonClient::connect(&socket, "test-token");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

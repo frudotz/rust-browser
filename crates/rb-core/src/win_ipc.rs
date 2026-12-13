@@ -111,6 +111,7 @@ const OBJ_DONT_REPARSE: Dword = 0x0000_1000;
 const FILE_OPEN: Dword = 1;
 const FILE_CREATE: Dword = 2;
 const FILE_OPEN_IF: Dword = 3;
+const FILE_CREATED_INFORMATION: usize = 2;
 const FILE_DIRECTORY_FILE: Dword = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: Dword = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: Dword = 0x0000_0040;
@@ -562,6 +563,29 @@ fn nt_create_entry_relative_wide(
     create_options: Dword,
     sd_ptr: *mut c_void,
 ) -> Result<OwnedHandle, NtStatus> {
+    nt_create_entry_relative_wide_with_information(
+        root_dir,
+        child_wide_null,
+        desired_access,
+        file_attributes,
+        share_access,
+        create_disposition,
+        create_options,
+        sd_ptr,
+    )
+    .map(|(handle, _)| handle)
+}
+
+fn nt_create_entry_relative_wide_with_information(
+    root_dir: Handle,
+    child_wide_null: &mut [u16],
+    desired_access: Dword,
+    file_attributes: Dword,
+    share_access: Dword,
+    create_disposition: Dword,
+    create_options: Dword,
+    sd_ptr: *mut c_void,
+) -> Result<(OwnedHandle, usize), NtStatus> {
     let byte_len = (child_wide_null.len() - 1) * std::mem::size_of::<u16>();
     let max_byte_len = child_wide_null.len() * std::mem::size_of::<u16>();
     let mut ustr = UnicodeString {
@@ -601,7 +625,9 @@ fn nt_create_entry_relative_wide(
     if status < 0 {
         return Err(status);
     }
-    OwnedHandle::new(raw).map_err(|_| -1i32)
+    OwnedHandle::new(raw)
+        .map(|handle| (handle, iosb.information))
+        .map_err(|_| -1i32)
 }
 
 fn nt_create_file_relative(
@@ -685,7 +711,10 @@ fn verify_local_root_handle(handle: Handle) -> Result<(), IpcError> {
 /// handle-relative `NtCreateFile(RootDirectory, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)` (zero
 /// full-pathname re-resolution) and open/create the leaf directory with `ProtectedSecurityDescriptor`
 /// and without `FILE_SHARE_DELETE`.
-fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHandle), IpcError> {
+fn open_or_create_pinned_dir_no_reparse_with_hook(
+    dir: &Path,
+    on_leaf_ready: impl FnOnce(bool),
+) -> Result<(PathBuf, OwnedHandle), IpcError> {
     let abs = std::path::absolute(dir)?;
     let mut drive_letter: Option<char> = None;
     let mut segments: Vec<Vec<u16>> = Vec::new();
@@ -766,6 +795,8 @@ fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHan
                 ))
             }
         })?;
+        let created = create_information == FILE_CREATED_INFORMATION;
+        on_leaf_ready(created);
         let mut info = ByHandleFileInformation::default();
         if unsafe { GetFileInformationByHandle(next.raw(), &mut info) } == 0 {
             return Err(IpcError::Io(io::Error::last_os_error()));
@@ -783,7 +814,7 @@ fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHan
     // Create or open the leaf runtime directory atomically relative to the verified parent handle
     // with `OBJ_DONT_REPARSE`, `ProtectedSecurityDescriptor`, and WITHOUT `FILE_SHARE_DELETE`!
     let mut sd = ProtectedSecurityDescriptor::current_user_only()?;
-    let pinned_dir = nt_create_entry_relative_wide(
+    let (pinned_dir, create_information) = nt_create_entry_relative_wide_with_information(
         cur_dir.raw(),
         &mut segments[last_idx],
         FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -1159,7 +1190,17 @@ impl BoundPrivateRuntimeDir {
     /// without `FILE_SHARE_DELETE` (MS-FSA §2.1.5.1.2.2), and acquire an exclusive
     /// directory-relative `daemon.lock` lease (`IpcError::AlreadyRunning` if held).
     pub fn open_or_create(dir: &Path) -> Result<Self, IpcError> {
-        let (abs, pinned_dir) = open_or_create_pinned_dir_no_reparse(dir)?;
+        Self::open_or_create_with_directory_hook(dir, |_| {})
+    }
+
+    /// Invoke `on_directory_ready` immediately after the leaf is created/opened, before further
+    /// verification and lease acquisition. The boolean indicates whether this call created it.
+    pub fn open_or_create_with_directory_hook(
+        dir: &Path,
+        on_directory_ready: impl FnOnce(bool),
+    ) -> Result<Self, IpcError> {
+        let (abs, pinned_dir) =
+            open_or_create_pinned_dir_no_reparse_with_hook(dir, on_directory_ready)?;
 
         // Acquire exclusive directory-relative `daemon.lock` lease via `NtCreateFile(RootDirectory)`.
         let mut lock_sd = ProtectedSecurityDescriptor::current_user_only()?;
@@ -1873,13 +1914,24 @@ mod tests {
     fn runtime_dir_pins_directory_enforces_exclusive_lease_and_verifies_token_dacl() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime_path = tmp.path().join("rt-locked");
-        let bound_rt = BoundPrivateRuntimeDir::open_or_create(&runtime_path).unwrap();
+        let mut created = None;
+        let bound_rt = BoundPrivateRuntimeDir::open_or_create_with_directory_hook(
+            &runtime_path,
+            |was_created| created = Some(was_created),
+        )
+        .unwrap();
+        assert_eq!(created, Some(true));
 
         // Duplicate runtime directory open MUST fail with AlreadyRunning (M7).
+        let mut existing = None;
         assert!(matches!(
-            BoundPrivateRuntimeDir::open_or_create(&runtime_path),
+            BoundPrivateRuntimeDir::open_or_create_with_directory_hook(
+                &runtime_path,
+                |was_created| existing = Some(was_created)
+            ),
             Err(IpcError::AlreadyRunning)
         ));
+        assert_eq!(existing, Some(false));
 
         // Renaming the pinned runtime directory while held MUST fail (M3).
         let renamed = tmp.path().join("rt-hijacked");

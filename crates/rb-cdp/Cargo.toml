@@ -1,0 +1,17 @@
+[package]
+name = "rb-cdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Private --remote-debugging-pipe (FD 3/4) Chromium CDP adapter with strict profile & SSRF enforcement"
+
+[dependencies]
+libc.workspace = true
+rb-core.workspace = true
+rb-governor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

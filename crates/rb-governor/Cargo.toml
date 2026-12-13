@@ -1,0 +1,12 @@
+[package]
+name = "rb-governor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Memory-aware Resource Governor with live eviction re-check and protected-tab backpressure"
+
+[dependencies]
+libc.workspace = true
+rb-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

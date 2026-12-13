@@ -1,0 +1,37 @@
+name: Chromium & CEF Security Gap Watch
+
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cef-watch
+  cancel-in-progress: true
+
+jobs:
+  check-engine-gap:
+    name: Compare pins.json against Chrome Stable
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Query Chrome Stable version & report gap
+        run: |
+          python3 - <<'EOF'
+          import json, urllib.request
+          pins = json.load(open("pins.json"))
+          pinned_chr = pins["chromium_cef_version"]
+          pinned_major = int(pinned_chr.split(".")[0])
+          for plat in ("mac_arm64", "win64"):
+              url = f"https://versionhistory.googleapis.com/v1/chrome/platforms/{plat}/channels/stable/versions?pageSize=1"
+              with urllib.request.urlopen(url, timeout=15) as r:
+                  ver = json.loads(r.read())["versions"][0]["version"]
+              major = int(ver.split(".")[0])
+              gap = major - pinned_major
+              print(f"[{plat}] Chrome Stable={ver} | Pinned CEF Chromium={pinned_chr} | Milestone Gap={gap}")
+          EOF

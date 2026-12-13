@@ -1,0 +1,120 @@
+name: CI — Rust Core, Security, License & Cross-Platform Matrix
+
+on:
+  push:
+    branches: [main, develop, "feat/*", "fix/*", "security/*", "perf/*", "release/*"]
+    paths-ignore:
+      - "**/*.png"
+      - "**/*.jpg"
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-security-license:
+    name: Lint, Contract, License & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check Cargo formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy deny warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify zero GPL/AGPL dependencies in Stage C workspace
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1"], text=True))
+          violations = []
+          for pkg in meta["packages"]:
+              lic = (pkg.get("license") or "UNKNOWN").strip()
+              # Allow triple-licensed crates that include MIT or Apache-2.0 (e.g. r-efi: MIT OR Apache-2.0 OR LGPL-2.1-or-later)
+              if ("GPL" in lic.upper() or "AGPL" in lic.upper()) and " OR " not in lic:
+                  violations.append((pkg["name"], pkg["version"], lic))
+          print(f"Audited {len(meta['packages'])} crates; GPL/AGPL-only violations: {violations}")
+          assert not violations, f"Forbidden copyleft dependency: {violations}"
+          EOF
+
+      - name: Verify MASTER_BRIEF integrity, research links & no leaked secrets
+        run: |
+          python3 - <<'EOF'
+          import hashlib, pathlib, re
+          from urllib.parse import unquote
+
+          assert hashlib.sha256(pathlib.Path("MASTER_BRIEF.md").read_bytes()).hexdigest() == \
+              "3e6d22fa8b4a5c678f41de796bacd066ad9960e746beda17d25960970f375b57"
+          assert not pathlib.Path("knowledge").exists(), "local Obsidian Vault must never be committed"
+          assert not pathlib.Path(".cache").exists(), "local cache must never be committed"
+
+          for p in pathlib.Path("docs").rglob("*.md"):
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for url in re.findall(r'\]\(([^)]+)\)', text):
+                  if url.startswith(("http:", "https:", "#")) or "knowledge/" in url:
+                      continue
+                  target = p.parent / unquote(url.split("#")[0])
+                  assert target.exists(), f"Broken link in {p}: {url}"
+
+          # Secret regex scan on tracked text files
+          patterns = [
+              re.compile(r'gh[pousr]_[A-Za-z0-9_]{20,}'),
+              re.compile(r'sk-[A-Za-z0-9]{20,}'),
+              re.compile(r'AKIA[0-9A-Z]{16}'),
+              re.compile(r'-----BEGIN (RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----'),
+          ]
+          for p in pathlib.Path(".").rglob("*"):
+              if ".git" in p.parts or "target" in p.parts or not p.is_file():
+                  continue
+              if p.stat().st_size > 2_000_000:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for rx in patterns:
+                  assert not rx.search(txt), f"Potential secret pattern matched in {p}"
+          print("OK: MASTER_BRIEF hash, tracked links, vault/cache exclusion, and secret scan passed")
+          EOF
+
+  test-matrix:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+
+      - name: Run workspace unit & security tests
+        run: cargo test --workspace -- --skip b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form

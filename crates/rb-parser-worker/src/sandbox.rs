@@ -122,9 +122,13 @@ pub fn run_sandboxed_parse(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| SandboxError::Launch(e.to_string()))?;
+    let child = {
+        // Participate in the workspace-wide FD creation / spawn lock so concurrent spawns
+        // inside the same process (e.g. `rb-cdp` pipe creation) cannot leak private FDs.
+        let _spawn_guard = rb_core::acquire_spawn_fd_lock();
+        cmd.spawn()
+            .map_err(|e| SandboxError::Launch(e.to_string()))?
+    };
     let mut guard = ChildGuard::new(child);
 
     let payload = serde_json::to_vec(req).map_err(|e| SandboxError::Launch(e.to_string()))?;

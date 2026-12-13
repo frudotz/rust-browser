@@ -7,7 +7,6 @@ description = "Private --remote-debugging-pipe (FD 3/4) Chromium CDP adapter wit
 
 [dependencies]
 libc.workspace = true
-parking_lot.workspace = true
 rb-core.workspace = true
 rb-governor.workspace = true
 serde.workspace = true

@@ -444,7 +444,6 @@ name = "rb-cdp"
 version = "0.1.0-alpha.1"
 dependencies = [
  "libc",
- "parking_lot",
  "rb-core",
  "rb-governor",
  "serde",

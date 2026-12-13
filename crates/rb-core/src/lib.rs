@@ -47,3 +47,19 @@ pub struct SecurityInvariants {
     /// Production remote debugging TCP port must remain DISABLED.
     pub remote_debugging_tcp_port_enabled: bool,
 }
+
+/// Process-wide mutex serializing non-atomic pipe/FD creation (`pipe()` + `FD_CLOEXEC`)
+/// with subprocess spawning across all workspace crates on Unix platforms without `pipe2`.
+static SPAWN_FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the workspace-wide FD creation / subprocess spawn serialization lock.
+///
+/// Must be held around any non-atomic `pipe()` + `FD_CLOEXEC` sequence and around every
+/// `std::process::Command::spawn()` call in the workspace so concurrent spawns across crates
+/// (e.g. `rb-cdp` and `rb-parser-worker` inside `rb-agent-daemon`) cannot inherit private
+/// descriptors before `FD_CLOEXEC` is applied.
+pub fn acquire_spawn_fd_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN_FD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

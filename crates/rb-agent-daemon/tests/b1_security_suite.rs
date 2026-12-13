@@ -75,10 +75,18 @@ fn b1_parser_worker_seatbelt_permission_denied_against_live_tcp_and_fs() {
     let live_port = live_tcp.local_addr().unwrap().port();
     let port_str = live_port.to_string();
 
-    let out = build_sandboxed_command(&bin, &["--self-test-sandbox-escape", &port_str])
-        .expect("build Seatbelt command")
-        .output()
-        .expect("run sandbox-exec self-test");
+    let mut probe_cmd = build_sandboxed_command(&bin, &["--self-test-sandbox-escape", &port_str])
+        .expect("build Seatbelt command");
+    probe_cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let probe_child = {
+        let _spawn_guard = rb_core::acquire_spawn_fd_lock();
+        probe_cmd.spawn().expect("spawn sandbox-exec self-test")
+    };
+    let out = probe_child
+        .wait_with_output()
+        .expect("wait for sandbox-exec self-test");
     assert!(
         out.status.success(),
         "sandbox escape self-test failed (exit={:?}): stdout={} stderr={}",

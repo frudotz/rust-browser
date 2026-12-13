@@ -108,9 +108,6 @@ fn set_cloexec_checked(fd: libc::c_int) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-#[cfg(unix)]
-static SPAWN_FD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 #[cfg(target_os = "linux")]
 fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
     let mut fds = [0 as libc::c_int; 2];
@@ -125,7 +122,7 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
-    // Caller holds `SPAWN_FD_LOCK` so no concurrent spawn can inherit FDs before CLOEXEC is set.
+    // Caller holds `rb_core::acquire_spawn_fd_lock()` so no concurrent workspace spawn can inherit FDs before CLOEXEC is set.
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` is a valid 2-element array; immediately wrapped in `OwnedFd`.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -154,9 +151,9 @@ impl CdpPipeClient {
             )));
         }
 
-        // Serialize pipe creation + CLOEXEC + spawn on non-Linux Unix (macOS) to eliminate
-        // descriptor inheritance races across concurrent launches (Codex PR #1 #1).
-        let _spawn_guard = SPAWN_FD_LOCK.lock();
+        // Serialize pipe creation + CLOEXEC + spawn across ALL workspace crates on Unix
+        // (including `rb-parser-worker`) to eliminate descriptor inheritance races.
+        let _spawn_guard = rb_core::acquire_spawn_fd_lock();
         let (p2c_r, p2c_w) = make_cloexec_pipe()?;
         let (c2p_r, c2p_w) = make_cloexec_pipe()?;
 

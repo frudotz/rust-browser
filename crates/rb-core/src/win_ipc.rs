@@ -117,10 +117,15 @@ const FILE_NON_DIRECTORY_FILE: Dword = 0x0000_0040;
 const FILE_DELETE_ON_CLOSE: Dword = 0x0000_1000;
 const FILE_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 
+const FILE_FS_DEVICE_INFORMATION: Dword = 4;
+const FILE_DEVICE_DISK: Dword = 0x0000_0007;
+const FILE_DEVICE_DISK_FILE_SYSTEM: Dword = 0x0000_0008;
+const FILE_REMOTE_DEVICE: Dword = 0x0000_0010;
+
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as NtStatus;
 const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as NtStatus;
 const STATUS_DELETE_PENDING: NtStatus = 0xC000_0056u32 as NtStatus;
-const STATUS_REPARSE_POINT_ENCOUNTERED: NtStatus = 0xC000_0275u32 as NtStatus;
+const STATUS_REPARSE_POINT_ENCOUNTERED: NtStatus = 0xC000_050Bu32 as NtStatus;
 
 const ERROR_ACCESS_DENIED: Dword = 5;
 const ERROR_HANDLE_EOF: Dword = 38;
@@ -208,6 +213,12 @@ struct ObjectAttributes {
 struct IoStatusBlock {
     status_or_ptr: usize,
     information: usize,
+}
+
+#[repr(C)]
+struct FileFsDeviceInformation {
+    device_type: Dword,
+    characteristics: Dword,
 }
 
 #[repr(C)]
@@ -302,6 +313,13 @@ unsafe extern "system" {
         create_options: Dword,
         ea_buffer: *mut c_void,
         ea_length: Dword,
+    ) -> NtStatus;
+    fn NtQueryVolumeInformationFile(
+        file_handle: Handle,
+        io_status_block: *mut IoStatusBlock,
+        fs_information: *mut c_void,
+        length: Dword,
+        fs_information_class: Dword,
     ) -> NtStatus;
 }
 
@@ -608,10 +626,65 @@ fn nt_create_file_relative(
     )
 }
 
-/// Atomically traverse from the local drive root down to `dir` using strictly handle-relative
-/// `NtCreateFile(RootDirectory, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)` (zero full-pathname
-/// re-resolution) and open/create the leaf directory with `ProtectedSecurityDescriptor` and
-/// without `FILE_SHARE_DELETE`.
+fn validate_local_volume_device_info(
+    device_type: Dword,
+    characteristics: Dword,
+) -> Result<(), IpcError> {
+    if (characteristics & FILE_REMOTE_DEVICE) != 0 {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows runtime directory cannot reside on a remote/network-mapped filesystem".into(),
+        ));
+    }
+    if device_type != FILE_DEVICE_DISK && device_type != FILE_DEVICE_DISK_FILE_SYSTEM {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "Windows runtime directory must reside on a local disk volume (device_type=0x{device_type:x})"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_local_root_handle(handle: Handle) -> Result<(), IpcError> {
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows drive root handle is not a real non-reparse directory".into(),
+        ));
+    }
+    let mut iosb = IoStatusBlock {
+        status_or_ptr: 0,
+        information: 0,
+    };
+    let mut dev_info = FileFsDeviceInformation {
+        device_type: 0,
+        characteristics: 0,
+    };
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            handle,
+            &mut iosb,
+            (&mut dev_info as *mut FileFsDeviceInformation).cast(),
+            std::mem::size_of::<FileFsDeviceInformation>() as Dword,
+            FILE_FS_DEVICE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(IpcError::UnsafeSocketPath(format!(
+            "failed to query Windows volume locality (NTSTATUS=0x{:08x})",
+            status as u32
+        )));
+    }
+    validate_local_volume_device_info(dev_info.device_type, dev_info.characteristics)
+}
+
+/// Atomically traverse from the verified local drive root down to `dir` using strictly
+/// handle-relative `NtCreateFile(RootDirectory, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)` (zero
+/// full-pathname re-resolution) and open/create the leaf directory with `ProtectedSecurityDescriptor`
+/// and without `FILE_SHARE_DELETE`.
 fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHandle), IpcError> {
     let abs = std::path::absolute(dir)?;
     let mut drive_letter: Option<char> = None;
@@ -660,11 +733,14 @@ fn open_or_create_pinned_dir_no_reparse(dir: &Path) -> Result<(PathBuf, OwnedHan
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
     };
     let mut cur_dir = OwnedHandle::new(root_raw)?;
+    // Verify the opened root handle is a genuine non-reparse directory on a local disk volume
+    // (blocks mapped network drives / remote filesystems via MS-FSCC `FILE_REMOTE_DEVICE`).
+    verify_local_root_handle(cur_dir.raw())?;
 
     let last_idx = segments.len() - 1;
     for seg in &mut segments[..last_idx] {
@@ -1842,20 +1918,48 @@ mod tests {
         let rebound = BoundPrivateRuntimeDir::open_or_create(&runtime_path).unwrap();
         drop(rebound);
 
-        // Atomic `OBJ_DONT_REPARSE` traversal MUST reject a symlink/reparse ancestor!
+        // Atomic `OBJ_DONT_REPARSE` traversal MUST reject a symlink or junction ancestor
+        // (unconditionally executed — never silently skipped!).
         let real_target = tmp.path().join("real-target");
         fs::create_dir(&real_target).unwrap();
         let sym_ancestor = tmp.path().join("sym-ancestor");
-        if std::os::windows::fs::symlink_dir(&real_target, &sym_ancestor).is_ok() {
-            let via_symlink = sym_ancestor.join("rt-via-symlink");
-            assert!(
-                matches!(
-                    BoundPrivateRuntimeDir::open_or_create(&via_symlink),
-                    Err(IpcError::UnsafeSocketPath(_))
-                ),
-                "OBJ_DONT_REPARSE traversal must reject runtime directory behind a symlink ancestor"
-            );
+        if std::os::windows::fs::symlink_dir(&real_target, &sym_ancestor).is_err() {
+            // Unprivileged fallback: NTFS directory junction requires zero elevation.
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    sym_ancestor.to_str().unwrap(),
+                    real_target.to_str().unwrap(),
+                ])
+                .status()
+                .expect("spawn cmd mklink /J");
+            assert!(status.success(), "must create test reparse ancestor");
         }
+        let via_reparse = sym_ancestor.join("rt-via-reparse");
+        assert!(
+            matches!(
+                BoundPrivateRuntimeDir::open_or_create(&via_reparse),
+                Err(IpcError::UnsafeSocketPath(_))
+            ),
+            "OBJ_DONT_REPARSE traversal must reject runtime directory behind a reparse ancestor"
+        );
+
+        // Locality validator MUST reject remote/network-mapped devices and non-disk device types.
+        assert!(validate_local_volume_device_info(FILE_DEVICE_DISK, 0).is_ok());
+        assert!(validate_local_volume_device_info(FILE_DEVICE_DISK_FILE_SYSTEM, 0).is_ok());
+        assert!(matches!(
+            validate_local_volume_device_info(FILE_DEVICE_DISK, FILE_REMOTE_DEVICE),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_local_volume_device_info(
+                0x0000_0014, /* FILE_DEVICE_NETWORK_FILE_SYSTEM */
+                0
+            ),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
     }
 
     #[test]

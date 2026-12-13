@@ -1,7 +1,83 @@
 //! Standalone `rb-parser-worker` binary designed to execute inside a deny-default OS sandbox.
 
+use rb_parser_worker::reader::{ReaderSanitizeRequest, sanitize_reader_html};
 use rb_parser_worker::{ParseRequest, parse_semantic};
 use std::io::{self, ErrorKind, Read, Write};
+
+/// Verify live OS kernel sandbox enforcement from inside the running worker process (never
+/// trusting a compile-time target constant when invoked directly outside a sandbox launcher!).
+#[cfg(target_os = "macos")]
+fn verified_live_os_sandbox() -> Option<String> {
+    // On macOS, `/etc/passwd` is world-readable (0644) and loopback bind succeeds when unsandboxed.
+    // Under our Seatbelt deny-default profile, BOTH return `EPERM` (`ErrorKind::PermissionDenied`).
+    let fs_denied = std::fs::File::open("/etc/passwd")
+        .err()
+        .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+    let net_denied = std::net::TcpListener::bind("127.0.0.1:0")
+        .err()
+        .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+    if fs_denied && net_denied {
+        Some("macos-seatbelt".to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn verified_live_os_sandbox() -> Option<String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_IS_APP_CONTAINER: u32 = 29;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    let mut tok: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) } == 0 || tok.is_null()
+    {
+        return None;
+    }
+    let mut is_app_container: u32 = 0;
+    let mut ret_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            TOKEN_IS_APP_CONTAINER,
+            (&mut is_app_container as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(tok);
+    }
+    if ok != 0 && ret_len == std::mem::size_of::<u32>() as u32 && is_app_container != 0 {
+        Some("windows-appcontainer-job-object".to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn verified_live_os_sandbox() -> Option<String> {
+    None
+}
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -269,10 +345,50 @@ fn main() {
         return;
     }
 
+    const MAX_STDIN_BYTES: usize = 5 * 1024 * 1024;
     let mut input = Vec::new();
-    if let Err(e) = io::stdin().take(5 * 1024 * 1024).read_to_end(&mut input) {
+    if let Err(e) = io::stdin()
+        .take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+    {
         eprintln!("stdin read error: {e}");
         std::process::exit(2);
+    }
+    if input.len() > MAX_STDIN_BYTES {
+        eprintln!("stdin exceeds maximum allowed size ({MAX_STDIN_BYTES} bytes)");
+        std::process::exit(2);
+    }
+
+    if args.iter().any(|a| a == "--reader-sanitize") {
+        let req: ReaderSanitizeRequest = match serde_json::from_slice(&input) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("invalid reader sanitize JSON request: {e}");
+                std::process::exit(3);
+            }
+        };
+        match sanitize_reader_html(&req) {
+            Ok(mut doc) => {
+                #[cfg(target_os = "linux")]
+                {
+                    doc.policy_proof.os_sandbox = Some(linux_status.mechanism_name().to_string());
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    doc.policy_proof.os_sandbox = verified_live_os_sandbox();
+                }
+                let out = serde_json::to_vec(&doc).expect("serialize sanitized reader doc");
+                if let Err(e) = io::stdout().write_all(&out) {
+                    eprintln!("stdout write error: {e}");
+                    std::process::exit(4);
+                }
+            }
+            Err(e) => {
+                eprintln!("reader sanitize rejected: {e}");
+                std::process::exit(5);
+            }
+        }
+        return;
     }
 
     let req: ParseRequest = match serde_json::from_slice(&input) {

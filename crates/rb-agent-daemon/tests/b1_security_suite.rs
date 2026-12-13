@@ -66,7 +66,20 @@ use rb_parser_worker::ParseRequest;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use rb_parser_worker::sandbox::{run_sandboxed_escape_probe, run_sandboxed_parse};
+use rb_parser_worker::reader::ReaderSanitizeRequest;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+use rb_parser_worker::sandbox::{
+    run_sandboxed_escape_probe, run_sandboxed_parse, run_sandboxed_reader_sanitize,
+};
 #[cfg(any(unix, windows))]
 use serde_json::json;
 
@@ -216,37 +229,87 @@ fn b1_parser_worker_os_sandbox_permission_denied_against_live_tcp_and_fs() {
     assert!(!doc.markdown.contains("TOP_SECRET_PW"));
     assert_eq!(doc.stats.redacted_sensitive_inputs, 1);
 
-    // Production MCP stdio entry point (`rb_parse_semantic`) through the same OS sandboxed worker (M6):
+    // Production B4 Tier-1 Offline Reader sanitizer through the SAME 3/3 OS kernel sandbox!
+    let sanitized = run_sandboxed_reader_sanitize(
+        &bin,
+        &ReaderSanitizeRequest {
+            url: "https://example.com/reader?secret=1".into(),
+            html: r#"<html><head><title>Reader Safe</title><script>alert(1)</script></head><body>
+                <article><h1 onclick="pwn()">Title</h1>
+                <img src="https://tracker.example/px.gif">
+                <a href="javascript:alert(2)">Bad</a>
+                <a href="http://169.254.169.254/latest/meta-data/">IMDS</a>
+                <a href="https://example.com/ok">Good</a></article></body></html>"#
+                .into(),
+        },
+    )
+    .expect("sandboxed B4 reader sanitize must succeed");
+    assert_eq!(sanitized.source_url, "https://example.com/reader");
+    assert_eq!(sanitized.title, "Reader Safe");
+    assert!(sanitized.policy_proof.os_sandbox.is_some());
+    assert!(!sanitized.sanitized_html.contains("alert("));
+    assert!(!sanitized.sanitized_html.contains("tracker.example"));
+    assert!(!sanitized.sanitized_html.contains("169.254.169.254"));
+    assert!(
+        sanitized
+            .sanitized_html
+            .contains(r#"<a href="https://example.com/ok" rel="noopener noreferrer">Good</a>"#)
+    );
+
+    // Production MCP stdio entry points (`rb_parse_semantic` + `rb_sanitize_reader`) through the same OS sandboxed worker:
     let mcp = rb_mcp_server::McpServer {
         worker_bin: Some(bin),
         ..Default::default()
     };
-    let req_line = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "rb_parse_semantic",
-            "arguments": {
-                "url": "https://example.com/mcp-test",
-                "html": "<html><head><title>McpSandboxOk</title></head><body><p>Hello</p></body></html>"
+    let req_lines = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "rb_parse_semantic",
+                "arguments": {
+                    "url": "https://example.com/mcp-test",
+                    "html": "<html><head><title>McpSandboxOk</title></head><body><p>Hello</p></body></html>"
+                }
             }
-        }
-    })
-    .to_string()
-        + "\n";
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "rb_sanitize_reader",
+                "arguments": {
+                    "url": "https://example.com/mcp-reader",
+                    "html": "<article><script>evil()</script><p>McpReaderOk</p></article>"
+                }
+            }
+        })
+    );
     let mut mcp_out = Vec::new();
-    mcp.serve_stdio(std::io::Cursor::new(req_line.into_bytes()), &mut mcp_out)
+    mcp.serve_stdio(std::io::Cursor::new(req_lines.into_bytes()), &mut mcp_out)
         .expect("MCP stdio serve must succeed");
-    let mcp_resp: serde_json::Value =
-        serde_json::from_slice(&mcp_out).expect("valid MCP JSON-RPC response");
-    assert_eq!(mcp_resp["result"]["isError"], false);
+    let mcp_text = String::from_utf8(mcp_out).expect("utf-8 MCP output");
+    let mut mcp_lines = mcp_text.lines();
+    let mcp_resp1: serde_json::Value =
+        serde_json::from_str(mcp_lines.next().expect("parse resp")).expect("valid JSON");
+    assert_eq!(mcp_resp1["result"]["isError"], false);
     assert!(
-        mcp_resp["result"]["content"][0]["text"]
+        mcp_resp1["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")
             .contains("McpSandboxOk")
     );
+    let mcp_resp2: serde_json::Value =
+        serde_json::from_str(mcp_lines.next().expect("reader resp")).expect("valid JSON");
+    assert_eq!(mcp_resp2["result"]["isError"], false);
+    let reader_payload = mcp_resp2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(reader_payload.contains("McpReaderOk"));
+    assert!(!reader_payload.contains("evil()"));
 }
 
 #[cfg(unix)]

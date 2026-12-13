@@ -14,6 +14,7 @@ use rb_core::crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod reader;
 pub mod sandbox;
 #[cfg(windows)]
 mod win_sandbox;

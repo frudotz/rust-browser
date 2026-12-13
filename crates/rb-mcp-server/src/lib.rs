@@ -13,7 +13,8 @@ use rb_core::net_policy::{NetworkPolicy, canonical_host};
 use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_parser_worker::ParseRequest;
-use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_parser_worker::reader::ReaderSanitizeRequest;
+use rb_parser_worker::sandbox::{run_sandboxed_parse, run_sandboxed_reader_sanitize};
 use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -49,6 +50,18 @@ impl McpServer {
                         "url": { "type": "string" },
                         "html": { "type": "string" },
                         "previous_hash": { "type": "string" }
+                    },
+                    "required": ["url", "html"]
+                }
+            },
+            {
+                "name": "rb_sanitize_reader",
+                "description": "Sanitize untrusted HTML in a mandatory OS-sandboxed B4 Tier-1 offline reader worker (zero network, zero JS, zero inline CSS, zero subresources).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "html": { "type": "string" }
                     },
                     "required": ["url", "html"]
                 }
@@ -197,6 +210,35 @@ impl McpServer {
                     Err(e) => (true, json!({ "error": e.to_string() })),
                 }
             }
+            "rb_sanitize_reader" => {
+                // B4 fail-closed: NEVER fall back to unsandboxed in-process HTML sanitization!
+                let Some(ref bin) = self.worker_bin else {
+                    return (
+                        true,
+                        json!({ "error": "sandboxed reader worker unavailable (fail-closed)" }),
+                    );
+                };
+                let (Some(url_s), Some(html)) = (
+                    args.get("url").and_then(Value::as_str),
+                    args.get("html").and_then(Value::as_str),
+                ) else {
+                    return (true, json!({ "error": "missing `url` or `html`" }));
+                };
+                if let Err(e) = self.net_policy.validate_url_syntax(url_s) {
+                    return (
+                        true,
+                        json!({ "error": format!("URL policy rejected: {e}") }),
+                    );
+                }
+                let req = ReaderSanitizeRequest {
+                    url: self.net_policy.sanitize_url_for_log(url_s),
+                    html: html.to_string(),
+                };
+                match run_sandboxed_reader_sanitize(bin, &req) {
+                    Ok(doc) => (false, serde_json::to_value(doc).unwrap()),
+                    Err(e) => (true, json!({ "error": e.to_string() })),
+                }
+            }
             "rb_governor_evaluate" => {
                 let pressure = match args.get("pressure").and_then(Value::as_str) {
                     Some("Warn") => MemoryPressure::Warn,
@@ -303,5 +345,13 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(blocked["result"]["isError"], true);
+
+        let no_reader_worker = srv
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"rb_sanitize_reader","arguments":{"url":"https://example.com/","html":"<h1>Hi</h1>"}}
+            }))
+            .unwrap();
+        assert_eq!(no_reader_worker["result"]["isError"], true);
     }
 }

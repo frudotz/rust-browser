@@ -16,6 +16,8 @@ use rb_desktop::launch::{
     CefLaunchConfig, build_cef_launch_plan, prepare_verified_cef_launch,
     stage_cef_launch_without_lease,
 };
+use rb_desktop::runtime::{DesktopBootConfig, DesktopBrowserRuntime};
+use rb_desktop::shell::Locale;
 use rb_extensions::cri::{CriScores, SecurityGateStatus};
 use rb_extensions::crx3::{Crx3VerifyPolicy, verify_crx3_file};
 use rb_extensions::manifest::{
@@ -24,9 +26,10 @@ use rb_extensions::manifest::{
 use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
+use rb_parser_worker::reader::ReaderSanitizeRequest;
 use rb_parser_worker::sandbox::{
     SandboxError, active_os_sandbox_name, find_sibling_worker_binary, run_sandboxed_escape_probe,
-    run_sandboxed_parse,
+    run_sandboxed_parse, run_sandboxed_reader_sanitize,
 };
 use rb_storage::downloads::sanitize_download_filename;
 use rb_storage::os_key::os_key_backend_name;
@@ -965,10 +968,11 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage J (3/3 Tier-1 OS sandboxes, 3/3 OS keystores & 3/3 authenticated daemon IPC)",
+                    "stage": "Stage K (B4 OS-sandboxed offline reader sanitizer + 3/3 Tier-1 sandboxes, keystores & daemon IPC)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
+                        "b4_offline_reader_sanitizer": "sandboxed-html5-allowlist",
                         "os_key_backend": os_key_backend_name(),
                         "daemon_ipc_transport": ipc_transport,
                     },
@@ -986,6 +990,146 @@ fn main() {
                 }))
                 .unwrap()
             );
+        }
+        Some("reader-sanitize") => {
+            let Some(path) = args.get(2) else {
+                eprintln!("Usage: rb-cli reader-sanitize <local.html> [https://source.url]");
+                std::process::exit(2);
+            };
+            if args.len() > 4 {
+                eprintln!("error: unexpected_arguments");
+                std::process::exit(2);
+            }
+            let source_url = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("https://reader.invalid/local");
+            let net_policy = NetworkPolicy::default();
+            if net_policy.validate_url_syntax(source_url).is_err() {
+                eprintln!("error: invalid_source_url");
+                std::process::exit(1);
+            }
+            // B4 fail-closed: mandatory OS-sandboxed worker (zero in-process HTML sanitization)!
+            let Some(bin) = find_sibling_worker() else {
+                eprintln!("error: sandboxed_worker_unavailable");
+                std::process::exit(1);
+            };
+            let raw_bytes = match read_bounded_regular_file(path, 4 * 1024 * 1024) {
+                Ok(b) => b,
+                Err(category) => {
+                    eprintln!("error: {category}");
+                    std::process::exit(2);
+                }
+            };
+            let html = match String::from_utf8(raw_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!("error: invalid_utf8");
+                    std::process::exit(2);
+                }
+            };
+            let req = ReaderSanitizeRequest {
+                url: net_policy.sanitize_url_for_log(source_url),
+                html,
+            };
+            match run_sandboxed_reader_sanitize(&bin, &req) {
+                Ok(doc) => println!("{}", serde_json::to_string_pretty(&doc).unwrap()),
+                Err(_) => {
+                    eprintln!("error: sandboxed_reader_sanitize_failed");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("desktop-session") => {
+            let (Some(profiles_root), Some(profile_name)) = (args.get(2), args.get(3)) else {
+                eprintln!(
+                    "Usage: rb-cli desktop-session <profiles_root> <profile_name> [--os-key] [--safe-mode]"
+                );
+                std::process::exit(2);
+            };
+            let mut use_os_key = false;
+            let mut safe_mode = false;
+            for extra in &args[4..] {
+                match extra.as_str() {
+                    "--os-key" => use_os_key = true,
+                    "--safe-mode" => safe_mode = true,
+                    _ => {
+                        eprintln!("error: unknown_desktop_session_option");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let mgr = match ProfileManager::new(profiles_root) {
+                Ok(m) => m,
+                Err(_) => {
+                    eprintln!("error: profile_root_invalid");
+                    std::process::exit(1);
+                }
+            };
+            let profile = match mgr.open_or_create(ProfileKind::Human, profile_name) {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!("error: profile_boundary_violation");
+                    std::process::exit(1);
+                }
+            };
+            let cfg = DesktopBootConfig {
+                locale: Locale::En,
+                start_url: "about:blank".to_string(),
+                lang: None,
+                requested_recovery_mode: if safe_mode {
+                    RecoveryMode::SafeModeLazyRestore
+                } else {
+                    RecoveryMode::Normal
+                },
+                ..Default::default()
+            };
+            let os_provider = rb_storage::os_key::OsProtectedKeyProvider::default();
+            let key_provider: &dyn rb_storage::vault::MasterKeyProvider = if use_os_key {
+                &os_provider
+            } else {
+                &ProfileKeyFileProvider
+            };
+            let runtime =
+                match DesktopBrowserRuntime::boot_human_session(profile, key_provider, &cfg) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        eprintln!("error: desktop_session_boot_failed");
+                        std::process::exit(1);
+                    }
+                };
+            let browsing_snap = match runtime.browsing_state().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {}", e.redacted_category());
+                    let _ = runtime.prepared_launch().cleanup();
+                    std::process::exit(1);
+                }
+            };
+            let bookmark_count = browsing_snap.bookmarks.len();
+            let history_count = browsing_snap.history.len();
+            let extension_count = runtime.extensions().entries().len();
+            let snapshot = serde_json::json!({
+                "ok": true,
+                "profile_kind": format!("{:?}", runtime.profile().kind()),
+                "key_provider": if use_os_key { os_key_backend_name() } else { "profile-keyfile" },
+                "os_key_backend": os_key_backend_name(),
+                "parser_os_sandbox": active_os_sandbox_name(),
+                "runtime_mode": format!("{:?}", runtime.prepared_launch().plan.runtime_mode),
+                "recovery_mode": format!("{:?}", runtime.prepared_launch().plan.recovery_mode),
+                "session_lease_held": runtime.prepared_launch().session_lease_held,
+                "extensions_active": runtime.prepared_launch().plan.verified_extension_dirs.len(),
+                "extensions_registered": extension_count,
+                "bookmarks": bookmark_count,
+                "history_entries": history_count,
+                "tabs_restored": runtime.shell().tabs().len(),
+                "clean_shutdown": true,
+            });
+            if runtime.shutdown_cleanly().is_err() {
+                eprintln!("error: desktop_session_shutdown_failed");
+                std::process::exit(1);
+            }
+            println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
         }
         Some("parse") => {
             let Some(path) = args.get(2) else {
@@ -1106,10 +1250,16 @@ fn main() {
                 "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
             );
             eprintln!(
-                "  cri-report                                Print current Stage J CRI & security gate report"
+                "  cri-report                                Print current Stage K CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"
+            );
+            eprintln!(
+                "  reader-sanitize <file.html> [url]         Sanitize HTML via mandatory OS-sandboxed B4 reader worker"
+            );
+            eprintln!(
+                "  desktop-session <root> <profile> [...]    Boot & cleanly shut down unified Human DesktopBrowserRuntime"
             );
             eprintln!(
                 "  daemon-invariants <socket_or_pipe> <token_file> Query authenticated daemon invariants"

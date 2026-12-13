@@ -2,6 +2,9 @@
 //! and human-in-the-loop MV3 extension quarantine approval queue.
 
 use rb_extensions::registry::{ExtensionRegistry, InstallState, InstalledExtension, RegistryError};
+use rb_storage::downloads::{OsDownloadMarking, SavedDownload};
+use rb_storage::state::BrowsingStateStore;
+use rb_storage::vault::VaultError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -120,6 +123,61 @@ impl QuarantinePrompt {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadNotice {
+    pub filename: String,
+    pub bytes_written: u64,
+    pub sha256_hex: String,
+    pub os_marking: OsDownloadMarking,
+    pub localized_status: String,
+}
+
+impl DownloadNotice {
+    pub fn from_saved(saved: &SavedDownload, locale: Locale) -> Self {
+        let localized_status = match (locale, saved.os_marking) {
+            (Locale::En, OsDownloadMarking::EnforcedQuarantine) => format!(
+                "Saved `{}` ({} bytes) with OS quarantine flag attached.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::En, OsDownloadMarking::ProvenanceOnly) => format!(
+                "Saved `{}` ({} bytes) with download origin provenance recorded (no OS quarantine enforcement).",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::En, OsDownloadMarking::UnsupportedFilesystem) => format!(
+                "Saved `{}` ({} bytes); OS quarantine metadata unavailable on this filesystem.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::En, OsDownloadMarking::Failed) => format!(
+                "Saved `{}` ({} bytes); attaching OS quarantine metadata failed.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::Tr, OsDownloadMarking::EnforcedQuarantine) => format!(
+                "`{}` ({} bayt) işletim sistemi karantina etiketiyle kaydedildi.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::Tr, OsDownloadMarking::ProvenanceOnly) => format!(
+                "`{}` ({} bayt) indirme kaynak üst verisiyle kaydedildi (işletim sistemi karantina yaptırımı yok).",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::Tr, OsDownloadMarking::UnsupportedFilesystem) => format!(
+                "`{}` ({} bayt) kaydedildi; bu dosya sisteminde karantina üst verisi desteklenmiyor.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+            (Locale::Tr, OsDownloadMarking::Failed) => format!(
+                "`{}` ({} bayt) kaydedildi; işletim sistemi karantina üst verisi eklenemedi.",
+                saved.sanitized_filename, saved.bytes_written
+            ),
+        };
+        Self {
+            filename: saved.sanitized_filename.clone(),
+            bytes_written: saved.bytes_written,
+            sha256_hex: saved.sha256_hex.clone(),
+            os_marking: saved.os_marking,
+            localized_status,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionShellState {
     locale: Locale,
@@ -234,6 +292,39 @@ impl CompanionShellState {
         &self.history
     }
 
+    /// Load authenticated bookmarks and sanitized history from a Human profile's `BrowsingStateStore`,
+    /// enforcing shell ingestion bounds (`MAX_BOOKMARKS`, `MAX_HISTORY_ENTRIES` retaining newest).
+    pub fn sync_from_browsing_store(
+        &mut self,
+        store: &BrowsingStateStore,
+    ) -> Result<(), VaultError> {
+        let snap = store.snapshot()?;
+        self.bookmarks = snap
+            .bookmarks
+            .into_iter()
+            .take(MAX_BOOKMARKS)
+            .map(|b| BookmarkEntry {
+                id: b.id,
+                title: b.title,
+                url: b.url,
+                folder: b.folder,
+            })
+            .collect();
+        let skip_history = snap.history.len().saturating_sub(MAX_HISTORY_ENTRIES);
+        self.history = snap
+            .history
+            .into_iter()
+            .skip(skip_history)
+            .map(|h| HistoryEntry {
+                url: h.url,
+                title: h.title,
+            })
+            .collect();
+        let max_bm = self.bookmarks.iter().map(|b| b.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(max_bm.saturating_add(1));
+        Ok(())
+    }
+
     /// Synchronize quarantined extension update prompts from a Human profile's `ExtensionRegistry`.
     pub fn sync_quarantine_prompts(&mut self, registry: &ExtensionRegistry) {
         self.quarantine_prompts = registry
@@ -315,5 +406,57 @@ mod tests {
             .unwrap();
         assert_eq!(approved.state, InstallState::Active);
         assert!(shell.quarantine_prompts().is_empty());
+
+        // Sync authenticated bookmarks & sanitized history from `rb-storage` + TR download notice
+        let human2 = mgr.open_or_create(ProfileKind::Human, "shell").unwrap();
+        let bstore =
+            BrowsingStateStore::open(human2, &rb_storage::vault::ProfileKeyFileProvider).unwrap();
+        bstore
+            .add_bookmark("https://rust-lang.org/?token=secret", "Rust", "Dev")
+            .unwrap();
+        bstore
+            .record_visit("https://rust-lang.org/learn", "Learn Rust")
+            .unwrap();
+        shell.sync_from_browsing_store(&bstore).unwrap();
+        assert_eq!(shell.bookmarks().len(), 1);
+        assert!(!shell.bookmarks()[0].url.contains("secret"));
+        assert_eq!(shell.history().len(), 1);
+
+        let dl = rb_storage::downloads::save_quarantined_download(
+            tmp.path(),
+            "guide.pdf",
+            "https://rust-lang.org/guide.pdf",
+            std::io::Cursor::new(b"pdf-bytes"),
+            1024,
+        )
+        .unwrap();
+        let notice = DownloadNotice::from_saved(&dl, Locale::Tr);
+        assert_eq!(notice.filename, "guide.pdf");
+        assert!(notice.localized_status.contains("guide.pdf"));
+    }
+
+    #[test]
+    fn sync_from_browsing_store_enforces_shell_history_bound_keeping_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "bound").unwrap();
+        let store =
+            BrowsingStateStore::open(human, &rb_storage::vault::ProfileKeyFileProvider).unwrap();
+        for i in 0..(MAX_HISTORY_ENTRIES + 50) {
+            store
+                .record_visit(&format!("https://hist.example/page/{i}"), &format!("P{i}"))
+                .unwrap();
+        }
+        let mut shell = CompanionShellState::new(Locale::En);
+        shell.sync_from_browsing_store(&store).unwrap();
+        assert_eq!(shell.history().len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(
+            shell.history().front().unwrap().url,
+            "https://hist.example/page/50"
+        );
+        assert_eq!(
+            shell.history().back().unwrap().url,
+            format!("https://hist.example/page/{}", MAX_HISTORY_ENTRIES + 49)
+        );
     }
 }

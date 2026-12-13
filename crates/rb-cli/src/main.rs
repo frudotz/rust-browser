@@ -19,6 +19,9 @@ use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_storage::downloads::sanitize_download_filename;
+use rb_storage::state::BrowsingStateStore;
+use rb_storage::vault::{CredentialVault, ProfileKeyFileProvider};
 
 fn find_sibling_worker() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -338,6 +341,76 @@ fn main() {
                 }
             }
         }
+        Some("sanitize-download") => {
+            let Some(raw_name) = args.get(2) else {
+                eprintln!("Usage: rb-cli sanitize-download <filename>");
+                std::process::exit(2);
+            };
+            if args.len() > 3 {
+                eprintln!("error: unexpected extra arguments for sanitize-download");
+                std::process::exit(2);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "sanitized_filename": sanitize_download_filename(raw_name),
+                }))
+                .unwrap()
+            );
+        }
+        Some("storage-status") => {
+            let (Some(profiles_root), Some(profile_name)) = (args.get(2), args.get(3)) else {
+                eprintln!("Usage: rb-cli storage-status <profiles_root> <human_profile_name>");
+                std::process::exit(2);
+            };
+            if args.len() > 4 {
+                eprintln!("error: unexpected extra arguments for storage-status");
+                std::process::exit(2);
+            }
+            // Genuinely read-only inspection: never creates directories, keys, or lockfiles,
+            // and only prints stable redacted error categories on failure (M8, m6).
+            let res: Result<serde_json::Value, &'static str> = (|| {
+                let profile_opt = ProfileManager::open_existing_readonly(
+                    PathBuf::from(profiles_root),
+                    ProfileKind::Human,
+                    profile_name,
+                )
+                .map_err(|_| "profile_boundary_violation")?;
+                let Some(profile) = profile_opt else {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "profile_exists": false,
+                        "credential_count": 0,
+                        "bookmark_count": 0,
+                        "history_count": 0,
+                    }));
+                };
+                let cred_count =
+                    CredentialVault::inspect_readonly_count(&profile, &ProfileKeyFileProvider)
+                        .map_err(|e| e.redacted_category())?;
+                let (bm_count, hist_count) =
+                    BrowsingStateStore::inspect_readonly_counts(&profile, &ProfileKeyFileProvider)
+                        .map_err(|e| e.redacted_category())?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "profile_exists": true,
+                    "credential_count": cred_count,
+                    "bookmark_count": bm_count,
+                    "history_count": hist_count,
+                }))
+            })();
+            match res {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Err(category) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error_category": category})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("parse") => {
             let Some(path) = args.get(2) else {
                 eprintln!("Usage: rb-cli parse <local.html>");
@@ -437,6 +510,12 @@ fn main() {
             );
             eprintln!(
                 "  print-launch-plan <root> <kind> <name>    Print verified CEF 158 Chrome Style launch plan"
+            );
+            eprintln!(
+                "  sanitize-download <filename>              Sanitize download filename against RTLO/traversal"
+            );
+            eprintln!(
+                "  storage-status <root> <human_profile>     Inspect authenticated storage counts (no secrets)"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Authenticated capability-scoped Agent Daemon supervising sandboxed Tier 0 parser, Resource Governor, and isolated CDP sessions"
 
 [dependencies]
+libc.workspace = true
 parking_lot.workspace = true
 rb-cdp.workspace = true
 rb-core.workspace = true

@@ -54,12 +54,31 @@ fn find_sibling_worker() -> Option<PathBuf> {
 }
 
 #[cfg(any(unix, windows))]
-struct TemporaryWorkflowRuntime(PathBuf);
+struct TemporaryWorkflowRuntime {
+    path: PathBuf,
+    active: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl TemporaryWorkflowRuntime {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+}
 
 #[cfg(any(unix, windows))]
 impl Drop for TemporaryWorkflowRuntime {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -76,14 +95,25 @@ fn run_ephemeral_local_workflow(
     let runtime_nonce = SecretToken::generate().map_err(|_| "daemon_initialization_failed")?;
     let runtime_path =
         std::env::temp_dir().join(format!("rb-cli-workflow-{}", &runtime_nonce.as_str()[..24]));
-    std::fs::create_dir(&runtime_path).map_err(|_| "daemon_initialization_failed")?;
+    let mut _runtime = TemporaryWorkflowRuntime::new(runtime_path.clone());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runtime_path, std::fs::Permissions::from_mode(0o700))
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime_path)
             .map_err(|_| "daemon_initialization_failed")?;
+        _runtime.arm();
     }
-    let _runtime = TemporaryWorkflowRuntime(runtime_path.clone());
+    #[cfg(windows)]
+    let _runtime_dir = {
+        let runtime_dir = rb_core::win_ipc::BoundPrivateRuntimeDir::open_or_create(&runtime_path)
+            .map_err(|_| "daemon_initialization_failed")?;
+        _runtime.arm();
+        runtime_dir
+    };
+    #[cfg(not(any(unix, windows)))]
+    std::fs::create_dir(&runtime_path).map_err(|_| "daemon_initialization_failed")?;
 
     let auth = AuthContext::new(token, [Capability::WorkflowRun]);
     let state = Arc::new(
@@ -154,7 +184,24 @@ fn run_ephemeral_local_workflow(
     if call.ok {
         call.result.ok_or("workflow_execution_failed")
     } else {
-        Err("workflow_execution_failed")
+        Err(workflow_error_category(call.error.as_deref()))
+    }
+}
+
+fn workflow_error_category(error: Option<&str>) -> &'static str {
+    match error.unwrap_or_default() {
+        "invalid_request" => "invalid_request",
+        "policy_rejected" => "policy_rejected",
+        "fetch_failed" => "fetch_failed",
+        "response_too_large" => "response_too_large",
+        "sandbox_unavailable" => "sandbox_unavailable",
+        "sandbox_execution_failed" => "sandbox_execution_failed",
+        "profile_failed" => "profile_failed",
+        "cleanup_failed" => "cleanup_failed",
+        "cdp_pipe_failed" => "cdp_pipe_failed",
+        "workflow_timeout" => "workflow_timeout",
+        "capability_denied" | "forbidden: missing capability `CdpNavigate`" => "capability_denied",
+        _ => "workflow_execution_failed",
     }
 }
 
@@ -420,6 +467,7 @@ fn main() {
                     };
                     (out, code)
                 }
+
                 Err(error) => (
                     serde_json::json!({"error": error, "sandbox_verified": false, "negative_control_detected": false}),
                     2,
@@ -1523,7 +1571,8 @@ fn main() {
                     Ok(response) if response.ok => {
                         response.result.ok_or("workflow_execution_failed")
                     }
-                    _ => Err("workflow_execution_failed"),
+                    Ok(response) => Err(workflow_error_category(response.error.as_deref())),
+                    Err(_) => Err("workflow_execution_failed"),
                 }
             };
             match output {
@@ -1607,5 +1656,28 @@ fn main() {
                 "  mcp                                       Serve MCP JSON-RPC 2.0 on stdio"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workflow_error_tests {
+    use super::workflow_error_category;
+
+    #[test]
+    fn preserves_allowlisted_workflow_categories_and_hides_unknown_errors() {
+        for category in [
+            "policy_rejected",
+            "response_too_large",
+            "sandbox_unavailable",
+            "cdp_pipe_failed",
+            "cleanup_failed",
+            "workflow_timeout",
+        ] {
+            assert_eq!(workflow_error_category(Some(category)), category);
+        }
+        assert_eq!(
+            workflow_error_category(Some("internal filesystem path leaked")),
+            "workflow_execution_failed"
+        );
     }
 }

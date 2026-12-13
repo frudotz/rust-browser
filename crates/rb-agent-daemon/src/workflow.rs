@@ -1,8 +1,9 @@
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use rb_cdp::CdpPipeTransport;
+use parking_lot::Mutex;
+use rb_cdp::CdpPipeClient;
 use rb_core::crypto::SecretToken;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind, ProfileManager};
@@ -15,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_WORKFLOW_HTML_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_WORKFLOW_DURATION: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentWorkflowRequest {
     pub target_url: String,
     #[serde(default)]
@@ -27,13 +30,7 @@ pub struct AgentWorkflowRequest {
     #[serde(default)]
     pub previous_hash: Option<String>,
     #[serde(default)]
-    pub cdp_pipe: Option<CdpPipeRequest>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CdpPipeRequest {
-    pub transport: String,
-    pub endpoint: String,
+    pub cdp_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +119,8 @@ pub enum AgentWorkflowError {
     CleanupFailed,
     #[error("CDP pipe exchange failed")]
     CdpPipeFailed,
+    #[error("workflow exceeded its absolute execution deadline")]
+    WorkflowTimeout,
 }
 
 impl AgentWorkflowError {
@@ -136,6 +135,7 @@ impl AgentWorkflowError {
             Self::ProfileFailed => "profile_failed",
             Self::CleanupFailed => "cleanup_failed",
             Self::CdpPipeFailed => "cdp_pipe_failed",
+            Self::WorkflowTimeout => "workflow_timeout",
         }
     }
 }
@@ -173,7 +173,19 @@ pub struct AgentWorkflowOrchestrator {
     worker_bin: Option<PathBuf>,
     net_policy: NetworkPolicy,
     policy: WorkflowPolicy,
-    runtime_root: PathBuf,
+    cdp_profiles: Mutex<HashMap<String, ProfileHandle>>,
+    cdp_sessions: Mutex<HashMap<String, CdpPipeClient>>,
+}
+
+impl Drop for AgentWorkflowOrchestrator {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut *self.cdp_sessions.lock());
+        drop(sessions);
+        let profiles = std::mem::take(&mut *self.cdp_profiles.lock());
+        for (_, profile) in profiles {
+            let _ = self.profiles.destroy_ephemeral(&profile);
+        }
+    }
 }
 
 impl AgentWorkflowOrchestrator {
@@ -187,14 +199,73 @@ impl AgentWorkflowOrchestrator {
             worker_bin,
             net_policy: NetworkPolicy::default(),
             policy: WorkflowPolicy::default(),
-            runtime_root: runtime_root.as_ref().to_path_buf(),
+            cdp_profiles: Mutex::new(HashMap::new()),
+            cdp_sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Reserve an ephemeral profile for a daemon-owned hardened CDP session.
+    pub fn reserve_cdp_profile(&self) -> Result<(String, ProfileHandle), AgentWorkflowError> {
+        let token = SecretToken::generate().map_err(|_| AgentWorkflowError::ProfileFailed)?;
+        let session_id = format!("cdp-{}", &token.as_str()[..24]);
+        let profile_id = format!("wf-{}", &token.as_str()[24..48]);
+        let profile = self
+            .profiles
+            .open_or_create(ProfileKind::Ephemeral, &profile_id)
+            .map_err(|_| AgentWorkflowError::ProfileFailed)?;
+        self.cdp_profiles
+            .lock()
+            .insert(session_id.clone(), profile.clone());
+        Ok((session_id, profile))
+    }
+
+    /// Register only an `rb-cdp` session launched with the reserved exact profile handle.
+    pub fn register_cdp_session(
+        &self,
+        session_id: &str,
+        session: CdpPipeClient,
+    ) -> Result<(), AgentWorkflowError> {
+        let reserved = self
+            .cdp_profiles
+            .lock()
+            .get(session_id)
+            .cloned()
+            .ok_or(AgentWorkflowError::CdpPipeFailed)?;
+        if session.profile() != &reserved
+            || !session.is_workflow_safe()
+            || !session.profile().verify_directory_identity().is_ok()
+        {
+            return Err(AgentWorkflowError::CdpPipeFailed);
+        }
+        let mut sessions = self.cdp_sessions.lock();
+        if sessions.contains_key(session_id) {
+            return Err(AgentWorkflowError::CdpPipeFailed);
+        }
+        sessions.insert(session_id.to_string(), session);
+        Ok(())
+    }
+
+    pub fn discard_cdp_profile(&self, session_id: &str) -> Result<(), AgentWorkflowError> {
+        self.cdp_sessions.lock().remove(session_id);
+        if let Some(profile) = self.cdp_profiles.lock().remove(session_id) {
+            self.profiles
+                .destroy_ephemeral(&profile)
+                .map_err(|_| AgentWorkflowError::CleanupFailed)?;
+        }
+        Ok(())
+    }
+
+    fn valid_cdp_session_id(session_id: &str) -> bool {
+        session_id.len() == 28
+            && session_id.starts_with("cdp-")
+            && session_id[4..].bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 
     pub fn run(
         &self,
         request: AgentWorkflowRequest,
     ) -> Result<AgentWorkflowResult, AgentWorkflowError> {
+        let deadline = Instant::now() + MAX_WORKFLOW_DURATION;
         if request.profile_kind != ProfileKind::Ephemeral
             || request.profile_path.is_some()
             || request.html.as_ref().is_some_and(|html| {
@@ -203,29 +274,15 @@ impl AgentWorkflowOrchestrator {
         {
             return Err(AgentWorkflowError::InvalidRequest);
         }
-        let cdp_pipe = request.cdp_pipe.clone();
-        if let Some(cdp) = cdp_pipe.as_ref() {
-            if cdp.transport != "pipe" {
-                return Err(AgentWorkflowError::InvalidRequest);
-            }
-            let endpoint = Path::new(&cdp.endpoint);
-            if !endpoint.is_absolute()
-                || cdp.endpoint.to_ascii_lowercase().contains("://")
-                || cdp.endpoint.contains("remote-debugging-port")
-            {
-                return Err(AgentWorkflowError::InvalidRequest);
-            }
-            let cdp_root = self.runtime_root.join("cdp-pipes");
-            if !endpoint.starts_with(&cdp_root) {
-                return Err(AgentWorkflowError::InvalidRequest);
-            }
+        let cdp_session_id = request.cdp_session_id.as_deref();
+        if cdp_session_id.is_some_and(|id| !Self::valid_cdp_session_id(id)) {
+            return Err(AgentWorkflowError::InvalidRequest);
         }
         let target = self
             .net_policy
             .validate_url_syntax(&request.target_url)
             .map_err(|_| AgentWorkflowError::PolicyRejected)?;
         let fetch_url = target.as_str().to_string();
-        let target_url = self.net_policy.sanitize_url_for_log(&fetch_url);
 
         let worker_bin = self
             .worker_bin
@@ -236,35 +293,56 @@ impl AgentWorkflowOrchestrator {
             allowed: true,
             category: WorkflowAuditCategory::Ok,
         }];
-        let token = SecretToken::generate().map_err(|_| AgentWorkflowError::ProfileFailed)?;
-        let profile_id = format!("wf-{}", &token.as_str()[..24]);
-        let handle = self
-            .profiles
-            .open_or_create(ProfileKind::Ephemeral, &profile_id)
-            .map_err(|_| AgentWorkflowError::ProfileFailed)?;
+        let (handle, pending_cdp_session) = if let Some(session_id) = cdp_session_id {
+            let session = self.cdp_sessions.lock().remove(session_id);
+            let reserved = self.cdp_profiles.lock().remove(session_id);
+            match (session, reserved) {
+                (Some(session), Some(profile))
+                    if session.profile() == &profile && session.is_workflow_safe() =>
+                {
+                    (profile, Some(session))
+                }
+                (session, Some(profile)) => {
+                    drop(session);
+                    self.profiles
+                        .destroy_ephemeral(&profile)
+                        .map_err(|_| AgentWorkflowError::CleanupFailed)?;
+                    return Err(AgentWorkflowError::CdpPipeFailed);
+                }
+                (session, None) => {
+                    drop(session);
+                    return Err(AgentWorkflowError::CdpPipeFailed);
+                }
+            }
+        } else {
+            let token = SecretToken::generate().map_err(|_| AgentWorkflowError::ProfileFailed)?;
+            let profile_id = format!("wf-{}", &token.as_str()[..24]);
+            let profile = self
+                .profiles
+                .open_or_create(ProfileKind::Ephemeral, &profile_id)
+                .map_err(|_| AgentWorkflowError::ProfileFailed)?;
+            (profile, None)
+        };
         let mut profile = EphemeralProfileGuard {
             manager: &self.profiles,
             handle: Some(handle),
         };
-        profile
-            .handle()
-            .verify_directory_identity()
-            .map_err(|_| AgentWorkflowError::ProfileFailed)?;
-        let cdp_mode = if let Some(cdp) = cdp_pipe.as_ref() {
-            #[cfg(unix)]
-            {
-                let mut transport = CdpPipeTransport::connect_ipc(&cdp.endpoint)
-                    .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
-                transport
-                    .inspect_and_navigate(&fetch_url)
-                    .map_err(|_| AgentWorkflowError::CdpPipeFailed)?;
-                CdpMode::Pipe
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = cdp;
-                return Err(AgentWorkflowError::CdpPipeFailed);
-            }
+        if profile.handle().verify_directory_identity().is_err() {
+            drop(pending_cdp_session);
+            return Err(AgentWorkflowError::ProfileFailed);
+        }
+        let mut cdp_session = pending_cdp_session;
+        let cdp_mode = if let Some(session) = cdp_session.as_mut() {
+            session
+                .navigate_and_verify_until(&fetch_url, deadline)
+                .map_err(|_| {
+                    if Instant::now() >= deadline {
+                        AgentWorkflowError::WorkflowTimeout
+                    } else {
+                        AgentWorkflowError::CdpPipeFailed
+                    }
+                })?;
+            CdpMode::Pipe
         } else {
             CdpMode::Tier0Only
         };
@@ -274,18 +352,25 @@ impl AgentWorkflowOrchestrator {
             category: WorkflowAuditCategory::Ok,
         });
 
-        let html = match request.html {
-            Some(html) => html,
+        let (html, content_url) = match request.html {
+            Some(html) => (html, fetch_url.clone()),
             None => {
-                let html = fetch_html_via_proxy(
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(AgentWorkflowError::WorkflowTimeout);
+                }
+                let fetched = fetch_html_via_proxy(
                     &fetch_url,
                     &self.net_policy,
                     self.policy.max_html_bytes,
-                    Duration::from_millis(self.policy.fetch_timeout_millis),
+                    Duration::from_millis(self.policy.fetch_timeout_millis).min(remaining),
                 )
                 .map_err(|error| match error {
                     FetchError::PolicyRejected => AgentWorkflowError::PolicyRejected,
                     FetchError::TooLarge => AgentWorkflowError::ResponseTooLarge,
+                    FetchError::Timeout if Instant::now() >= deadline => {
+                        AgentWorkflowError::WorkflowTimeout
+                    }
                     _ => AgentWorkflowError::FetchFailed,
                 })?;
                 audit_events.push(WorkflowAuditEvent {
@@ -293,17 +378,23 @@ impl AgentWorkflowOrchestrator {
                     allowed: true,
                     category: WorkflowAuditCategory::Ok,
                 });
-                html
+                (fetched.html, fetched.effective_url)
             }
         };
         if html.len() > self.policy.max_html_bytes || html.len() > MAX_INPUT_BYTES {
             return Err(AgentWorkflowError::ResponseTooLarge);
         }
         let html_bytes = html.len();
+        if deadline.saturating_duration_since(Instant::now())
+            <= rb_parser_worker::sandbox::DEFAULT_TIMEOUT
+        {
+            return Err(AgentWorkflowError::WorkflowTimeout);
+        }
+        let content_url = self.net_policy.sanitize_url_for_log(&content_url);
         let semantic = run_sandboxed_parse(
             worker_bin,
             &ParseRequest {
-                url: target_url.clone(),
+                url: content_url.clone(),
                 html: html.clone(),
                 previous_hash: request.previous_hash,
             },
@@ -318,10 +409,15 @@ impl AgentWorkflowOrchestrator {
             category: WorkflowAuditCategory::Ok,
         });
 
+        if deadline.saturating_duration_since(Instant::now())
+            <= rb_parser_worker::sandbox::DEFAULT_TIMEOUT
+        {
+            return Err(AgentWorkflowError::WorkflowTimeout);
+        }
         let reader = run_sandboxed_reader_sanitize(
             worker_bin,
             &ReaderSanitizeRequest {
-                url: target_url,
+                url: content_url,
                 html,
             },
         )
@@ -346,6 +442,7 @@ impl AgentWorkflowOrchestrator {
             combined_output_bytes as f64 / html_bytes as f64
         };
 
+        drop(cdp_session);
         profile
             .cleanup()
             .map_err(|_| AgentWorkflowError::CleanupFailed)?;

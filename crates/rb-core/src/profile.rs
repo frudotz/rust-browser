@@ -340,7 +340,7 @@ impl ProfileManager {
         let folder_c =
             CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
 
-        let (dev, ino) = unsafe {
+        let (dev, ino, created) = unsafe {
             let root_fd = libc::open(
                 root_c.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
@@ -360,6 +360,7 @@ impl ProfileManager {
             }
 
             let mk_rc = libc::mkdirat(root_fd, folder_c.as_ptr(), 0o700);
+            let created = mk_rc == 0;
             if mk_rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
@@ -373,8 +374,11 @@ impl ProfileManager {
                 folder_c.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             );
-            libc::close(root_fd);
             if dir_fd < 0 {
+                if created {
+                    libc::unlinkat(root_fd, folder_c.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                libc::close(root_fd);
                 return Err(ProfileError::PathBoundaryViolation);
             }
 
@@ -384,27 +388,46 @@ impl ProfileManager {
                 || dir_st.st_uid != euid
             {
                 libc::close(dir_fd);
+                if created {
+                    libc::unlinkat(root_fd, folder_c.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                libc::close(root_fd);
                 return Err(ProfileError::PathBoundaryViolation);
             }
             if libc::fchmod(dir_fd, 0o700) != 0 {
                 libc::close(dir_fd);
+                if created {
+                    libc::unlinkat(root_fd, folder_c.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                libc::close(root_fd);
                 return Err(ProfileError::Io(
                     std::io::Error::last_os_error().to_string(),
                 ));
             }
             libc::close(dir_fd);
-            (dir_st.st_dev as u64, dir_st.st_ino as u64)
+            libc::close(root_fd);
+            (dir_st.st_dev as u64, dir_st.st_ino as u64, created)
         };
 
         let expected_path = self.root.join(&folder);
         let handle = ProfileHandle {
             kind,
             id: id.to_ascii_lowercase(),
-            data_dir: expected_path,
+            data_dir: expected_path.clone(),
             dev,
             ino,
         };
-        handle.verify_directory_identity()?;
+        if let Err(error) = handle.verify_directory_identity() {
+            if created
+                && let Ok(meta) = fs::symlink_metadata(&expected_path)
+                && !meta.file_type().is_symlink()
+                && meta.dev() == dev
+                && meta.ino() == ino
+            {
+                fs::remove_dir(&expected_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+            }
+            return Err(error);
+        }
         Ok(handle)
     }
 
@@ -424,17 +447,36 @@ impl ProfileManager {
         }
         let folder = Self::folder_name(kind, id);
         let dir = self.root.join(&folder);
-        if let Ok(meta) = fs::symlink_metadata(&dir)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-        {
-            return Err(ProfileError::PathBoundaryViolation);
-        }
-        fs::create_dir_all(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
-        let Some((_dir_h, dev, ino)) = win_dir::open_pinned_dir(&dir)? else {
-            return Err(ProfileError::PathBoundaryViolation);
+        let created = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(ProfileError::Io(error.to_string())),
         };
-        let canon = fs::canonicalize(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let pinned = match win_dir::open_pinned_dir(&dir) {
+            Ok(Some(pinned)) => pinned,
+            Ok(None) | Err(_) => {
+                if created {
+                    let _ = fs::remove_dir(&dir);
+                }
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+        };
+        let (dir_h, dev, ino) = pinned;
+        let canon = match fs::canonicalize(&dir) {
+            Ok(canon) => canon,
+            Err(error) => {
+                drop(dir_h);
+                if created {
+                    let _ = fs::remove_dir(&dir);
+                }
+                return Err(ProfileError::Io(error.to_string()));
+            }
+        };
         if !canon.starts_with(&self.root) || canon == self.root {
+            drop(dir_h);
+            if created {
+                let _ = fs::remove_dir(&dir);
+            }
             return Err(ProfileError::PathBoundaryViolation);
         }
         let handle = ProfileHandle {
@@ -444,7 +486,21 @@ impl ProfileManager {
             dev,
             ino,
         };
-        handle.verify_directory_identity()?;
+        let verification = handle.verify_directory_identity();
+        drop(dir_h);
+        if let Err(error) = verification {
+            let same_directory = created
+                && win_dir::open_pinned_dir(&dir).ok().flatten().is_some_and(
+                    |(current_handle, current_dev, current_ino)| {
+                        drop(current_handle);
+                        current_dev == dev && current_ino == ino
+                    },
+                );
+            if same_directory {
+                fs::remove_dir(&dir).map_err(|cleanup| ProfileError::Io(cleanup.to_string()))?;
+            }
+            return Err(error);
+        }
         Ok(handle)
     }
 
@@ -462,18 +518,40 @@ impl ProfileManager {
                 return Err(ProfileError::PathBoundaryViolation);
             }
         }
-        fs::create_dir_all(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
-        let canon = fs::canonicalize(&dir).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let created = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(ProfileError::Io(error.to_string())),
+        };
+        let canon = match fs::canonicalize(&dir) {
+            Ok(canon) => canon,
+            Err(error) => {
+                if created {
+                    let _ = fs::remove_dir(&dir);
+                }
+                return Err(ProfileError::Io(error.to_string()));
+            }
+        };
         if !canon.starts_with(&self.root) || canon == self.root {
+            if created {
+                let _ = fs::remove_dir(&dir);
+            }
             return Err(ProfileError::PathBoundaryViolation);
         }
-        Ok(ProfileHandle {
+        let handle = ProfileHandle {
             kind,
             id: id.to_ascii_lowercase(),
             data_dir: canon,
             dev: 0,
             ino: 0,
-        })
+        };
+        if let Err(error) = handle.verify_directory_identity() {
+            if created {
+                let _ = fs::remove_dir(&dir);
+            }
+            return Err(error);
+        }
+        Ok(handle)
     }
 
     /// Genuinely read-only lookup for an existing profile without creating directories,

@@ -129,6 +129,10 @@ impl AuthContext {
         self.token.as_str()
     }
 
+    pub fn has_capability(&self, capability: Capability) -> bool {
+        self.granted.contains(&capability)
+    }
+
     pub fn verify(&self, envelope: &IpcEnvelope) -> Result<(), IpcError> {
         if !self.token.verify_hex(&envelope.token) {
             return Err(IpcError::InvalidToken);

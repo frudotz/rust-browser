@@ -13,19 +13,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
-#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rb_core::SecurityInvariants;
 use rb_core::crypto::SecretToken;
 #[cfg(any(unix, windows))]
 use rb_core::crypto::zeroize_bytes;
-use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse};
+use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse, MAX_FRAME_BYTES};
 #[cfg(unix)]
 use rb_core::ipc::{BoundPrivateSocket, bind_private_unix_socket, verify_peer_uid};
 #[cfg(any(unix, windows))]
@@ -48,7 +45,9 @@ pub mod workflow;
 
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+pub const MAX_CONCURRENT_WORKERS: usize = 8;
 pub const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WORKFLOW_RESPONSE_TIMEOUT: Duration = Duration::from_secs(65);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditMethod {
@@ -68,10 +67,12 @@ pub enum AuditReason {
     Ok,
     AuthFailed,
     CapabilityMismatch,
+    CapabilityDenied,
     BackpressureQueued,
     HumanProfileForbidden,
     SandboxUnavailable,
     PolicyRejected,
+    ResponseTooLarge,
     InvalidRequest,
     ExecutionError,
 }
@@ -102,6 +103,7 @@ pub struct DaemonState {
     pub worker_bin: Option<PathBuf>,
     pub workflow: workflow::AgentWorkflowOrchestrator,
     pub admission_backpressure: AtomicBool,
+    pub active_workers: AtomicUsize,
     pub active_sessions: Mutex<BTreeMap<String, ProfileHandle>>,
     pub audit_log: Mutex<VecDeque<AuditEntry>>,
     audit_seq: std::sync::atomic::AtomicU64,
@@ -137,6 +139,7 @@ impl DaemonState {
             auth_policy: ExternalAuthPolicy::default(),
             worker_bin,
             admission_backpressure: AtomicBool::new(false),
+            active_workers: AtomicUsize::new(0),
             active_sessions: Mutex::new(BTreeMap::new()),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             audit_seq: std::sync::atomic::AtomicU64::new(0),
@@ -181,6 +184,7 @@ impl DaemonState {
         if log.len() >= MAX_AUDIT_ENTRIES {
             log.pop_front();
         }
+
         let seq = self.audit_seq.fetch_add(1, Ordering::Relaxed) + 1;
         log.push_back(AuditEntry {
             seq,
@@ -190,6 +194,27 @@ impl DaemonState {
             allowed,
             reason,
         });
+    }
+
+    fn try_acquire_worker(&self) -> Option<ActiveWorkerGuard<'_>> {
+        if self.admission_backpressure.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut active = self.active_workers.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_CONCURRENT_WORKERS {
+                return None;
+            }
+            match self.active_workers.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ActiveWorkerGuard(&self.active_workers)),
+                Err(observed) => active = observed,
+            }
+        }
     }
 
     pub fn handle_envelope(&self, peer: AuditPeerIdentity, env: &IpcEnvelope) -> IpcResponse {
@@ -315,6 +340,12 @@ impl DaemonState {
                     Ok(serde_json::to_value(doc).unwrap())
                 }
                 AuditMethod::ReaderSanitize => {
+                    let _worker_guard = self.try_acquire_worker().ok_or_else(|| {
+                        (
+                            AuditReason::BackpressureQueued,
+                            "new work queued: daemon worker capacity is unavailable".into(),
+                        )
+                    })?;
                     let Some(ref bin) = self.worker_bin else {
                         return Err((
                             AuditReason::SandboxUnavailable,
@@ -349,6 +380,12 @@ impl DaemonState {
                     Ok(serde_json::to_value(doc).unwrap())
                 }
                 AuditMethod::WorkflowRun => {
+                    let _worker_guard = self.try_acquire_worker().ok_or_else(|| {
+                        (
+                            AuditReason::BackpressureQueued,
+                            "new work queued: daemon worker capacity is unavailable".into(),
+                        )
+                    })?;
                     let req: workflow::AgentWorkflowRequest =
                         serde_json::from_value(env.params.clone()).map_err(|_| {
                             (
@@ -356,6 +393,11 @@ impl DaemonState {
                                 "invalid workflow request".into(),
                             )
                         })?;
+                    if req.cdp_session_id.is_some()
+                        && !self.auth.has_capability(Capability::CdpNavigate)
+                    {
+                        return Err((AuditReason::CapabilityDenied, "capability_denied".into()));
+                    }
                     let result = self.workflow.run(req).map_err(|e| {
                         let reason = match e {
                             workflow::AgentWorkflowError::InvalidRequest => {
@@ -442,6 +484,33 @@ impl DaemonState {
 
         match res {
             Ok(val) => {
+                let response = IpcResponse {
+                    request_id: env.request_id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                };
+                let serialized_len = serde_json::to_vec(&response)
+                    .map(|payload| payload.len())
+                    .unwrap_or(usize::MAX);
+                if serialized_len > MAX_FRAME_BYTES {
+                    self.record_audit(
+                        peer,
+                        audit_method,
+                        env.required_capability,
+                        false,
+                        AuditReason::ResponseTooLarge,
+                    );
+                    return (
+                        IpcResponse {
+                            request_id: env.request_id,
+                            ok: false,
+                            result: None,
+                            error: Some("response_too_large".into()),
+                        },
+                        AuditReason::ResponseTooLarge,
+                    );
+                }
                 self.record_audit(
                     peer,
                     audit_method,
@@ -449,15 +518,7 @@ impl DaemonState {
                     true,
                     AuditReason::Ok,
                 );
-                (
-                    IpcResponse {
-                        request_id: env.request_id,
-                        ok: true,
-                        result: Some(val),
-                        error: None,
-                    },
-                    AuditReason::Ok,
-                )
+                (response, AuditReason::Ok)
             }
             Err((reason, err)) => {
                 self.record_audit(peer, audit_method, env.required_capability, false, reason);
@@ -475,6 +536,102 @@ impl DaemonState {
     }
 }
 
+#[cfg(unix)]
+struct AbsoluteDeadlineReader<'a> {
+    stream: &'a mut std::os::unix::net::UnixStream,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl std::io::Read for AbsoluteDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "IPC frame deadline exceeded",
+                ));
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut descriptor = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+            if ready == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "IPC frame deadline exceeded",
+                ));
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                break;
+            }
+        }
+        let read = self.stream.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC frame deadline exceeded",
+            ));
+        }
+        Ok(read)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod absolute_deadline_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn slow_drip_cannot_extend_unix_ipc_frame_deadline() {
+        let (mut reader_stream, mut writer) = UnixStream::pair().unwrap();
+        let writer_thread = std::thread::spawn(move || {
+            for byte in [1u8, 2, 3, 4] {
+                std::thread::sleep(Duration::from_millis(20));
+                if std::io::Write::write_all(&mut writer, &[byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = AbsoluteDeadlineReader {
+            stream: &mut reader_stream,
+            deadline: Instant::now() + Duration::from_millis(30),
+        };
+        let mut bytes = [0u8; 4];
+        let error = reader.read_exact(&mut bytes).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        writer_thread.join().unwrap();
+    }
+}
+
+struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Serve a single authenticated connection with bounded socket read/write timeouts.
 #[cfg(unix)]
 pub fn handle_unix_connection(
@@ -485,7 +642,10 @@ pub fn handle_unix_connection(
     stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
     let peer_uid = verify_peer_uid(&stream)?;
     loop {
-        let env: IpcEnvelope = match read_frame(&mut stream) {
+        let env: IpcEnvelope = match read_frame(&mut AbsoluteDeadlineReader {
+            stream: &mut stream,
+            deadline: Instant::now() + SOCKET_IO_TIMEOUT,
+        }) {
             Ok(e) => e,
             Err(IpcError::Io(ref io_err))
                 if matches!(
@@ -788,6 +948,22 @@ impl DaemonClient {
             self.stream
                 .set_read_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
         }
+        #[cfg(windows)]
+        if method == "workflow.run" {
+            self.stream
+                .set_read_deadline(Some(Instant::now() + WORKFLOW_RESPONSE_TIMEOUT));
+        }
+        #[cfg(unix)]
+        let resp: IpcResponse = read_frame(&mut AbsoluteDeadlineReader {
+            stream: &mut self.stream,
+            deadline: Instant::now()
+                + if method == "workflow.run" {
+                    WORKFLOW_RESPONSE_TIMEOUT
+                } else {
+                    SOCKET_IO_TIMEOUT
+                },
+        })?;
+        #[cfg(windows)]
         let resp: IpcResponse = read_frame(&mut self.stream)?;
         #[cfg(windows)]
         self.stream.set_read_deadline(None);

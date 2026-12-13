@@ -28,9 +28,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use filter::ContentFilter;
 use rb_core::crypto::{CryptoError, SecretToken, ct_eq};
 use rb_core::net_policy::{NetPolicyError, NetworkPolicy, canonical_host, is_blocked_ip};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +47,11 @@ pub const MAX_INFO_RESPONSES: usize = 4;
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 64;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_GLOBAL_ACTIVE_PROXY_WORKERS: usize = 128;
+const MAX_GLOBAL_ACTIVE_PROXY_TASKS: usize = 128;
+const PROXY_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+static GLOBAL_ACTIVE_PROXY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_ACTIVE_PROXY_TASKS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -155,16 +162,98 @@ struct ProxyRuntime {
     filter: ContentFilter,
     stats: Arc<ProxyStats>,
     active_conns: AtomicUsize,
-    shutdown: AtomicBool,
+    next_stream_id: AtomicUsize,
+    active_streams: Mutex<HashMap<usize, TcpStream>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct ActiveConnGuard {
     runtime: Arc<ProxyRuntime>,
+    stream_id: usize,
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
+        self.runtime
+            .active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.stream_id);
         self.runtime.active_conns.fetch_sub(1, Ordering::AcqRel);
+        GLOBAL_ACTIVE_PROXY_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TrackedStreamGuard<'a> {
+    runtime: &'a ProxyRuntime,
+    stream_id: usize,
+}
+
+struct ProxyTaskGuard;
+
+impl Drop for ProxyTaskGuard {
+    fn drop(&mut self) {
+        GLOBAL_ACTIVE_PROXY_TASKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_proxy_task() -> Option<ProxyTaskGuard> {
+    let mut active = GLOBAL_ACTIVE_PROXY_TASKS.load(Ordering::Acquire);
+    loop {
+        if active >= MAX_GLOBAL_ACTIVE_PROXY_TASKS {
+            return None;
+        }
+        match GLOBAL_ACTIVE_PROXY_TASKS.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ProxyTaskGuard),
+            Err(observed) => active = observed,
+        }
+    }
+}
+
+fn run_cancellable_proxy_task<T: Send + 'static>(
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+    task: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T, u16> + Send + 'static,
+) -> Result<T, u16> {
+    let guard = try_acquire_proxy_task().ok_or(503u16)?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let task_shutdown = Arc::clone(&shutdown);
+    thread::Builder::new()
+        .name("rb-net-proxy-task".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = sender.send(task(deadline, task_shutdown));
+        })
+        .map_err(|_| 503u16)?;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(503);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(504);
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(502),
+        }
+    }
+}
+
+impl Drop for TrackedStreamGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.stream_id);
     }
 }
 
@@ -190,7 +279,9 @@ impl LocalEnforcementProxy {
             filter,
             stats: Arc::clone(&stats),
             active_conns: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
+            next_stream_id: AtomicUsize::new(1),
+            active_streams: Mutex::new(HashMap::new()),
+            shutdown: Arc::new(AtomicBool::new(false)),
         });
 
         let rt = Arc::clone(&runtime);
@@ -229,9 +320,23 @@ impl LocalEnforcementProxy {
 
     fn stop_inner(&mut self) {
         self.runtime.shutdown.store(true, Ordering::Release);
+        {
+            let streams = self
+                .runtime
+                .active_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for stream in streams.values() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
+        }
+        let deadline = Instant::now() + PROXY_SHUTDOWN_WAIT;
+        while self.runtime.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -257,7 +362,19 @@ fn accept_loop(listener: TcpListener, rt: Arc<ProxyRuntime>) {
                 }
                 let guard = ActiveConnGuard {
                     runtime: Arc::clone(&rt),
+                    stream_id: rt.next_stream_id.fetch_add(1, Ordering::Relaxed),
                 };
+                let tracked_stream = match stream.try_clone() {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        drop(guard);
+                        continue;
+                    }
+                };
+                rt.active_streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(guard.stream_id, tracked_stream);
                 let rt_worker = Arc::clone(&rt);
                 let _ = thread::Builder::new()
                     .name("rb-net-proxy-conn".into())
@@ -278,9 +395,25 @@ fn accept_loop(listener: TcpListener, rt: Arc<ProxyRuntime>) {
 
 fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     let limit = rt.cfg.max_active_connections.max(1);
+    let mut global = GLOBAL_ACTIVE_PROXY_WORKERS.load(Ordering::Acquire);
+    loop {
+        if global >= MAX_GLOBAL_ACTIVE_PROXY_WORKERS {
+            return false;
+        }
+        match GLOBAL_ACTIVE_PROXY_WORKERS.compare_exchange_weak(
+            global,
+            global + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => global = observed,
+        }
+    }
     let mut cur = rt.active_conns.load(Ordering::Acquire);
     loop {
         if cur >= limit {
+            GLOBAL_ACTIVE_PROXY_WORKERS.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
         match rt.active_conns.compare_exchange_weak(
@@ -295,31 +428,65 @@ fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     }
 }
 
+fn track_proxy_stream<'a>(
+    runtime: &'a ProxyRuntime,
+    stream: &TcpStream,
+) -> io::Result<TrackedStreamGuard<'a>> {
+    let stream_id = runtime.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    runtime
+        .active_streams
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(stream_id, stream.try_clone()?);
+    Ok(TrackedStreamGuard { runtime, stream_id })
+}
+
 /// Read raw header bytes up to `\r\n\r\n` with BOTH byte limit AND true per-syscall absolute deadline.
 fn read_raw_header_bytes(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, u16> {
     let mut raw = Vec::new();
     let mut single = [0u8; 1];
     loop {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(503);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(408);
         }
         let remaining = deadline.saturating_duration_since(now);
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        let timeout = (if shutdown.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        })
+        .max(Duration::from_millis(1));
+        let _ = reader.get_ref().set_read_timeout(Some(timeout));
 
-        let n = reader.read(&mut single).map_err(|e| {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
-                408u16
-            } else {
-                400u16
+        let n = match reader.read(&mut single) {
+            Ok(n) => n,
+            Err(error)
+                if shutdown.is_some()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                continue;
             }
-        })?;
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(408);
+            }
+            Err(_) => return Err(400),
+        };
         if n == 0 {
             return Err(400);
         }
@@ -347,8 +514,9 @@ struct ParsedRequest {
 fn parse_http_request(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<ParsedRequest, u16> {
-    let raw = read_raw_header_bytes(reader, deadline)?;
+    let raw = read_raw_header_bytes(reader, deadline, Some(shutdown))?;
     let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
     let mut req = httparse::Request::new(&mut hdr_buf);
     match req.parse(&raw) {
@@ -389,8 +557,9 @@ struct ParsedResponse {
 fn parse_http_response(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Result<ParsedResponse, u16> {
-    let raw = read_raw_header_bytes(reader, deadline).map_err(|_| 502u16)?;
+    let raw = read_raw_header_bytes(reader, deadline, Some(shutdown)).map_err(|_| 502u16)?;
     let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
     let mut resp = httparse::Response::new(&mut hdr_buf);
     match resp.parse(&raw) {
@@ -455,6 +624,7 @@ fn extract_dynamic_connection_tokens(headers: &[(String, String)]) -> Result<Vec
 fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     let _ = stream.set_read_timeout(Some(rt.cfg.io_timeout));
     let _ = stream.set_write_timeout(Some(rt.cfg.io_timeout));
+    let operation_deadline = Instant::now() + rt.cfg.io_timeout + rt.cfg.connect_timeout;
 
     let Ok(mut writer_stream) = stream.try_clone() else {
         return;
@@ -462,7 +632,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     let mut reader = BufReader::new(stream);
     let header_deadline = Instant::now() + rt.cfg.io_timeout;
 
-    let parsed = match parse_http_request(&mut reader, header_deadline) {
+    let parsed = match parse_http_request(&mut reader, header_deadline, &rt.shutdown) {
         Ok(p) => p,
         Err(code) => {
             rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
@@ -539,6 +709,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             reader,
             &mut writer_stream,
             rt,
+            operation_deadline,
         );
     } else {
         handle_http_forward(
@@ -550,6 +721,7 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             &mut reader,
             &mut writer_stream,
             rt,
+            operation_deadline,
         );
     }
 }
@@ -651,7 +823,18 @@ fn enforce_loopback_port_restriction(ip: IpAddr, port: u16, cfg: &ProxyConfig) -
     cfg.allowed_loopback_ports.contains(&port)
 }
 
-fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<SocketAddr>), u16> {
+fn resolve_and_pin_url(
+    raw_url: &str,
+    cfg: &ProxyConfig,
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(Url, Vec<SocketAddr>), u16> {
+    if shutdown.load(Ordering::Acquire) {
+        return Err(503);
+    }
+    if Instant::now() >= deadline {
+        return Err(504);
+    }
     let url = cfg
         .net_policy
         .validate_url_syntax(raw_url)
@@ -680,11 +863,17 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
             {
                 return Err(403);
             }
-            let addrs: Vec<IpAddr> = (dom, port)
-                .to_socket_addrs()
-                .map_err(|_| 502u16)?
-                .map(|sa| sa.ip())
-                .collect();
+            let domain = dom.to_string();
+            let addrs: Vec<IpAddr> =
+                run_cancellable_proxy_task(deadline, shutdown, move |deadline, shutdown| {
+                    if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return Err(504);
+                    }
+                    (domain.as_str(), port)
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.map(|address| address.ip()).collect())
+                        .map_err(|_| 502u16)
+                })?;
             if addrs.is_empty() {
                 return Err(502);
             }
@@ -706,15 +895,33 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
     }
 }
 
-fn connect_pinned_any(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
-    let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no pinned addresses");
-    for addr in addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
+fn connect_pinned_any(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+) -> Result<TcpStream, u16> {
+    let addrs = addrs.to_vec();
+    run_cancellable_proxy_task(deadline, shutdown, move |deadline, shutdown| {
+        let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no pinned addresses");
+        for addr in addrs {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(503);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(504);
+            }
+            match TcpStream::connect_timeout(&addr, remaining) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_err = error,
+            }
         }
-    }
-    Err(last_err)
+        if last_err.kind() == io::ErrorKind::TimedOut {
+            Err(504)
+        } else {
+            Err(502)
+        }
+    })
 }
 
 fn handle_connect(
@@ -723,6 +930,7 @@ fn handle_connect(
     client_reader: BufReader<TcpStream>,
     client_writer: &mut TcpStream,
     rt: &ProxyRuntime,
+    deadline: Instant,
 ) {
     let Some((host_display, port)) = parse_authority(authority) else {
         rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
@@ -763,18 +971,27 @@ fn handle_connect(
     }
 
     // 2. NetworkPolicy syntax + DNS + all-IP validation + pinned IP dial!
-    let (_url, pinned_addrs) = match resolve_and_pin_url(&synthetic_url, &rt.cfg) {
-        Ok(v) => v,
-        Err(code) => {
-            if code == 403 {
-                rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+    let (_url, pinned_addrs) =
+        match resolve_and_pin_url(&synthetic_url, &rt.cfg, deadline, Arc::clone(&rt.shutdown)) {
+            Ok(v) => v,
+            Err(code) => {
+                if code == 403 {
+                    rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
+                return;
             }
-            let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
-            return;
-        }
-    };
+        };
 
-    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, rt.cfg.connect_timeout) else {
+    if rt.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, deadline, Arc::clone(&rt.shutdown))
+    else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
+    let Ok(_upstream_guard) = track_proxy_stream(rt, &upstream) else {
         let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
         return;
     };
@@ -1066,6 +1283,7 @@ fn handle_http_forward(
     client_reader: &mut BufReader<TcpStream>,
     client_writer: &mut TcpStream,
     rt: &ProxyRuntime,
+    deadline: Instant,
 ) {
     if !matches!(
         method,
@@ -1123,7 +1341,12 @@ fn handle_http_forward(
     }
 
     // 3. Resolve DNS ONCE, validate ALL IPs + loopback port policy, and connect to pinned IP!
-    let (url, pinned_addrs) = match resolve_and_pin_url(parsed_url.as_str(), &rt.cfg) {
+    let (url, pinned_addrs) = match resolve_and_pin_url(
+        parsed_url.as_str(),
+        &rt.cfg,
+        deadline,
+        Arc::clone(&rt.shutdown),
+    ) {
         Ok(v) => v,
         Err(code) => {
             if code == 403 {
@@ -1147,7 +1370,15 @@ fn handle_http_forward(
         }
     }
 
-    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, rt.cfg.connect_timeout) else {
+    if rt.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, deadline, Arc::clone(&rt.shutdown))
+    else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
+    let Ok(_upstream_guard) = track_proxy_stream(rt, &upstream) else {
         let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
         return;
     };
@@ -1204,7 +1435,7 @@ fn handle_http_forward(
     let resp_deadline = Instant::now() + rt.cfg.io_timeout;
     let mut info_count = 0usize;
     let resp_headers = loop {
-        let parsed = match parse_http_response(&mut up_reader, resp_deadline) {
+        let parsed = match parse_http_response(&mut up_reader, resp_deadline, &rt.shutdown) {
             Ok(h) => h,
             Err(_) => {
                 let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
@@ -1284,7 +1515,14 @@ fn handle_http_forward(
                 let _ = write_error_response(client_writer, 403, "Forbidden", Some("adblock"));
                 return;
             }
-            if resolve_and_pin_url(next_url.as_str(), &rt.cfg).is_err() {
+            if resolve_and_pin_url(
+                next_url.as_str(),
+                &rt.cfg,
+                deadline,
+                Arc::clone(&rt.shutdown),
+            )
+            .is_err()
+            {
                 rt.stats.blocked_redirect.fetch_add(1, Ordering::Relaxed);
                 let _ =
                     write_error_response(client_writer, 403, "Forbidden", Some("redirect-policy"));
@@ -1447,6 +1685,48 @@ mod tests {
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
+    }
+
+    #[test]
+    fn proxy_shutdown_cancels_tracked_workers_and_releases_capacity() {
+        let proxy =
+            LocalEnforcementProxy::start(ProxyConfig::default(), ContentFilter::empty()).unwrap();
+        let runtime = Arc::clone(&proxy.runtime);
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.write_all(b"G").unwrap();
+        for _ in 0..50 {
+            if runtime.active_conns.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runtime.active_conns.load(Ordering::Acquire), 1);
+        drop(proxy);
+        assert_eq!(runtime.active_conns.load(Ordering::Acquire), 0);
+        assert!(runtime.active_streams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_task_wait_observes_shared_shutdown_before_deadline() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result: Result<(), u16> = run_cancellable_proxy_task(
+            started + Duration::from_secs(1),
+            shutdown,
+            |_, shutdown| loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(503);
+                }
+                thread::sleep(Duration::from_millis(1));
+            },
+        );
+        assert_eq!(result, Err(503));
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 
     #[test]

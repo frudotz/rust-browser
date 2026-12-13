@@ -8,11 +8,11 @@ use std::thread;
 use rb_agent_daemon::bind_and_serve_unix_socket;
 #[cfg(windows)]
 use rb_agent_daemon::bind_and_serve_windows_pipe;
-use rb_agent_daemon::{DaemonClient, DaemonState};
+use rb_agent_daemon::{AuditPeerIdentity, AuditReason, DaemonClient, DaemonState};
 use rb_core::crypto::SecretToken;
 #[cfg(unix)]
 use rb_core::ipc::bind_private_unix_socket;
-use rb_core::ipc::{AuthContext, Capability};
+use rb_core::ipc::{AuthContext, Capability, IpcEnvelope};
 use serde_json::{Value, json};
 
 fn worker_binary_path() -> PathBuf {
@@ -160,7 +160,7 @@ fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() 
             profile_kind: rb_core::profile::ProfileKind::Ephemeral,
             profile_path: None,
             previous_hash: None,
-            cdp_pipe: None,
+            cdp_session_id: None,
         });
     assert!(matches!(
         oversized_request,
@@ -221,57 +221,120 @@ fn authenticated_ipc_runs_sandboxed_reader_and_ephemeral_workflow_fail_closed() 
     assert!(!serialized_audit.contains(&token_string));
 }
 
-#[cfg(unix)]
 #[test]
-fn workflow_runs_typed_cdp_pipe_exchange_and_rejects_tcp_cdp() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-
+fn workflow_cdp_request_requires_cdp_navigate_capability() {
     let tmp = tempfile::tempdir().unwrap();
-    let cdp_root = tmp.path().join("cdp-pipes");
-    std::fs::create_dir_all(&cdp_root).unwrap();
-    let endpoint = cdp_root.join("mock-cdp.sock");
-    let listener = UnixListener::bind(&endpoint).unwrap();
-    let target_url = "https://example.com/cdp-page";
+    let token = SecretToken::generate().unwrap();
+    let token_text = token.as_str().to_string();
+    let auth = AuthContext::new(token, [Capability::WorkflowRun]);
+    let state = DaemonState::new(auth, tmp.path().join("profiles"), None).unwrap();
+    let request = IpcEnvelope {
+        token: token_text,
+        required_capability: Capability::WorkflowRun,
+        request_id: 17,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>test</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_session_id":"cdp-0123456789abcdef01234567"
+        }),
+    };
+    let (response, reason) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+    assert!(!response.ok);
+    assert_eq!(response.error.as_deref(), Some("capability_denied"));
+    assert_eq!(reason, AuditReason::CapabilityDenied);
+}
 
-    let responder = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        loop {
-            let mut frame = Vec::new();
-            if reader.read_until(0, &mut frame).unwrap() == 0 {
-                break;
-            }
-            if frame.last() == Some(&0) {
-                frame.pop();
-            }
-            let request: Value = serde_json::from_slice(&frame).unwrap();
-            let id = request["id"].as_u64().unwrap();
-            let method = request["method"].as_str().unwrap();
-            let result = match method {
-                "Target.getTargets" => json!({
-                    "targetInfos": [{ "type": "page", "targetId": "page-1" }]
-                }),
-                "Target.attachToTarget" => json!({ "sessionId": "page-session-1" }),
-                "Page.navigate" => json!({ "frameId": "frame-1" }),
-                "Runtime.evaluate" => json!({
-                    "result": { "type": "string", "value": target_url }
-                }),
-                other => panic!("unexpected CDP method: {other}"),
-            };
-            let response = serde_json::to_vec(&json!({ "id": id, "result": result })).unwrap();
-            stream.write_all(&response).unwrap();
-            stream.write_all(&[0]).unwrap();
-            stream.flush().unwrap();
-            if method == "Runtime.evaluate" {
-                break;
-            }
-        }
-    });
+#[test]
+fn worker_admission_backpressure_blocks_reader_and_workflow_before_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = SecretToken::generate().unwrap();
+    let token_text = token.as_str().to_string();
+    let auth = AuthContext::new(token, [Capability::ReaderSanitize, Capability::WorkflowRun]);
+    let state = DaemonState::new(auth, tmp.path().join("profiles"), None).unwrap();
+    state.active_workers.store(
+        rb_agent_daemon::MAX_CONCURRENT_WORKERS,
+        std::sync::atomic::Ordering::Release,
+    );
 
+    for (capability, method, params) in [
+        (
+            Capability::ReaderSanitize,
+            "reader.sanitize",
+            json!({"url":"https://example.com/","html":"<p>x</p>"}),
+        ),
+        (
+            Capability::WorkflowRun,
+            "workflow.run",
+            json!({
+                "target_url":"https://example.com/",
+                "html":"<p>x</p>",
+                "profile_kind":"Ephemeral"
+            }),
+        ),
+    ] {
+        let request = IpcEnvelope {
+            token: token_text.clone(),
+            required_capability: capability,
+            request_id: 1,
+            method: method.into(),
+            params,
+        };
+        let (response, reason) =
+            state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+        assert!(!response.ok);
+        assert_eq!(reason, AuditReason::BackpressureQueued);
+    }
+    assert_eq!(
+        state
+            .active_workers
+            .load(std::sync::atomic::Ordering::Acquire),
+        rb_agent_daemon::MAX_CONCURRENT_WORKERS
+    );
+}
+
+#[test]
+fn oversized_workflow_response_returns_stable_error_and_audits_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = SecretToken::generate().unwrap();
+    let token_text = token.as_str().to_string();
+    let auth = AuthContext::new(token, [Capability::WorkflowRun]);
+    let state = DaemonState::new(
+        auth,
+        tmp.path().join("profiles"),
+        Some(worker_binary_path()),
+    )
+    .unwrap();
+    let html = format!("<p>{}</p>", "x".repeat(600_000));
+    let request = IpcEnvelope {
+        token: token_text,
+        required_capability: Capability::WorkflowRun,
+        request_id: 23,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":html,
+            "profile_kind":"Ephemeral"
+        }),
+    };
+    let (response, reason) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+    assert!(!response.ok);
+    assert_eq!(response.error.as_deref(), Some("response_too_large"));
+    assert_eq!(reason, AuditReason::ResponseTooLarge);
+    let audit = state.audit_log.lock();
+    assert!(!audit.back().unwrap().allowed);
+    assert_eq!(audit.back().unwrap().reason, AuditReason::ResponseTooLarge);
+}
+
+#[test]
+fn workflow_cdp_sessions_are_daemon_registered_and_paths_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
     let token = SecretToken::generate().unwrap();
     let token_string = token.as_str().to_string();
-    let auth = AuthContext::new(token, [Capability::WorkflowRun]);
+    let auth = AuthContext::new(token, [Capability::WorkflowRun, Capability::CdpNavigate]);
     let state = Arc::new(
         DaemonState::new(
             auth,
@@ -280,53 +343,110 @@ fn workflow_runs_typed_cdp_pipe_exchange_and_rejects_tcp_cdp() {
         )
         .unwrap(),
     );
-
-    let socket = tmp.path().join("runtime").join("daemon.sock");
-    let bound = bind_private_unix_socket(&socket).unwrap();
-    let server_state = Arc::clone(&state);
-    let server = thread::spawn(move || bind_and_serve_unix_socket(bound, server_state, Some(1)));
-    let mut client = DaemonClient::connect(&socket, token_string).unwrap();
-
-    let workflow = response(
-        &mut client,
-        Capability::WorkflowRun,
-        "workflow.run",
-        json!({
-            "target_url": target_url,
-            "html":"<html><body><h1>Pipe fixture</h1></body></html>",
-            "profile_kind":"Ephemeral",
-            "cdp_pipe":{
-                "transport":"pipe",
-                "endpoint":endpoint.to_string_lossy()
-            }
-        }),
-    );
-    assert_eq!(workflow["cdp_mode"], "pipe");
+    let (session_id, profile) = state.workflow.reserve_cdp_profile().unwrap();
+    assert!(session_id.starts_with("cdp-"));
+    assert_eq!(profile.kind(), rb_core::profile::ProfileKind::Ephemeral);
+    let profile_path = profile.data_dir().to_path_buf();
+    state.workflow.discard_cdp_profile(&session_id).unwrap();
+    assert!(!profile_path.exists());
 
     for endpoint in [
         "tcp://127.0.0.1:9222",
-        "--remote-debugging-port=9222",
         "http://127.0.0.1:9222",
+        "../escape.sock",
+        "/tmp/alias.sock",
+        "--remote-debugging-port=9222",
     ] {
-        let rejected = client
-            .call(
-                Capability::WorkflowRun,
-                "workflow.run",
-                json!({
-                    "target_url": target_url,
-                    "html":"<p>no</p>",
-                    "profile_kind":"Ephemeral",
-                    "cdp_pipe":{
-                        "transport":"pipe",
-                        "endpoint":endpoint
-                    }
-                }),
-            )
-            .unwrap();
-        assert!(!rejected.ok, "TCP CDP endpoint was accepted: {endpoint}");
+        let request = IpcEnvelope {
+            token: token_string.clone(),
+            required_capability: Capability::WorkflowRun,
+            request_id: 1,
+            method: "workflow.run".into(),
+            params: json!({
+                "target_url":"https://example.com/",
+                "html":"<p>no</p>",
+                "profile_kind":"Ephemeral",
+                "cdp_session_id":endpoint
+            }),
+        };
+        let (response, _) =
+            state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &request);
+        assert!(
+            !response.ok,
+            "unsafe CDP session id was accepted: {endpoint}"
+        );
+        assert_eq!(response.error.as_deref(), Some("invalid_request"));
+    }
+    let raw_endpoint_fields = IpcEnvelope {
+        token: token_string.clone(),
+        required_capability: Capability::WorkflowRun,
+        request_id: 4,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>no</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_socket_path":"/tmp/daemon.sock",
+            "cdp_endpoint":"tcp://127.0.0.1:9222",
+            "chrome_args":["--remote-debugging-port=9222"]
+        }),
+    };
+    let (response, _) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &raw_endpoint_fields);
+    assert_eq!(response.error.as_deref(), Some("invalid workflow request"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let symlink_path = tmp.path().join("profile-symlink");
+        symlink(tmp.path(), &symlink_path).unwrap();
+        let symlink_profile = IpcEnvelope {
+            token: token_string.clone(),
+            required_capability: Capability::WorkflowRun,
+            request_id: 5,
+            method: "workflow.run".into(),
+            params: json!({
+                "target_url":"https://example.com/",
+                "html":"<p>no</p>",
+                "profile_kind":"Ephemeral",
+                "profile_path":symlink_path
+            }),
+        };
+        let (response, _) =
+            state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &symlink_profile);
+        assert_eq!(response.error.as_deref(), Some("invalid_request"));
     }
 
-    drop(client);
-    responder.join().unwrap();
-    server.join().unwrap().unwrap();
+    let legacy_endpoint = IpcEnvelope {
+        token: token_string.clone(),
+        required_capability: Capability::WorkflowRun,
+        request_id: 2,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>no</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_pipe":{"transport":"pipe","endpoint":"/tmp/daemon.sock"}
+        }),
+    };
+    let (response, _) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &legacy_endpoint);
+    assert_eq!(response.error.as_deref(), Some("invalid workflow request"));
+
+    let missing_registration = IpcEnvelope {
+        token: token_string,
+        required_capability: Capability::WorkflowRun,
+        request_id: 3,
+        method: "workflow.run".into(),
+        params: json!({
+            "target_url":"https://example.com/",
+            "html":"<p>no</p>",
+            "profile_kind":"Ephemeral",
+            "cdp_session_id":"cdp-0123456789abcdef01234567"
+        }),
+    };
+    let (response, _) =
+        state.handle_envelope_with_reason(AuditPeerIdentity::UnixUid(1), &missing_registration);
+    assert_eq!(response.error.as_deref(), Some("cdp_pipe_failed"));
 }

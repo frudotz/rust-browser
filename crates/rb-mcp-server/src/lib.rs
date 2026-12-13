@@ -24,6 +24,32 @@ use serde_json::{Value, json};
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 
+struct TemporaryWorkflowRuntime {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TemporaryWorkflowRuntime {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+}
+
+impl Drop for TemporaryWorkflowRuntime {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub struct McpServer {
     pub governor: ResourceGovernor,
     pub net_policy: NetworkPolicy,
@@ -305,39 +331,61 @@ impl McpServer {
             return (true, json!({ "error": "profile_failed" }));
         };
         let root = std::env::temp_dir().join(format!("rb-mcp-workflow-{}", &token.as_str()[..24]));
+        let mut _runtime = TemporaryWorkflowRuntime::new(root.clone());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .is_err()
+            {
+                return (true, json!({ "error": "profile_failed" }));
+            }
+            _runtime.arm();
+        }
+        #[cfg(windows)]
+        let runtime_dir = {
+            let runtime_dir = match rb_core::win_ipc::BoundPrivateRuntimeDir::open_or_create(&root)
+            {
+                Ok(dir) => dir,
+                Err(_) => return (true, json!({ "error": "profile_failed" })),
+            };
+            _runtime.arm();
+            runtime_dir
+        };
+        #[cfg(not(any(unix, windows)))]
+        {
+            if std::fs::create_dir(&root).is_err() {
+                return (true, json!({ "error": "profile_failed" }));
+            }
+            _runtime.arm();
+        }
         let manager = match ProfileManager::new(&root) {
             Ok(manager) => manager,
             Err(_) => return (true, json!({ "error": "profile_failed" })),
         };
         let profile_token = match SecretToken::generate() {
             Ok(token) => token,
-            Err(_) => {
-                let _ = std::fs::remove_dir(&root);
-                return (true, json!({ "error": "profile_failed" }));
-            }
+            Err(_) => return (true, json!({ "error": "profile_failed" })),
         };
         let handle = match manager.open_or_create(
             ProfileKind::Ephemeral,
             &format!("wf-{}", &profile_token.as_str()[..24]),
         ) {
             Ok(handle) => handle,
-            Err(_) => {
-                let _ = std::fs::remove_dir(&root);
-                return (true, json!({ "error": "profile_failed" }));
-            }
+            Err(_) => return (true, json!({ "error": "profile_failed" })),
         };
         if handle.verify_directory_identity().is_err() {
             let _ = manager.destroy_ephemeral(&handle);
-            let _ = std::fs::remove_dir(&root);
             return (true, json!({ "error": "profile_failed" }));
         }
 
-        let source_url = self.net_policy.sanitize_url_for_log(parsed_url.as_str());
         let result = (|| -> Result<Value, &'static str> {
-            let (html, fetched) = match supplied_html {
-                Some(html) => (html.to_string(), false),
-                None => (
-                    fetch_html_via_proxy(
+            let (html, content_source_url, fetched) = match supplied_html {
+                Some(html) => (html.to_string(), parsed_url.to_string(), false),
+                None => {
+                    let fetched = fetch_html_via_proxy(
                         parsed_url.as_str(),
                         &self.net_policy,
                         MAX_INPUT_BYTES,
@@ -347,15 +395,16 @@ impl McpServer {
                         FetchError::PolicyRejected => "policy_rejected",
                         FetchError::TooLarge => "response_too_large",
                         _ => "fetch_failed",
-                    })?,
-                    true,
-                ),
+                    })?;
+                    (fetched.html, fetched.effective_url, true)
+                }
             };
             if html.len() > MAX_INPUT_BYTES {
                 return Err("response_too_large");
             }
+            let content_source_url = self.net_policy.sanitize_url_for_log(&content_source_url);
             let parse_req = ParseRequest {
-                url: source_url.clone(),
+                url: content_source_url.clone(),
                 html: html.clone(),
                 previous_hash: args
                     .get("previous_hash")
@@ -363,7 +412,7 @@ impl McpServer {
                     .map(str::to_string),
             };
             let reader_req = ReaderSanitizeRequest {
-                url: source_url,
+                url: content_source_url,
                 html: html.clone(),
             };
             let semantic = run_sandboxed_parse(worker_bin, &parse_req)
@@ -413,6 +462,8 @@ impl McpServer {
             }))
         })();
         let profile_cleanup = manager.destroy_ephemeral(&handle);
+        #[cfg(windows)]
+        drop(runtime_dir);
         let root_cleanup = std::fs::remove_dir(&root);
         match (result, profile_cleanup, root_cleanup) {
             (Ok(mut output), Ok(()), Ok(())) => {

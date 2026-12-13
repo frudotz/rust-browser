@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rb_core::net_policy::NetworkPolicy;
+use rb_core::{acquire_spawn_fd_lock, crypto::SecretToken};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -16,6 +17,12 @@ use crate::{LocalEnforcementProxy, ProxyConfig, ProxyError};
 
 pub const MAX_AGENT_FETCH_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AGENT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedHtml {
+    pub html: String,
+    pub effective_url: String,
+}
 
 #[derive(Debug, Error)]
 pub enum FetchError {
@@ -69,10 +76,17 @@ fn curl_config(
     proxy: &LocalEnforcementProxy,
     timeout: Duration,
     max_redirects: usize,
-) -> String {
+    result_marker: &str,
+) -> Result<String, FetchError> {
     let credentials = proxy.credentials();
-    format!(
-        "url = \"{url}\"\n\
+    let escape = |value: &str| {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(FetchError::PolicyRejected);
+        }
+        Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
+    };
+    Ok(format!(
+        "url = \"{}\"\n\
          proxy = \"{}\"\n\
          proxy-user = \"{}:{}\"\n\
          proxy-basic = true\n\
@@ -86,11 +100,55 @@ fn curl_config(
          silent = true\n\
          compressed = true\n\
          output = \"-\"\n",
+        escape(url)?,
         proxy.proxy_server_arg(),
         credentials.username(),
         credentials.password(),
         timeout.as_secs_f64()
-    )
+    ) + &format!("write-out = \"\\n{result_marker}:%{{url_effective}}\"\n"))
+}
+
+fn curl_command(binary: PathBuf) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .arg("-q")
+        .arg("-g")
+        .arg("--config")
+        .arg("-")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+fn decode_curl_output(
+    bytes: &[u8],
+    marker: &str,
+    max_bytes: usize,
+    net_policy: &NetworkPolicy,
+) -> Result<FetchedHtml, FetchError> {
+    let trailer = format!("\n{marker}:");
+    let trailer_start = bytes
+        .windows(trailer.len())
+        .rposition(|window| window == trailer.as_bytes())
+        .ok_or(FetchError::RequestFailed)?;
+    let body = &bytes[..trailer_start];
+    if body.len() > max_bytes {
+        return Err(FetchError::TooLarge);
+    }
+    let effective_url = std::str::from_utf8(&bytes[trailer_start + trailer.len()..])
+        .map_err(|_| FetchError::RequestFailed)?;
+    let effective_url = net_policy
+        .validate_url_syntax(effective_url)
+        .map_err(|_| FetchError::PolicyRejected)?;
+    if effective_url.scheme() != "https" {
+        return Err(FetchError::PolicyRejected);
+    }
+    Ok(FetchedHtml {
+        html: String::from_utf8(body.to_vec()).map_err(|_| FetchError::InvalidUtf8)?,
+        effective_url: effective_url.to_string(),
+    })
 }
 
 fn run_curl_bounded(
@@ -99,17 +157,10 @@ fn run_curl_bounded(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, FetchError> {
-    let mut child = Command::new(binary)
-        .arg("-q")
-        .arg("--config")
-        .arg("-")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(ChildGuard)
-        .map_err(|_| FetchError::Launch)?;
+    let spawn_lock = acquire_spawn_fd_lock();
+    let spawned = curl_command(binary).spawn();
+    drop(spawn_lock);
+    let mut child = spawned.map(ChildGuard).map_err(|_| FetchError::Launch)?;
     let mut stdout = child.0.stdout.take().ok_or(FetchError::Launch)?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let output_exceeded = Arc::new(AtomicBool::new(false));
@@ -179,7 +230,7 @@ pub fn fetch_html_via_proxy(
     net_policy: &NetworkPolicy,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<String, FetchError> {
+) -> Result<FetchedHtml, FetchError> {
     if max_bytes > MAX_AGENT_FETCH_BYTES
         || max_bytes == 0
         || timeout.is_zero()
@@ -201,14 +252,22 @@ pub fn fetch_html_via_proxy(
         },
         ContentFilter::empty(),
     )?;
+    let marker = SecretToken::generate()
+        .map_err(|_| FetchError::RequestFailed)?
+        .as_str()
+        .to_string();
     let config = Zeroizing::new(curl_config(
         url.as_str(),
         &proxy,
         timeout,
         net_policy.max_redirects.min(5),
-    ));
-    let bytes = run_curl_bounded(binary, &config, max_bytes, timeout)?;
-    String::from_utf8(bytes).map_err(|_| FetchError::InvalidUtf8)
+        &marker,
+    )?);
+    let output_limit = max_bytes
+        .saturating_add(net_policy.max_url_bytes)
+        .saturating_add(marker.len() + 16);
+    let bytes = run_curl_bounded(binary, &config, output_limit, timeout)?;
+    decode_curl_output(&bytes, &marker, max_bytes, net_policy)
 }
 
 #[cfg(test)]
@@ -303,5 +362,45 @@ mod tests {
                 Err(FetchError::PolicyRejected)
             ));
         }
+    }
+
+    #[test]
+    fn curl_config_handles_bracketed_query_urls_without_globbing() {
+        let proxy =
+            LocalEnforcementProxy::start(ProxyConfig::default(), ContentFilter::empty()).unwrap();
+        let config = curl_config(
+            "https://example.com/?a[0]=1",
+            &proxy,
+            Duration::from_secs(3),
+            2,
+            "marker",
+        )
+        .unwrap();
+        assert!(
+            curl_command(PathBuf::from("curl"))
+                .get_args()
+                .any(|arg| arg == "-g")
+        );
+        assert!(config.contains("url = \"https://example.com/?a[0]=1\""));
+        assert!(config.contains("proxy-user = \""));
+        assert!(config.contains("write-out = \"\\nmarker:%{url_effective}\""));
+    }
+
+    #[test]
+    fn curl_output_returns_policy_validated_effective_url() {
+        let output = b"<p>redirected</p>\nmarker:https://example.com/final?secret=1";
+        let fetched =
+            decode_curl_output(output, "marker", 1024, &NetworkPolicy::default()).unwrap();
+        assert_eq!(fetched.html, "<p>redirected</p>");
+        assert_eq!(fetched.effective_url, "https://example.com/final?secret=1");
+        assert!(matches!(
+            decode_curl_output(
+                b"<p>x</p>\nmarker:file:///etc/passwd",
+                "marker",
+                1024,
+                &NetworkPolicy::default()
+            ),
+            Err(FetchError::RequestFailed) | Err(FetchError::PolicyRejected)
+        ));
     }
 }

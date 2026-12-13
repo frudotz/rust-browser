@@ -81,6 +81,7 @@ const NO_MULTIPLE_TRUSTEE: Dword = 0;
 const TRUSTEE_IS_SID: Dword = 0;
 const TRUSTEE_IS_UNKNOWN: Dword = 0;
 
+const TOKEN_DUPLICATE: Dword = 0x0002;
 const TOKEN_QUERY: Dword = 0x0008;
 const TOKEN_INFORMATION_CLASS_USER: Dword = 1;
 
@@ -240,11 +241,31 @@ unsafe extern "system" {
     ) -> Hresult;
 
     fn DeleteAppContainerProfile(psz_app_container_name: *const u16) -> Hresult;
+
+    fn GetAppContainerFolderPath(
+        psz_app_container_sid: *const u16,
+        ppsz_path: *mut *mut u16,
+    ) -> Hresult;
+
+    fn CreateEnvironmentBlock(
+        lp_environment: *mut *mut c_void,
+        h_token: Handle,
+        b_inherit: Bool,
+    ) -> Bool;
+
+    fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> Bool;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
+
+    fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> Bool;
 
     fn OpenProcessToken(
         process_handle: Handle,
@@ -391,6 +412,26 @@ impl Drop for OwnedLocalAlloc {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+struct OwnedCoTaskMem(*mut c_void);
+impl Drop for OwnedCoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CoTaskMemFree(self.0) };
+        }
+    }
+}
+
+struct OwnedEnvBlock(*mut c_void);
+impl Drop for OwnedEnvBlock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = DestroyEnvironmentBlock(self.0);
+            }
         }
     }
 }
@@ -544,19 +585,194 @@ fn query_windows_system_dirs() -> Result<(String, String), SandboxError> {
     Ok((win_dir, sys_dir))
 }
 
-/// Build a minimal, deterministic, zero-secret Unicode environment block containing ONLY
-/// OS-required system variables (`SystemDrive`, `SystemRoot`, `WINDIR`, `PATH=<System32>`)
-/// so `CreateProcessW(AppContainer)` succeeds without inheriting any user/secret variables (C1).
-fn build_minimal_appcontainer_env(win_dir: &str, sys_dir: &str) -> Result<Vec<u16>, SandboxError> {
+/// Strict non-secret Windows OS baseline variable allowlist for AppContainer startup.
+/// `PATH` is intentionally excluded here and clamped explicitly to `<System32>` so no user or CI
+/// tool paths or credentials ever enter the sandboxed worker environment.
+const ALLOWED_OS_ENV_KEYS: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "DRIVERDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+unsafe fn decode_wide_null_bounded(
+    ptr: *const u16,
+    max_units: usize,
+) -> Result<String, SandboxError> {
+    if ptr.is_null() {
+        return Err(SandboxError::Launch("null wide string pointer".into()));
+    }
+    let mut len = 0usize;
+    while len < max_units {
+        // SAFETY: caller guarantees `ptr` points to a NUL-terminated UTF-16 buffer.
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == max_units {
+        return Err(SandboxError::Launch(
+            "unterminated wide string from Win32 API".into(),
+        ));
+    }
+    // SAFETY: `len` UTF-16 code units precede the observed NUL terminator.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16(slice)
+        .map_err(|_| SandboxError::Launch("non-UTF16 string from Win32 API".into()))
+}
+
+fn query_appcontainer_folder_path(ac_sid: *mut c_void) -> Result<String, SandboxError> {
+    let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(ac_sid, &mut sid_str_ptr) };
+    let _sid_guard = OwnedLocalAlloc(sid_str_ptr.cast());
+    if ok == 0 || sid_str_ptr.is_null() {
+        return Err(SandboxError::Launch(format!(
+            "ConvertSidToStringSidW failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut folder_ptr: *mut u16 = ptr::null_mut();
+    let hr = unsafe { GetAppContainerFolderPath(sid_str_ptr, &mut folder_ptr) };
+    let _folder_guard = OwnedCoTaskMem(folder_ptr.cast());
+    if hr != 0 || folder_ptr.is_null() {
+        return Err(SandboxError::Launch(format!(
+            "GetAppContainerFolderPath failed (hr=0x{:08x})",
+            hr as u32
+        )));
+    }
+    unsafe { decode_wide_null_bounded(folder_ptr, 32_768) }
+}
+
+unsafe fn parse_wide_env_block(env_ptr: *const u16) -> Result<Vec<(String, String)>, SandboxError> {
+    if env_ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    const MAX_CODE_UNITS: usize = 1_048_576;
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset < MAX_CODE_UNITS {
+        // SAFETY: `CreateEnvironmentBlock` returns a double-NUL-terminated UTF-16 block.
+        let first = unsafe { *env_ptr.add(offset) };
+        if first == 0 {
+            return Ok(entries);
+        }
+        let start = offset;
+        while offset < MAX_CODE_UNITS && unsafe { *env_ptr.add(offset) } != 0 {
+            offset += 1;
+        }
+        if offset >= MAX_CODE_UNITS {
+            return Err(SandboxError::Launch(
+                "unterminated Windows environment block".into(),
+            ));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(env_ptr.add(start), offset - start) };
+        offset += 1; // advance past entry NUL
+        if let Ok(entry) = String::from_utf16(slice)
+            && let Some((k, v)) = entry.split_once('=')
+            && !k.is_empty()
+        {
+            entries.push((k.to_string(), v.to_string()));
+        }
+    }
+    Err(SandboxError::Launch(
+        "Windows environment block exceeded safety bound".into(),
+    ))
+}
+
+/// Filter OS-provided environment entries down to `ALLOWED_OS_ENV_KEYS`, clamp `PATH` to
+/// `<System32>`, guarantee baseline system & AppContainer profile variables required by
+/// `CreateProcessInternalW` / `BasepAppContainerEnvironmentExtension`, sort case-insensitively,
+/// and encode as a double-NUL-terminated UTF-16 environment block (C1).
+fn filter_os_environment_entries(
+    raw_entries: Vec<(String, String)>,
+    win_dir: &str,
+    sys_dir: &str,
+    ac_folder: Option<&str>,
+) -> Result<Vec<u16>, SandboxError> {
+    use std::collections::BTreeMap;
+
+    // BTreeMap keyed by ASCII uppercase guarantees case-insensitive sorted order and deduplication.
+    let mut filtered: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in raw_entries {
+        if k.contains('\0') || v.contains('\0') || k.contains('=') {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if ALLOWED_OS_ENV_KEYS.contains(&upper.as_str()) {
+            filtered.insert(upper, (k, v));
+        }
+    }
+
     let sys_drive = win_dir.get(..2).unwrap_or("C:");
-    let entries = [
-        format!("PATH={sys_dir}"),
-        format!("SystemDrive={sys_drive}"),
-        format!("SystemRoot={win_dir}"),
-        format!("WINDIR={win_dir}"),
-    ];
+    // Always pin deterministic OS system variables and minimal System32-only PATH.
+    filtered.insert("PATH".into(), ("PATH".into(), sys_dir.to_string()));
+    filtered.insert(
+        "SYSTEMDRIVE".into(),
+        ("SystemDrive".into(), sys_drive.to_string()),
+    );
+    filtered.insert(
+        "SYSTEMROOT".into(),
+        ("SystemRoot".into(), win_dir.to_string()),
+    );
+    filtered.insert("WINDIR".into(), ("WINDIR".into(), win_dir.to_string()));
+    filtered
+        .entry("OS".into())
+        .or_insert_with(|| ("OS".into(), "Windows_NT".to_string()));
+    filtered
+        .entry("COMSPEC".into())
+        .or_insert_with(|| ("ComSpec".into(), format!("{sys_dir}\\cmd.exe")));
+
+    // Ensure AppContainer profile redirection variables exist even on headless accounts without
+    // registry user-profile environment defaults so BasepAppContainerEnvironmentExtension succeeds.
+    if let Some(ac) = ac_folder {
+        let ac_temp = format!("{ac}\\Temp");
+        filtered
+            .entry("LOCALAPPDATA".into())
+            .or_insert_with(|| ("LOCALAPPDATA".into(), ac.to_string()));
+        filtered
+            .entry("APPDATA".into())
+            .or_insert_with(|| ("APPDATA".into(), ac.to_string()));
+        filtered
+            .entry("USERPROFILE".into())
+            .or_insert_with(|| ("USERPROFILE".into(), ac.to_string()));
+        filtered
+            .entry("TEMP".into())
+            .or_insert_with(|| ("TEMP".into(), ac_temp.clone()));
+        filtered
+            .entry("TMP".into())
+            .or_insert_with(|| ("TMP".into(), ac_temp));
+    }
+
     let mut block = Vec::new();
-    for entry in entries {
+    for (k, v) in filtered.into_values() {
+        let entry = format!("{k}={v}");
         if entry.contains('\0') {
             return Err(SandboxError::Launch(
                 "NUL byte in Windows environment entry".into(),
@@ -567,6 +783,43 @@ fn build_minimal_appcontainer_env(win_dir: &str, sys_dir: &str) -> Result<Vec<u1
     }
     block.push(0);
     Ok(block)
+}
+
+/// Build a zero-secret, deterministic Unicode environment block for `CreateProcessW(AppContainer)`
+/// by querying `CreateEnvironmentBlock(user_token, bInherit = FALSE)` (zero parent process
+/// environment inheritance) and filtering strictly against `ALLOWED_OS_ENV_KEYS` (C1).
+fn build_sanitized_appcontainer_env(
+    ac_sid: *mut c_void,
+    win_dir: &str,
+    sys_dir: &str,
+) -> Result<Vec<u16>, SandboxError> {
+    let mut raw_tok: Handle = ptr::null_mut();
+    let ok = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut raw_tok,
+        )
+    };
+    if ok == 0 {
+        return Err(SandboxError::Launch(format!(
+            "OpenProcessToken(env) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let tok = OwnedWinHandle::new(raw_tok)?;
+
+    let mut raw_env: *mut c_void = ptr::null_mut();
+    let ok_env = unsafe { CreateEnvironmentBlock(&mut raw_env, tok.raw(), 0) };
+    let _env_guard = OwnedEnvBlock(raw_env);
+    let raw_entries = if ok_env != 0 && !raw_env.is_null() {
+        unsafe { parse_wide_env_block(raw_env.cast::<u16>())? }
+    } else {
+        Vec::new()
+    };
+
+    let ac_folder = query_appcontainer_folder_path(ac_sid).ok();
+    filter_os_environment_entries(raw_entries, win_dir, sys_dir, ac_folder.as_deref())
 }
 
 /// Microsoft C/C++ command-line argument quoting for `CreateProcessW`.
@@ -951,7 +1204,6 @@ pub(crate) fn run_windows_appcontainer_bounded(
     }
 
     let (win_dir, sys_dir) = query_windows_system_dirs()?;
-    let mut minimal_env = build_minimal_appcontainer_env(&win_dir, &sys_dir)?;
     let sys_dir_w = to_wide_null(&sys_dir)?;
 
     // Declaration order guarantees reverse Drop order:
@@ -959,6 +1211,7 @@ pub(crate) fn run_windows_appcontainer_bounded(
     //   2) `pin_handle` closes before `_stage_dir_guard` removes the staging dir
     //   3) `ac_profile` deletes the ephemeral AppContainer profile & frees SID last!
     let ac_profile = create_ephemeral_appcontainer_profile()?;
+    let mut minimal_env = build_sanitized_appcontainer_env(ac_profile.sid, &win_dir, &sys_dir)?;
     let (_stage_dir_guard, staged_exe, pin_handle) =
         stage_protected_appcontainer_image(&canonical, &ac_profile)?;
     let job = configure_hardened_job()?;
@@ -1287,4 +1540,75 @@ pub(crate) fn run_windows_appcontainer_bounded(
         });
     }
     Ok(stdout_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_env_strips_secrets_clamps_path_and_sorts_double_null() {
+        let raw = vec![
+            ("GITHUB_TOKEN".into(), "ghp_secret123".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "supersecret".into()),
+            ("PATH".into(), r"C:\Users\dev\bin;C:\Tools".into()),
+            ("USERPROFILE".into(), r"C:\Users\runner".into()),
+            (
+                "LOCALAPPDATA".into(),
+                r"C:\Users\runner\AppData\Local".into(),
+            ),
+            ("windir".into(), r"C:\Wrong".into()),
+        ];
+        let block = filter_os_environment_entries(
+            raw,
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            Some(r"C:\Users\runner\AppData\Local\Packages\Test\AC"),
+        )
+        .expect("sanitized env block");
+        assert!(block.ends_with(&[0, 0]), "must end with double NUL");
+        let parsed = unsafe { parse_wide_env_block(block.as_ptr()) }.expect("parse back");
+        assert!(
+            !parsed
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("GITHUB_TOKEN"))
+        );
+        assert!(
+            !parsed
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("AWS_SECRET_ACCESS_KEY"))
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == r"C:\Windows\System32")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|(k, v)| k == "SystemRoot" && v == r"C:\Windows")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|(k, v)| k == "WINDIR" && v == r"C:\Windows")
+        );
+        assert!(parsed.iter().any(|(k, _)| k == "TEMP"));
+        assert!(parsed.iter().any(|(k, _)| k == "TMP"));
+        // Verify case-insensitive ascending sort required by CreateProcessW
+        let keys: Vec<String> = parsed.iter().map(|(k, _)| k.to_ascii_uppercase()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn windows_arg_quoting_handles_spaces_quotes_and_backslashes() {
+        assert_eq!(quote_windows_arg("plain").unwrap(), "plain");
+        assert_eq!(
+            quote_windows_arg(r#"C:\Program Files\a "b"\"#).unwrap(),
+            r#""C:\Program Files\a \"b\"\\""#
+        );
+        assert!(quote_windows_arg("bad\0arg").is_err());
+    }
 }

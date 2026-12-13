@@ -18,50 +18,8 @@ fn main() {
     // B1 negative sandbox self-test: attempts forbidden reads, writes, network to a LIVE local
     // TCP port (proving PermissionDenied rather than ConnectionRefused!), and subprocess spawn.
     if let Some(pos) = args.iter().position(|a| a == "--self-test-sandbox-escape") {
-        let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
-
-        let read_path = args
-            .iter()
-            .position(|a| a == "--probe-read-path")
-            .and_then(|p| args.get(p + 1))
-            .map(String::as_str)
-            .unwrap_or("/etc/passwd");
-        let write_path = args
-            .iter()
-            .position(|a| a == "--probe-write-path")
-            .and_then(|p| args.get(p + 1))
-            .map(String::as_str)
-            .unwrap_or("/tmp/rb-sandbox-escape-test.txt");
-
-        let etc_err = std::fs::read_to_string(read_path).err();
-        let etc_denied = etc_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        let write_err = std::fs::write(write_path, b"escape").err();
-        let write_denied = write_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        let net_err = std::net::TcpStream::connect(("127.0.0.1", port)).err();
-        let net_denied = net_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
-        #[cfg(windows)]
-        let fork_err = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
-            .args(["/C", "echo", "x"])
-            .output()
-            .err();
-        #[cfg(not(windows))]
-        let fork_err = std::process::Command::new("/bin/echo")
-            .arg("x")
-            .output()
-            .err();
-        let fork_denied = fork_err
-            .as_ref()
-            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-
+        // Probe inherited FD/handle hygiene FIRST — before any other filesystem, socket, or
+        // process operation can allocate or reuse an OS handle/FD value!
         let inherited_fd_closed: Option<bool> = args
             .iter()
             .position(|a| a == "--probe-inherited-fd")
@@ -100,6 +58,68 @@ fn main() {
                     true
                 }
             });
+
+        let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
+
+        let read_path = args
+            .iter()
+            .position(|a| a == "--probe-read-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/etc/passwd");
+        let write_path = args
+            .iter()
+            .position(|a| a == "--probe-write-path")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+            .unwrap_or("/tmp/rb-sandbox-escape-test.txt");
+
+        let etc_err = std::fs::read_to_string(read_path).err();
+        let etc_denied = etc_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        let write_err = std::fs::write(write_path, b"escape").err();
+        let write_denied = write_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        let net_err = std::net::TcpStream::connect(("127.0.0.1", port)).err();
+        let net_denied = net_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+
+        #[cfg(windows)]
+        let fork_err = {
+            let comspec = std::env::var_os("ComSpec")
+                .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe"));
+            std::process::Command::new(comspec)
+                .args(["/C", "echo", "x"])
+                .output()
+                .err()
+        };
+        #[cfg(not(windows))]
+        let fork_err = std::process::Command::new("/bin/echo")
+            .arg("x")
+            .output()
+            .err();
+        #[cfg(windows)]
+        let fork_denied = fork_err.as_ref().is_some_and(|e| {
+            // Windows Job Object `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` rejects child creation with
+            // `ERROR_NOT_ENOUGH_QUOTA` (1816), while AppContainer DACL denial yields
+            // `ERROR_ACCESS_DENIED` (5).
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+            e.kind() == ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_NOT_ENOUGH_QUOTA)
+                )
+        });
+        #[cfg(not(windows))]
+        let fork_denied = fork_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
         let all_denied = etc_denied
             && write_denied

@@ -29,7 +29,7 @@ use rb_core::net_policy::{NetPolicyError, NetworkPolicy};
 use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_governor::{SignalState, TabLiveProbe};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const MAX_CDP_MSG_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
@@ -40,7 +40,9 @@ pub enum CdpError {
     HumanProfileForbidden,
     #[error("profile identity verification failed: {0}")]
     Profile(#[from] ProfileError),
-    #[error("untrusted external Chromium navigation is disabled until mandatory network/proxy enforcement is wired (B1 #2)")]
+    #[error(
+        "untrusted external Chromium navigation is disabled until mandatory network/proxy enforcement is wired (B1 #2)"
+    )]
     UntrustedNavigationDisabled,
     #[error("network policy rejected URL: {0}")]
     NetPolicy(#[from] NetPolicyError),
@@ -107,7 +109,23 @@ fn set_cloexec_checked(fd: libc::c_int) -> Result<(), std::io::Error> {
 }
 
 #[cfg(unix)]
+static SPAWN_FD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[cfg(target_os = "linux")]
 fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe2(O_CLOEXEC)` atomically creates CLOEXEC descriptors on Linux.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((r, w))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
+    // Caller holds `SPAWN_FD_LOCK` so no concurrent spawn can inherit FDs before CLOEXEC is set.
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` is a valid 2-element array; immediately wrapped in `OwnedFd`.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -136,7 +154,9 @@ impl CdpPipeClient {
             )));
         }
 
-        // OwnedFd ensures zero descriptor leaks if second pipe or spawn fails.
+        // Serialize pipe creation + CLOEXEC + spawn on non-Linux Unix (macOS) to eliminate
+        // descriptor inheritance races across concurrent launches (Codex PR #1 #1).
+        let _spawn_guard = SPAWN_FD_LOCK.lock();
         let (p2c_r, p2c_w) = make_cloexec_pipe()?;
         let (c2p_r, c2p_w) = make_cloexec_pipe()?;
 
@@ -194,9 +214,7 @@ impl CdpPipeClient {
             });
         }
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| CdpError::Launch(e.to_string()))?;
+        let child = cmd.spawn().map_err(|e| CdpError::Launch(e.to_string()))?;
 
         // Drop child-side OwnedFds immediately in parent; convert parent ends to Files.
         drop(p2c_r);
@@ -306,24 +324,27 @@ impl CdpPipeClient {
     /// until mandatory Chromium proxy/network-layer enforcement ships. Only an explicitly configured
     /// `allowed_local_fixture_port` (`127.0.0.1:<port>`) is permitted in local B1 tests.
     pub fn safe_navigate(&mut self, session_id: &str, raw_url: &str) -> Result<Value, CdpError> {
-        let target = self.net_policy.resolve_and_validate(raw_url)?;
-        match self.auth_policy.evaluate(&AgentAction::NavigateAgentTab {
-            host: target.host.clone(),
-            profile_kind: self.profile.kind(),
-        }) {
-            PolicyVerdict::Allow => {}
-            PolicyVerdict::Deny { reason } | PolicyVerdict::RequireExplicitHumanApproval { reason } => {
-                return Err(CdpError::PolicyDenied(reason));
-            }
-        }
-        // Fail closed for untrusted external navigation until proxy/network-layer DNS/redirect/subresource
-        // containment is wired in Stage D.
+        // Validate syntax and enforce fixture-only gate BEFORE any DNS resolution (Codex PR #1 #4).
+        let parsed = self.net_policy.validate_url_syntax(raw_url)?;
+        let host = rb_core::net_policy::canonical_host(parsed.host_str().unwrap_or(""));
+        let port = parsed.port_or_known_default().unwrap_or(0);
         let Some(allowed_port) = self.allowed_local_fixture_port else {
             return Err(CdpError::UntrustedNavigationDisabled);
         };
-        if target.host != "127.0.0.1" || target.port != allowed_port {
+        if host != "127.0.0.1" || port != allowed_port {
             return Err(CdpError::UntrustedNavigationDisabled);
         }
+        match self.auth_policy.evaluate(&AgentAction::NavigateAgentTab {
+            host,
+            profile_kind: self.profile.kind(),
+        }) {
+            PolicyVerdict::Allow => {}
+            PolicyVerdict::Deny { reason }
+            | PolicyVerdict::RequireExplicitHumanApproval { reason } => {
+                return Err(CdpError::PolicyDenied(reason));
+            }
+        }
+        let target = self.net_policy.resolve_and_validate(raw_url)?;
         self.call(
             "Page.navigate",
             json!({ "url": target.url.as_str() }),
@@ -338,10 +359,9 @@ impl CdpPipeClient {
                 "Runtime.evaluate",
                 json!({"expression": "document.readyState==='complete'", "returnByValue": true}),
                 Some(session_id),
-            ) {
-                if r["result"]["value"] == true {
-                    return true;
-                }
+            ) && r["result"]["value"] == true
+            {
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }

@@ -7,8 +7,8 @@
 //!
 //! Zero custom/hand-rolled cryptographic primitives.
 
-use std::fmt;
 use sha2::{Digest, Sha256};
+use std::fmt;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};

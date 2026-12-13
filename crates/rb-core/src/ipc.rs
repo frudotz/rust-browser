@@ -8,6 +8,7 @@
 //! 5. Constant-time 256-bit bearer token + capability check; redacted `Debug` impls.
 //! 6. Strict frame size bound (`MAX_FRAME_BYTES = 1 MiB`) enforced BEFORE reading/allocating.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 #[cfg(unix)]
@@ -19,7 +20,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::SecretToken;
@@ -150,10 +150,10 @@ pub struct BoundPrivateSocket {
 #[cfg(unix)]
 impl Drop for BoundPrivateSocket {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
-            if meta.file_type().is_socket() {
-                let _ = fs::remove_file(&self.socket_path);
-            }
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(&self.socket_path);
         }
     }
 }
@@ -165,17 +165,23 @@ pub fn bind_private_unix_socket(socket_path: &Path) -> Result<BoundPrivateSocket
     let parent = socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| IpcError::UnsafeSocketPath("socket path must have a dedicated parent directory".into()))?;
+        .ok_or_else(|| {
+            IpcError::UnsafeSocketPath("socket path must have a dedicated parent directory".into())
+        })?;
 
     // Reject symlink parent directories; create if absent with mode 0700.
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(IpcError::UnsafeSocketPath("parent is not a real directory".into()));
+                return Err(IpcError::UnsafeSocketPath(
+                    "parent is not a real directory".into(),
+                ));
             }
             let euid = unsafe { libc::geteuid() };
             if meta.uid() != euid {
-                return Err(IpcError::UnsafeSocketPath("parent directory not owned by current user".into()));
+                return Err(IpcError::UnsafeSocketPath(
+                    "parent directory not owned by current user".into(),
+                ));
             }
             if (meta.mode() & 0o077) != 0 {
                 return Err(IpcError::UnsafeSocketPath(
@@ -237,7 +243,9 @@ pub fn bind_private_unix_socket(socket_path: &Path) -> Result<BoundPrivateSocket
 pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), IpcError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            return Err(IpcError::UnsafeSocketPath("token file path is a symlink".into()));
+            return Err(IpcError::UnsafeSocketPath(
+                "token file path is a symlink".into(),
+            ));
         }
         fs::remove_file(path)?;
     }

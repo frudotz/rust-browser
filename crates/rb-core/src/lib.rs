@@ -34,7 +34,7 @@ pub enum EngineTier {
 }
 
 /// Hard-coded safety invariants carried forward from Phase 0.2/0.3 security audits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityInvariants {
     /// B2: K2 form/state snapshot protocol remains strictly DISABLED.
     pub k2_snapshots_enabled: bool,
@@ -46,16 +46,4 @@ pub struct SecurityInvariants {
     pub network_blitz_enabled: bool,
     /// Production remote debugging TCP port must remain DISABLED.
     pub remote_debugging_tcp_port_enabled: bool,
-}
-
-impl Default for SecurityInvariants {
-    fn default() -> Self {
-        Self {
-            k2_snapshots_enabled: false,
-            e3_process_per_site_default: false,
-            alloy_shim_extensions_enabled: false,
-            network_blitz_enabled: false,
-            remote_debugging_tcp_port_enabled: false,
-        }
-    }
 }

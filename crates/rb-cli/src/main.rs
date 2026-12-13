@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 use rb_agent_daemon::DaemonClient;
+use rb_core::SecurityInvariants;
 #[cfg(unix)]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
-use rb_core::SecurityInvariants;
 use rb_mcp_server::McpServer;
-use rb_parser_worker::sandbox::run_sandboxed_parse;
 use rb_parser_worker::ParseRequest;
+use rb_parser_worker::sandbox::run_sandboxed_parse;
 
 fn find_sibling_worker() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -47,7 +47,10 @@ fn main() {
                     })
                 ),
                 Err(e) => {
-                    println!("{}", serde_json::json!({"ok": false, "error": e.to_string()}));
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
                     std::process::exit(1);
                 }
             }
@@ -59,7 +62,9 @@ fn main() {
             };
             // B1 #1: fail closed if OS-sandboxed parser worker is missing!
             let Some(bin) = find_sibling_worker() else {
-                eprintln!("error: sandboxed rb-parser-worker binary not found (in-process parsing forbidden)");
+                eprintln!(
+                    "error: sandboxed rb-parser-worker binary not found (in-process parsing forbidden)"
+                );
                 std::process::exit(1);
             };
             let html = std::fs::read_to_string(path).unwrap_or_else(|e| {
@@ -100,7 +105,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match client.call(Capability::GovernorRead, "daemon.invariants", serde_json::json!({})) {
+            match client.call(
+                Capability::GovernorRead,
+                "daemon.invariants",
+                serde_json::json!({}),
+            ) {
                 Ok(resp) => {
                     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
                     if !resp.ok {
@@ -128,11 +137,21 @@ fn main() {
         _ => {
             eprintln!("rb-cli {}", env!("CARGO_PKG_VERSION"));
             eprintln!("Commands:");
-            eprintln!("  status                                    Print security invariants and live footprint");
-            eprintln!("  validate-url <url>                        Validate URL syntax/scheme/SSRF policy (no DNS)");
-            eprintln!("  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker");
-            eprintln!("  daemon-invariants <sock> <token_file>     Query authenticated daemon invariants");
-            eprintln!("  mcp                                       Serve MCP JSON-RPC 2.0 on stdio");
+            eprintln!(
+                "  status                                    Print security invariants and live footprint"
+            );
+            eprintln!(
+                "  validate-url <url>                        Validate URL syntax/scheme/SSRF policy (no DNS)"
+            );
+            eprintln!(
+                "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"
+            );
+            eprintln!(
+                "  daemon-invariants <sock> <token_file>     Query authenticated daemon invariants"
+            );
+            eprintln!(
+                "  mcp                                       Serve MCP JSON-RPC 2.0 on stdio"
+            );
         }
     }
 }

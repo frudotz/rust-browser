@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 #[cfg(unix)]
-use rb_agent_daemon::{serve_unix_socket, DaemonClient, DaemonState};
+use rb_agent_daemon::{DaemonClient, DaemonState, serve_unix_socket};
 #[cfg(target_os = "macos")]
 use rb_cdp::{CdpError, CdpLaunchConfig, CdpPipeClient};
 #[cfg(unix)]
@@ -22,14 +22,14 @@ use rb_core::ipc::{AuthContext, Capability};
 use rb_core::net_policy::NetworkPolicy;
 #[cfg(target_os = "macos")]
 use rb_core::profile::{ProfileKind, ProfileManager};
+#[cfg(target_os = "macos")]
+use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 #[cfg(unix)]
 use rb_governor::{SignalState, TabLiveProbe};
 #[cfg(target_os = "macos")]
-use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
+use rb_parser_worker::ParseRequest;
 #[cfg(target_os = "macos")]
 use rb_parser_worker::sandbox::{build_sandboxed_command, run_sandboxed_parse};
-#[cfg(target_os = "macos")]
-use rb_parser_worker::ParseRequest;
 #[cfg(unix)]
 use serde_json::json;
 
@@ -63,7 +63,11 @@ fn b1_non_macos_parser_sandbox_fails_closed() {
 #[test]
 fn b1_parser_worker_seatbelt_permission_denied_against_live_tcp_and_fs() {
     let bin = worker_binary_path();
-    assert!(bin.is_file(), "rb-parser-worker binary missing: {}", bin.display());
+    assert!(
+        bin.is_file(),
+        "rb-parser-worker binary missing: {}",
+        bin.display()
+    );
 
     // Bind a REAL listening TCP socket on 127.0.0.1 so an unsandboxed connect WOULD succeed!
     // Inside Seatbelt, connecting to this live port MUST specifically fail with PermissionDenied!
@@ -125,6 +129,7 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
         tok,
         [
             Capability::GovernorRead,
+            Capability::GovernorEvict,
             Capability::ParseSemantic,
             Capability::SessionManage,
         ],
@@ -150,10 +155,11 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
 
     // Conn 1: wrong bearer token rejected
     let mut bad = DaemonClient::connect(&sock_path, "wrong-token").unwrap();
-    assert!(!bad
-        .call(Capability::GovernorRead, "daemon.invariants", json!({}))
-        .unwrap()
-        .ok);
+    assert!(
+        !bad.call(Capability::GovernorRead, "daemon.invariants", json!({}))
+            .unwrap()
+            .ok
+    );
     drop(bad);
 
     // Conn 2: missing worker fails closed, human profile rejected, ephemeral session created & destroyed!
@@ -167,7 +173,10 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
             json!({"url": "https://example.com/", "html": "<h1>x</h1>"}),
         )
         .unwrap();
-    assert!(!no_worker.ok, "parse.semantic must fail closed without sandboxed worker");
+    assert!(
+        !no_worker.ok,
+        "parse.semantic must fail closed without sandboxed worker"
+    );
 
     // Human profile creation MUST be rejected
     let human_denied = client
@@ -205,9 +214,12 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
         .unwrap();
     assert!(closed.ok);
     assert_eq!(closed.result.unwrap()["ephemeral_destroyed"], true);
-    assert!(!eph_dir.exists(), "ephemeral directory must be removed on close");
+    assert!(
+        !eph_dir.exists(),
+        "ephemeral directory must be removed on close"
+    );
 
-    // Trigger governor backpressure (protected tab > 512 MiB default budget) -> session.create queued!
+    // GovernorRead evaluation MUST NOT mutate global admission_backpressure (Codex PR #1 #3)
     let mut big_protected = TabLiveProbe::all_unknown();
     big_protected.form_dirty = SignalState::Active;
     let gov_resp = client
@@ -228,6 +240,22 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
         .unwrap();
     assert!(gov_resp.ok);
     assert_eq!(gov_resp.result.unwrap()["queue_new_work"], true);
+    assert!(
+        !state
+            .admission_backpressure
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "read-only GovernorRead must NOT mutate admission_backpressure"
+    );
+
+    // Privileged GovernorEvict explicitly applies backpressure -> blocks session.create!
+    let applied = client
+        .call(
+            Capability::GovernorEvict,
+            "governor.apply_backpressure",
+            json!({"queue_new_work": true}),
+        )
+        .unwrap();
+    assert!(applied.ok);
 
     let queued = client
         .call(
@@ -236,7 +264,10 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
             json!({"kind": "Ephemeral"}),
         )
         .unwrap();
-    assert!(!queued.ok, "admission backpressure must block new session creation");
+    assert!(
+        !queued.ok,
+        "admission backpressure must block new session creation"
+    );
     drop(client);
 
     // Conn 3: method/capability mismatch rejected
@@ -291,7 +322,9 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
 
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ProfileManager::new(tmp.path()).unwrap();
-    let agent_profile = mgr.open_or_create(ProfileKind::Agent, "b1-cdp-test").unwrap();
+    let agent_profile = mgr
+        .open_or_create(ProfileKind::Agent, "b1-cdp-test")
+        .unwrap();
 
     let cfg = CdpLaunchConfig {
         chrome_binary: chrome,
@@ -305,14 +338,16 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         ..Default::default()
     };
 
-    let mut cdp = CdpPipeClient::launch(agent_profile, cfg).expect("launch Chrome over FD 3/4 pipe");
+    let mut cdp =
+        CdpPipeClient::launch(agent_profile, cfg).expect("launch Chrome over FD 3/4 pipe");
     let sid = cdp.attach_initial_page().expect("attach initial page");
 
     // 1. Dangerous schemes, IMDS, AND untrusted external URLs ALL fail closed! (Codex #2)
     assert!(cdp.safe_navigate(&sid, "file:///etc/passwd").is_err());
-    assert!(cdp
-        .safe_navigate(&sid, "https://169.254.169.254/latest/meta-data/")
-        .is_err());
+    assert!(
+        cdp.safe_navigate(&sid, "https://169.254.169.254/latest/meta-data/")
+            .is_err()
+    );
     assert!(matches!(
         cdp.safe_navigate(&sid, "http://127.0.0.1:1/other-port"),
         Err(CdpError::UntrustedNavigationDisabled)

@@ -129,7 +129,7 @@ impl SemanticSink {
     fn attr_val(tag: &Tag, attr_name: &str) -> Option<String> {
         tag.attrs
             .iter()
-            .find(|a| (&*a.name.local).eq_ignore_ascii_case(attr_name))
+            .find(|a| str::eq_ignore_ascii_case(&a.name.local, attr_name))
             .map(|a| a.value.to_string())
     }
 
@@ -189,7 +189,7 @@ impl TokenSink for SemanticSink {
         }
         match token {
             Token::TagToken(tag) => {
-                let name = (&*tag.name).to_ascii_lowercase();
+                let name = str::to_ascii_lowercase(&tag.name);
                 match tag.kind {
                     TagKind::StartTag => {
                         st.elements_seen += 1;

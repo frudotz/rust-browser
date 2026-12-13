@@ -11,32 +11,32 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::atomic::AtomicUsize;
 #[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-#[cfg(unix)]
-use rb_core::crypto::zeroize_bytes;
+use rb_core::SecurityInvariants;
 use rb_core::crypto::SecretToken;
 #[cfg(unix)]
-use rb_core::ipc::{
-    bind_private_unix_socket, read_frame, verify_peer_uid, write_frame, BoundPrivateSocket,
-    IpcError,
-};
+use rb_core::crypto::zeroize_bytes;
 use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse};
+#[cfg(unix)]
+use rb_core::ipc::{
+    BoundPrivateSocket, IpcError, bind_private_unix_socket, read_frame, verify_peer_uid,
+    write_frame,
+};
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::policy::ExternalAuthPolicy;
 use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
-use rb_core::SecurityInvariants;
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
-use rb_parser_worker::sandbox::run_sandboxed_parse;
 use rb_parser_worker::ParseRequest;
+use rb_parser_worker::sandbox::run_sandboxed_parse;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -46,6 +46,7 @@ pub const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum AuditMethod {
     DaemonInvariants,
     GovernorEvaluate,
+    GovernorApplyBackpressure,
     ParseSemantic,
     SessionCreate,
     SessionClose,
@@ -121,8 +122,18 @@ impl DaemonState {
 
     fn classify_method(method: &str) -> (AuditMethod, Option<Capability>) {
         match method {
-            "daemon.invariants" => (AuditMethod::DaemonInvariants, Some(Capability::GovernorRead)),
-            "governor.evaluate" => (AuditMethod::GovernorEvaluate, Some(Capability::GovernorRead)),
+            "daemon.invariants" => (
+                AuditMethod::DaemonInvariants,
+                Some(Capability::GovernorRead),
+            ),
+            "governor.evaluate" => (
+                AuditMethod::GovernorEvaluate,
+                Some(Capability::GovernorRead),
+            ),
+            "governor.apply_backpressure" => (
+                AuditMethod::GovernorApplyBackpressure,
+                Some(Capability::GovernorEvict),
+            ),
             "parse.semantic" => (AuditMethod::ParseSemantic, Some(Capability::ParseSemantic)),
             "session.create" => (AuditMethod::SessionCreate, Some(Capability::SessionManage)),
             "session.close" => (AuditMethod::SessionClose, Some(Capability::SessionManage)),
@@ -196,6 +207,7 @@ impl DaemonState {
                     "admission_backpressure": self.admission_backpressure.load(Ordering::Relaxed)
                 })),
                 AuditMethod::GovernorEvaluate => {
+                    // Strictly read-only: NEVER mutates global admission_backpressure (Codex PR #1 #3).
                     let pressure = match env.params.get("pressure").and_then(Value::as_str) {
                         Some("Warn") => MemoryPressure::Warn,
                         Some("Critical") => MemoryPressure::Critical,
@@ -210,10 +222,21 @@ impl DaemonState {
                             (AuditReason::InvalidRequest, "invalid `tabs` payload".into())
                         })?;
                     let plan = self.governor.evaluate(&tabs, pressure);
-                    // Wire governor backpressure directly into daemon admission control!
-                    self.admission_backpressure
-                        .store(plan.queue_new_work, Ordering::Relaxed);
                     Ok(serde_json::to_value(plan).unwrap())
+                }
+                AuditMethod::GovernorApplyBackpressure => {
+                    let active = env
+                        .params
+                        .get("queue_new_work")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| {
+                            (
+                                AuditReason::InvalidRequest,
+                                "missing boolean `queue_new_work`".into(),
+                            )
+                        })?;
+                    self.admission_backpressure.store(active, Ordering::Relaxed);
+                    Ok(json!({ "admission_backpressure": active }))
                 }
                 AuditMethod::ParseSemantic => {
                     // B1 #1: NEVER fall back to unsandboxed in-process parsing!
@@ -312,9 +335,7 @@ impl DaemonState {
                         Ok(json!({ "closed": false, "ephemeral_destroyed": false }))
                     }
                 }
-                AuditMethod::Unknown => {
-                    Err((AuditReason::InvalidRequest, "unknown method".into()))
-                }
+                AuditMethod::Unknown => Err((AuditReason::InvalidRequest, "unknown method".into())),
             }
         })();
 
@@ -382,7 +403,17 @@ pub fn handle_unix_connection(
     }
 }
 
-/// Bind a private socket and serve bounded concurrent connections.
+#[cfg(unix)]
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+#[cfg(unix)]
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Bind a private socket and serve bounded concurrent connections without leaking JoinHandles (Codex PR #1 #2).
 #[cfg(unix)]
 pub fn bind_and_serve_unix_socket(
     bound: BoundPrivateSocket,
@@ -391,7 +422,7 @@ pub fn bind_and_serve_unix_socket(
 ) -> Result<(), IpcError> {
     let active = Arc::new(AtomicUsize::new(0));
     let mut handled = 0usize;
-    let mut joins = Vec::new();
+    let mut test_joins = Vec::new();
 
     for conn in bound.listener.incoming() {
         let stream = conn?;
@@ -401,20 +432,22 @@ pub fn bind_and_serve_unix_socket(
         }
         active.fetch_add(1, Ordering::Relaxed);
         let st = Arc::clone(&state);
-        let act = Arc::clone(&active);
+        let guard = ActiveConnGuard(Arc::clone(&active));
         let j = std::thread::spawn(move || {
+            let _guard = guard;
             let _ = handle_unix_connection(st, stream);
-            act.fetch_sub(1, Ordering::Relaxed);
         });
-        joins.push(j);
+        if max_connections.is_some() {
+            test_joins.push(j);
+        }
         handled += 1;
-        if let Some(limit) = max_connections {
-            if handled >= limit {
-                break;
-            }
+        if let Some(limit) = max_connections
+            && handled >= limit
+        {
+            break;
         }
     }
-    for j in joins {
+    for j in test_joins {
         let _ = j.join();
     }
     Ok(())

@@ -8,13 +8,13 @@
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
-use rb_core::net_policy::{canonical_host, NetworkPolicy};
-use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_core::SecurityInvariants;
+use rb_core::net_policy::{NetworkPolicy, canonical_host};
+use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
-use rb_parser_worker::sandbox::run_sandboxed_parse;
 use rb_parser_worker::ParseRequest;
-use serde_json::{json, Value};
+use rb_parser_worker::sandbox::run_sandboxed_parse;
+use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
@@ -113,7 +113,10 @@ impl McpServer {
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let (is_error, body) = self.dispatch_tool(name, &args);
                 Some(json!({
                     "jsonrpc": "2.0",
@@ -134,9 +137,10 @@ impl McpServer {
 
     fn dispatch_tool(&self, name: &str, args: &Value) -> (bool, Value) {
         match name {
-            "rb_security_invariants" => {
-                (false, serde_json::to_value(SecurityInvariants::default()).unwrap())
-            }
+            "rb_security_invariants" => (
+                false,
+                serde_json::to_value(SecurityInvariants::default()).unwrap(),
+            ),
             "rb_validate_url_syntax" => {
                 let Some(url_s) = args.get("url").and_then(Value::as_str) else {
                     return (true, json!({ "error": "missing `url`" }));
@@ -175,7 +179,10 @@ impl McpServer {
                     return (true, json!({ "error": "missing `url` or `html`" }));
                 };
                 if let Err(e) = self.net_policy.validate_url_syntax(url_s) {
-                    return (true, json!({ "error": format!("URL policy rejected: {e}") }));
+                    return (
+                        true,
+                        json!({ "error": format!("URL policy rejected: {e}") }),
+                    );
                 }
                 let req = ParseRequest {
                     url: self.net_policy.sanitize_url_for_log(url_s),

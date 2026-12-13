@@ -1,5 +1,6 @@
 //! Strict Agent vs. Human vs. Ephemeral Profile Isolation (B1, cross-platform).
 
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
@@ -8,7 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,9 +22,13 @@ pub enum ProfileKind {
 pub enum ProfileError {
     #[error("invalid profile id `{0}`: must be 1..=48 ASCII alphanumeric, `-` or `_`")]
     InvalidId(String),
-    #[error("profile path escaped root boundary, contained symlink, or failed ownership/inode check")]
+    #[error(
+        "profile path escaped root boundary, contained symlink, or failed ownership/inode check"
+    )]
     PathBoundaryViolation,
-    #[error("cross-profile access denied: caller ({caller:?}:{caller_id}) cannot access ({target:?}:{target_id})")]
+    #[error(
+        "cross-profile access denied: caller ({caller:?}:{caller_id}) cannot access ({target:?}:{target_id})"
+    )]
     CrossProfileDenied {
         caller: ProfileKind,
         caller_id: String,
@@ -100,10 +104,10 @@ impl ProfileManager {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
         use std::os::unix::fs::PermissionsExt;
         let root_path = root.as_ref();
-        if let Ok(meta) = fs::symlink_metadata(root_path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(ProfileError::PathBoundaryViolation);
-            }
+        if let Ok(meta) = fs::symlink_metadata(root_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(ProfileError::PathBoundaryViolation);
         }
         fs::create_dir_all(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
         let canonical = fs::canonicalize(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
@@ -124,10 +128,10 @@ impl ProfileManager {
     #[cfg(not(unix))]
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
         let root_path = root.as_ref();
-        if let Ok(meta) = fs::symlink_metadata(root_path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(ProfileError::PathBoundaryViolation);
-            }
+        if let Ok(meta) = fs::symlink_metadata(root_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(ProfileError::PathBoundaryViolation);
         }
         fs::create_dir_all(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
         let canonical = fs::canonicalize(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
@@ -156,12 +160,17 @@ impl ProfileManager {
     }
 
     #[cfg(unix)]
-    pub fn open_or_create(&self, kind: ProfileKind, id: &str) -> Result<ProfileHandle, ProfileError> {
+    pub fn open_or_create(
+        &self,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<ProfileHandle, ProfileError> {
         Self::validate_id(id)?;
         let folder = Self::folder_name(kind, id);
         let root_c = CString::new(self.root.as_os_str().as_bytes())
             .map_err(|_| ProfileError::PathBoundaryViolation)?;
-        let folder_c = CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let folder_c =
+            CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
 
         let (dev, ino) = unsafe {
             let root_fd = libc::open(
@@ -211,7 +220,9 @@ impl ProfileManager {
             }
             if libc::fchmod(dir_fd, 0o700) != 0 {
                 libc::close(dir_fd);
-                return Err(ProfileError::Io(std::io::Error::last_os_error().to_string()));
+                return Err(ProfileError::Io(
+                    std::io::Error::last_os_error().to_string(),
+                ));
             }
             libc::close(dir_fd);
             (dir_st.st_dev as u64, dir_st.st_ino as u64)
@@ -230,7 +241,11 @@ impl ProfileManager {
     }
 
     #[cfg(not(unix))]
-    pub fn open_or_create(&self, kind: ProfileKind, id: &str) -> Result<ProfileHandle, ProfileError> {
+    pub fn open_or_create(
+        &self,
+        kind: ProfileKind,
+        id: &str,
+    ) -> Result<ProfileHandle, ProfileError> {
         Self::validate_id(id)?;
         let folder = Self::folder_name(kind, id);
         let dir = self.root.join(&folder);

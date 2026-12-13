@@ -1,7 +1,7 @@
 //! SSRF, DNS-rebinding, scheme, canonical host, and redirect validation policy (B1).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -182,7 +182,9 @@ impl NetworkPolicy {
     ) -> Result<ValidatedTarget, NetPolicyError> {
         let url = self.validate_url_syntax(raw)?;
         let host = canonical_host(url.host_str().ok_or(NetPolicyError::MissingHost)?);
-        let port = url.port_or_known_default().ok_or(NetPolicyError::MissingHost)?;
+        let port = url
+            .port_or_known_default()
+            .ok_or(NetPolicyError::MissingHost)?;
         if resolved.is_empty() {
             return Err(NetPolicyError::DnsEmpty(host));
         }
@@ -204,7 +206,9 @@ impl NetworkPolicy {
     pub fn resolve_and_validate(&self, raw: &str) -> Result<ValidatedTarget, NetPolicyError> {
         let url = self.validate_url_syntax(raw)?;
         let host = url.host_str().ok_or(NetPolicyError::MissingHost)?;
-        let port = url.port_or_known_default().ok_or(NetPolicyError::MissingHost)?;
+        let port = url
+            .port_or_known_default()
+            .ok_or(NetPolicyError::MissingHost)?;
         let addrs: Vec<IpAddr> = (host, port)
             .to_socket_addrs()
             .map_err(|e| NetPolicyError::DnsError(host.to_string(), e.to_string()))?
@@ -267,7 +271,10 @@ mod tests {
             "https://user:secret@example.com/",
             "https://localhost./",
         ] {
-            assert!(pol.validate_url_syntax(bad).is_err(), "expected block for {bad}");
+            assert!(
+                pol.validate_url_syntax(bad).is_err(),
+                "expected block for {bad}"
+            );
         }
     }
 

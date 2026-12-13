@@ -1,7 +1,7 @@
 //! Standalone `rb-parser-worker` binary designed to execute inside a deny-default OS sandbox.
 
+use rb_parser_worker::{ParseRequest, parse_semantic};
 use std::io::{self, ErrorKind, Read, Write};
-use rb_parser_worker::{parse_semantic, ParseRequest};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -9,24 +9,30 @@ fn main() {
     // B1 negative sandbox self-test: attempts forbidden reads, writes, network to a LIVE local
     // TCP port (proving PermissionDenied rather than ConnectionRefused!), and subprocess spawn.
     if let Some(pos) = args.iter().position(|a| a == "--self-test-sandbox-escape") {
-        let port: u16 = args
-            .get(pos + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(80);
+        let port: u16 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(80);
 
         let etc_err = std::fs::read_to_string("/etc/passwd").err();
-        let etc_denied = etc_err.as_ref().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let etc_denied = etc_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
         let write_err = std::fs::write("/tmp/rb-sandbox-escape-test.txt", b"escape").err();
-        let write_denied =
-            write_err.as_ref().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let write_denied = write_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
         let net_err = std::net::TcpStream::connect(("127.0.0.1", port)).err();
-        let net_denied = net_err.as_ref().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let net_denied = net_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
-        let fork_err = std::process::Command::new("/bin/echo").arg("x").output().err();
-        let fork_denied =
-            fork_err.as_ref().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let fork_err = std::process::Command::new("/bin/echo")
+            .arg("x")
+            .output()
+            .err();
+        let fork_denied = fork_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
 
         let all_denied = etc_denied && write_denied && net_denied && fork_denied;
         let report = serde_json::json!({

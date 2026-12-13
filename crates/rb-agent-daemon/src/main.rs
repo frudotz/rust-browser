@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(unix)]
-use rb_agent_daemon::{bind_and_serve_unix_socket, DaemonState};
+use rb_agent_daemon::{DaemonState, bind_and_serve_unix_socket};
 #[cfg(unix)]
 use rb_core::crypto::SecretToken;
 #[cfg(unix)]
-use rb_core::ipc::{bind_private_unix_socket, write_private_token_file, AuthContext, Capability};
+use rb_core::ipc::{AuthContext, Capability, bind_private_unix_socket, write_private_token_file};
 use rb_mcp_server::McpServer;
 
 fn find_sibling_worker() -> Option<PathBuf> {

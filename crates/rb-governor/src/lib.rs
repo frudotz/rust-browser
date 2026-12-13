@@ -8,9 +8,9 @@
 //! 3. System memory pressure adaptation (`Normal` -> `Warn` -> `Critical`).
 //! 4. Safety invariants: K2 snapshots OFF; E3 `--process-per-site` OFF by default.
 
-use std::collections::BTreeMap;
 use rb_core::{FunctionalClass, SecurityInvariants};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub mod rusage;
 
@@ -83,7 +83,11 @@ impl TabLiveProbe {
             (self.is_pinned, "pinned", "pinned_unknown"),
             (self.form_dirty, "form_dirty", "form_unknown"),
             (self.media_playing, "media_playing", "media_unknown"),
-            (self.web_audio_active, "web_audio_active", "web_audio_unknown"),
+            (
+                self.web_audio_active,
+                "web_audio_active",
+                "web_audio_unknown",
+            ),
             (self.websocket_open, "websocket_open", "websocket_unknown"),
             (
                 self.notifications_allowed,
@@ -277,7 +281,9 @@ mod tests {
         let plan = gov.evaluate(&tabs, MemoryPressure::Critical);
         assert_eq!(plan.evict_tab_ids, vec!["t-idle".to_string()]);
         assert_eq!(
-            plan.skipped_protected.get("t-unmeasured").map(String::as_str),
+            plan.skipped_protected
+                .get("t-unmeasured")
+                .map(String::as_str),
             Some("websocket_unknown")
         );
         assert!(plan.queue_new_work);
@@ -304,6 +310,9 @@ mod tests {
         assert_eq!(p_norm.evict_tab_ids, vec!["idle-old"]);
 
         let p_crit = gov.evaluate(&tabs, MemoryPressure::Critical);
-        assert_eq!(p_crit.evict_tab_ids, vec!["idle-old", "idle-mid", "idle-new"]);
+        assert_eq!(
+            p_crit.evict_tab_ids,
+            vec!["idle-old", "idle-mid", "idle-new"]
+        );
     }
 }

@@ -138,7 +138,10 @@ pub fn run_sandboxed_parse(
     });
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        let res = stdout.by_ref().take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut buf);
+        let res = stdout
+            .by_ref()
+            .take(MAX_OUTPUT_BYTES + 1)
+            .read_to_end(&mut buf);
         res.map(|_| buf)
     });
 
@@ -159,7 +162,7 @@ pub fn run_sandboxed_parse(
             Err(e) => return Err(SandboxError::Launch(e.to_string())),
         }
     };
-    let _ = guard.take();
+    let _ = guard.take().wait();
     let _ = writer.join();
     let stdout_bytes = reader
         .join()
@@ -170,7 +173,9 @@ pub fn run_sandboxed_parse(
         return Err(SandboxError::OutputLimitExceeded);
     }
     if !status.success() {
-        return Err(SandboxError::WorkerFailed { code: status.code() });
+        return Err(SandboxError::WorkerFailed {
+            code: status.code(),
+        });
     }
 
     serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))

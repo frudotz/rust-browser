@@ -3,15 +3,18 @@
 //! Host-side policy decisions NEVER trust page DOM attributes, page text, or
 //! model-claimed justifications. Unknown or high-risk actions fail closed.
 
-use serde::{Deserialize, Serialize};
 use crate::profile::ProfileKind;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentAction {
     /// Read-only Tier 0 semantic parse of a validated URL.
     ReadSemanticPage { host: String },
     /// Navigate an isolated agent Chromium tab.
-    NavigateAgentTab { host: String, profile_kind: ProfileKind },
+    NavigateAgentTab {
+        host: String,
+        profile_kind: ProfileKind,
+    },
     /// Submit a web form or trigger a state-changing POST.
     SubmitForm { host: String },
     /// Trigger file download or filesystem write.
@@ -33,7 +36,7 @@ pub enum PolicyVerdict {
     RequireExplicitHumanApproval { reason: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ExternalAuthPolicy {
     /// Optional domain allowlist (if non-empty, only listed hosts or subdomains are allowed).
     pub allowed_hosts: Vec<String>,
@@ -45,17 +48,6 @@ pub struct ExternalAuthPolicy {
     pub allow_downloads: bool,
 }
 
-impl Default for ExternalAuthPolicy {
-    fn default() -> Self {
-        Self {
-            allowed_hosts: Vec::new(),
-            denied_hosts: Vec::new(),
-            allow_form_submit: false,
-            allow_downloads: false,
-        }
-    }
-}
-
 impl ExternalAuthPolicy {
     fn host_matches(pattern: &str, host: &str) -> bool {
         let p = crate::net_policy::canonical_host(pattern);
@@ -64,7 +56,11 @@ impl ExternalAuthPolicy {
     }
 
     fn check_host(&self, host: &str) -> Result<(), String> {
-        if self.denied_hosts.iter().any(|d| Self::host_matches(d, host)) {
+        if self
+            .denied_hosts
+            .iter()
+            .any(|d| Self::host_matches(d, host))
+        {
             return Err(format!("host `{host}` is explicitly denied by policy"));
         }
         if !self.allowed_hosts.is_empty()

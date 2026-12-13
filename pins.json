@@ -1,0 +1,18 @@
+{
+  "updated": "2026-12-13",
+  "rust_version": "1.100.1",
+  "cef_crate": "158.1.1+158.0.7",
+  "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "cef_macosarm64_minimal_sha1": "065a3f6ef3b792f634a000043e66904435a40b9f",
+  "chromium_cef_version": "158.0.8127.108",
+  "chrome_stable_macos_observed": "160.0.8195.19",
+  "chrome_stable_gap_milestones": 2,
+  "zed_gpui_rev": "ef075910c99ce2c8fd07da4174e7c3bb71513f35",
+  "bokuweb_gpui_cef_rev": "6b6a1d0d34e55519ff228fce5e109d331be2e9fb",
+  "blitz_version": "0.3.0-beta.7",
+  "adblock_rust_version": "0.13.7",
+  "reference_only_gpl_not_imported": {
+    "orbit_rev": "5e0e2ddb1e9d74287c483c07fa1b717b436572f5",
+    "stanene_rev": "a57ba17590968ad1eea20937c760d7d49a605a1b"
+  }
+}

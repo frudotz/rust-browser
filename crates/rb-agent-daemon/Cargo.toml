@@ -1,0 +1,20 @@
+[package]
+name = "rb-agent-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authenticated capability-scoped Agent Daemon supervising sandboxed Tier 0 parser, Resource Governor, and isolated CDP sessions"
+
+[dependencies]
+parking_lot.workspace = true
+rb-core.workspace = true
+rb-governor.workspace = true
+rb-mcp-server.workspace = true
+rb-parser-worker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rb-cdp.workspace = true
+tempfile.workspace = true

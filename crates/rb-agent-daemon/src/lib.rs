@@ -1,0 +1,482 @@
+//! Authenticated, capability-scoped Agent Daemon (`rb-agent-daemon`, B1 hardened per Codex #1, #4, #5, #9–#11, #13).
+//!
+//! Guarantees:
+//! - Mandatory OS-sandboxed `rb-parser-worker` (zero in-process fallback!)
+//! - Dedicated `0700` dir + exclusive flock + `0600` Unix socket + `getpeereid` UID check
+//! - Bounded connection concurrency (`MAX_CONCURRENT_CONNECTIONS = 16`) & 5s socket timeouts
+//! - Allowlisted `AuditMethod` + fixed `AuditReason` bounded ring buffer (`MAX_AUDIT_ENTRIES = 1024`)
+//! - Opaque CSPRNG session IDs (`sess-<hex>`) + automatic ephemeral profile cleanup on close & Drop
+//! - Admission backpressure (`queue_new_work`) enforced in `session.create`
+//! - `DaemonClient` zeroizes token memory on Drop and verifies response `request_id`
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rb_core::crypto::{zeroize_bytes, SecretToken};
+use rb_core::ipc::{
+    bind_private_unix_socket, read_frame, verify_peer_uid, write_frame, AuthContext,
+    BoundPrivateSocket, Capability, IpcEnvelope, IpcError, IpcResponse,
+};
+use rb_core::net_policy::NetworkPolicy;
+use rb_core::policy::ExternalAuthPolicy;
+use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
+use rb_core::SecurityInvariants;
+use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
+use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_parser_worker::ParseRequest;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const MAX_AUDIT_ENTRIES: usize = 1024;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+pub const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditMethod {
+    DaemonInvariants,
+    GovernorEvaluate,
+    ParseSemantic,
+    SessionCreate,
+    SessionClose,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditReason {
+    Ok,
+    AuthFailed,
+    CapabilityMismatch,
+    BackpressureQueued,
+    HumanProfileForbidden,
+    SandboxUnavailable,
+    PolicyRejected,
+    InvalidRequest,
+    ExecutionError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub peer_uid: u32,
+    pub method: AuditMethod,
+    pub capability: Capability,
+    pub allowed: bool,
+    pub reason: AuditReason,
+}
+
+pub struct DaemonState {
+    pub auth: AuthContext,
+    pub profiles: ProfileManager,
+    pub governor: ResourceGovernor,
+    pub net_policy: NetworkPolicy,
+    pub auth_policy: ExternalAuthPolicy,
+    pub worker_bin: Option<PathBuf>,
+    pub admission_backpressure: AtomicBool,
+    pub active_sessions: Mutex<BTreeMap<String, ProfileHandle>>,
+    pub audit_log: Mutex<VecDeque<AuditEntry>>,
+    audit_seq: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut *self.active_sessions.lock());
+        for (_, handle) in sessions {
+            if handle.kind() == ProfileKind::Ephemeral {
+                let _ = self.profiles.destroy_ephemeral(&handle);
+            }
+        }
+    }
+}
+
+impl DaemonState {
+    pub fn new(
+        auth: AuthContext,
+        profile_root: impl AsRef<Path>,
+        worker_bin: Option<PathBuf>,
+    ) -> Result<Self, rb_core::profile::ProfileError> {
+        Ok(Self {
+            auth,
+            profiles: ProfileManager::new(profile_root)?,
+            governor: ResourceGovernor::new(GovernorConfig::default()),
+            net_policy: NetworkPolicy::default(),
+            auth_policy: ExternalAuthPolicy::default(),
+            worker_bin,
+            admission_backpressure: AtomicBool::new(false),
+            active_sessions: Mutex::new(BTreeMap::new()),
+            audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
+            audit_seq: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn classify_method(method: &str) -> (AuditMethod, Option<Capability>) {
+        match method {
+            "daemon.invariants" => (AuditMethod::DaemonInvariants, Some(Capability::GovernorRead)),
+            "governor.evaluate" => (AuditMethod::GovernorEvaluate, Some(Capability::GovernorRead)),
+            "parse.semantic" => (AuditMethod::ParseSemantic, Some(Capability::ParseSemantic)),
+            "session.create" => (AuditMethod::SessionCreate, Some(Capability::SessionManage)),
+            "session.close" => (AuditMethod::SessionClose, Some(Capability::SessionManage)),
+            _ => (AuditMethod::Unknown, None),
+        }
+    }
+
+    fn record_audit(
+        &self,
+        peer_uid: u32,
+        method: AuditMethod,
+        capability: Capability,
+        allowed: bool,
+        reason: AuditReason,
+    ) {
+        let mut log = self.audit_log.lock();
+        if log.len() >= MAX_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        let seq = self.audit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        log.push_back(AuditEntry {
+            seq,
+            peer_uid,
+            method,
+            capability,
+            allowed,
+            reason,
+        });
+    }
+
+    pub fn handle_envelope(&self, peer_uid: u32, env: &IpcEnvelope) -> IpcResponse {
+        let (audit_method, expected_cap) = Self::classify_method(&env.method);
+
+        if let Err(e) = self.auth.verify(env) {
+            self.record_audit(
+                peer_uid,
+                audit_method,
+                env.required_capability,
+                false,
+                AuditReason::AuthFailed,
+            );
+            return IpcResponse {
+                request_id: env.request_id,
+                ok: false,
+                result: None,
+                error: Some(e.to_string()),
+            };
+        }
+
+        if expected_cap != Some(env.required_capability) {
+            self.record_audit(
+                peer_uid,
+                audit_method,
+                env.required_capability,
+                false,
+                AuditReason::CapabilityMismatch,
+            );
+            return IpcResponse {
+                request_id: env.request_id,
+                ok: false,
+                result: None,
+                error: Some("method does not match declared capability".into()),
+            };
+        }
+
+        let res: Result<Value, (AuditReason, String)> = (|| {
+            match audit_method {
+                AuditMethod::DaemonInvariants => Ok(json!({
+                    "invariants": SecurityInvariants::default(),
+                    "footprint_mib": rb_governor::rusage::current_process_footprint_mib(),
+                    "admission_backpressure": self.admission_backpressure.load(Ordering::Relaxed)
+                })),
+                AuditMethod::GovernorEvaluate => {
+                    let pressure = match env.params.get("pressure").and_then(Value::as_str) {
+                        Some("Warn") => MemoryPressure::Warn,
+                        Some("Critical") => MemoryPressure::Critical,
+                        _ => MemoryPressure::Normal,
+                    };
+                    let tabs: Vec<TrackedTab> = env
+                        .params
+                        .get("tabs")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .ok_or_else(|| {
+                            (AuditReason::InvalidRequest, "invalid `tabs` payload".into())
+                        })?;
+                    let plan = self.governor.evaluate(&tabs, pressure);
+                    // Wire governor backpressure directly into daemon admission control!
+                    self.admission_backpressure
+                        .store(plan.queue_new_work, Ordering::Relaxed);
+                    Ok(serde_json::to_value(plan).unwrap())
+                }
+                AuditMethod::ParseSemantic => {
+                    // B1 #1: NEVER fall back to unsandboxed in-process parsing!
+                    let Some(ref bin) = self.worker_bin else {
+                        return Err((
+                            AuditReason::SandboxUnavailable,
+                            "sandboxed parser worker unavailable (fail-closed)".into(),
+                        ));
+                    };
+                    let url_s = env
+                        .params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (AuditReason::InvalidRequest, "missing `url`".into()))?;
+                    let html = env
+                        .params
+                        .get("html")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (AuditReason::InvalidRequest, "missing `html`".into()))?;
+                    self.net_policy
+                        .validate_url_syntax(url_s)
+                        .map_err(|e| (AuditReason::PolicyRejected, e.to_string()))?;
+                    let req = ParseRequest {
+                        url: self.net_policy.sanitize_url_for_log(url_s),
+                        html: html.to_string(),
+                        previous_hash: env
+                            .params
+                            .get("previous_hash")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    };
+                    let doc = run_sandboxed_parse(bin, &req)
+                        .map_err(|e| (AuditReason::ExecutionError, e.to_string()))?;
+                    Ok(serde_json::to_value(doc).unwrap())
+                }
+                AuditMethod::SessionCreate => {
+                    if self.admission_backpressure.load(Ordering::Relaxed) {
+                        return Err((
+                            AuditReason::BackpressureQueued,
+                            "new session queued: protected tabs currently exceed memory budget"
+                                .into(),
+                        ));
+                    }
+                    let kind = match env.params.get("kind").and_then(Value::as_str) {
+                        Some("Human") => {
+                            return Err((
+                                AuditReason::HumanProfileForbidden,
+                                "agent daemon cannot open Human profiles".into(),
+                            ));
+                        }
+                        Some("Ephemeral") => ProfileKind::Ephemeral,
+                        _ => ProfileKind::Agent,
+                    };
+                    let tok = SecretToken::generate()
+                        .map_err(|e| (AuditReason::ExecutionError, e.to_string()))?;
+                    let opaque_session_id = format!("sess-{}", &tok.as_str()[..24]);
+                    let profile_id = match kind {
+                        ProfileKind::Ephemeral => opaque_session_id.clone(),
+                        ProfileKind::Agent => env
+                            .params
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| (AuditReason::InvalidRequest, "missing `id`".into()))?
+                            .to_string(),
+                        ProfileKind::Human => unreachable!(),
+                    };
+                    let handle = self
+                        .profiles
+                        .open_or_create(kind, &profile_id)
+                        .map_err(|e| (AuditReason::PolicyRejected, e.to_string()))?;
+                    self.active_sessions
+                        .lock()
+                        .insert(opaque_session_id.clone(), handle.clone());
+                    Ok(json!({
+                        "session_id": opaque_session_id,
+                        "kind": handle.kind(),
+                        "profile_id": handle.id()
+                    }))
+                }
+                AuditMethod::SessionClose => {
+                    let sid = env
+                        .params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            (AuditReason::InvalidRequest, "missing `session_id`".into())
+                        })?;
+                    let removed = self.active_sessions.lock().remove(sid);
+                    let mut destroyed_ephemeral = false;
+                    if let Some(handle) = removed {
+                        if handle.kind() == ProfileKind::Ephemeral {
+                            destroyed_ephemeral = self.profiles.destroy_ephemeral(&handle).is_ok();
+                        }
+                        Ok(json!({ "closed": true, "ephemeral_destroyed": destroyed_ephemeral }))
+                    } else {
+                        Ok(json!({ "closed": false, "ephemeral_destroyed": false }))
+                    }
+                }
+                AuditMethod::Unknown => {
+                    Err((AuditReason::InvalidRequest, "unknown method".into()))
+                }
+            }
+        })();
+
+        match res {
+            Ok(val) => {
+                self.record_audit(
+                    peer_uid,
+                    audit_method,
+                    env.required_capability,
+                    true,
+                    AuditReason::Ok,
+                );
+                IpcResponse {
+                    request_id: env.request_id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                }
+            }
+            Err((reason, err)) => {
+                self.record_audit(
+                    peer_uid,
+                    audit_method,
+                    env.required_capability,
+                    false,
+                    reason,
+                );
+                IpcResponse {
+                    request_id: env.request_id,
+                    ok: false,
+                    result: None,
+                    error: Some(err),
+                }
+            }
+        }
+    }
+}
+
+/// Serve a single authenticated connection with bounded socket read/write timeouts.
+#[cfg(unix)]
+pub fn handle_unix_connection(
+    state: Arc<DaemonState>,
+    mut stream: std::os::unix::net::UnixStream,
+) -> Result<(), IpcError> {
+    stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+    let peer_uid = verify_peer_uid(&stream)?;
+    loop {
+        let env: IpcEnvelope = match read_frame(&mut stream) {
+            Ok(e) => e,
+            Err(IpcError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let resp = state.handle_envelope(peer_uid, &env);
+        write_frame(&mut stream, &resp)?;
+    }
+}
+
+/// Bind a private socket and serve bounded concurrent connections.
+#[cfg(unix)]
+pub fn bind_and_serve_unix_socket(
+    bound: BoundPrivateSocket,
+    state: Arc<DaemonState>,
+    max_connections: Option<usize>,
+) -> Result<(), IpcError> {
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handled = 0usize;
+    let mut joins = Vec::new();
+
+    for conn in bound.listener.incoming() {
+        let stream = conn?;
+        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNECTIONS {
+            drop(stream);
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let st = Arc::clone(&state);
+        let act = Arc::clone(&active);
+        let j = std::thread::spawn(move || {
+            let _ = handle_unix_connection(st, stream);
+            act.fetch_sub(1, Ordering::Relaxed);
+        });
+        joins.push(j);
+        handled += 1;
+        if let Some(limit) = max_connections {
+            if handled >= limit {
+                break;
+            }
+        }
+    }
+    for j in joins {
+        let _ = j.join();
+    }
+    Ok(())
+}
+
+/// Convenience helper for tests and callers binding a fresh socket path.
+#[cfg(unix)]
+pub fn serve_unix_socket(
+    socket_path: &Path,
+    state: Arc<DaemonState>,
+    max_connections: Option<usize>,
+) -> Result<(), IpcError> {
+    let bound = bind_private_unix_socket(socket_path)?;
+    bind_and_serve_unix_socket(bound, state, max_connections)
+}
+
+/// Rust SDK client for `rb-agent-daemon` (zeroizes token on Drop; verifies response `request_id`).
+#[cfg(unix)]
+pub struct DaemonClient {
+    stream: std::os::unix::net::UnixStream,
+    token_bytes: Vec<u8>,
+    next_id: u64,
+}
+
+#[cfg(unix)]
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.token_bytes);
+    }
+}
+
+#[cfg(unix)]
+impl DaemonClient {
+    pub fn connect(socket_path: &Path, token: impl Into<String>) -> Result<Self, IpcError> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        let _ = verify_peer_uid(&stream)?;
+        Ok(Self {
+            stream,
+            token_bytes: token.into().into_bytes(),
+            next_id: 1,
+        })
+    }
+
+    pub fn call(
+        &mut self,
+        capability: Capability,
+        method: &str,
+        params: Value,
+    ) -> Result<IpcResponse, IpcError> {
+        let expected_id = self.next_id;
+        self.next_id += 1;
+        let token = String::from_utf8_lossy(&self.token_bytes).into_owned();
+        let env = IpcEnvelope {
+            token,
+            required_capability: capability,
+            request_id: expected_id,
+            method: method.to_string(),
+            params,
+        };
+        write_frame(&mut self.stream, &env)?;
+        let resp: IpcResponse = read_frame(&mut self.stream)?;
+        if resp.request_id != expected_id {
+            return Err(IpcError::ResponseIdMismatch {
+                expected: expected_id,
+                got: resp.request_id,
+            });
+        }
+        Ok(resp)
+    }
+}

@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+exclude = ["poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef_host"]
+members = [
+    "crates/rb-core",
+    "crates/rb-governor",
+    "crates/rb-parser-worker",
+    "crates/rb-cdp",
+    "crates/rb-mcp-server",
+    "crates/rb-agent-daemon",
+    "crates/rb-cli",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rb-core = { path = "crates/rb-core" }
+rb-governor = { path = "crates/rb-governor" }
+rb-parser-worker = { path = "crates/rb-parser-worker" }
+rb-cdp = { path = "crates/rb-cdp" }
+rb-mcp-server = { path = "crates/rb-mcp-server" }
+rb-agent-daemon = { path = "crates/rb-agent-daemon" }
+
+getrandom = "0.3"
+html5ever = "0.40"
+libc = "0.2"
+markup5ever = "0.40"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+url = "2.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

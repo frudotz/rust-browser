@@ -1,0 +1,282 @@
+//! Strict Agent vs. Human vs. Ephemeral Profile Isolation (B1).
+//!
+//! Security guarantees (hardened per Codex B1 review #3):
+//! - `ProfileHandle` is opaque and NOT deserializable from untrusted JSON.
+//! - Uses `openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstat` + `fchmod(0o700)` + UID ownership check
+//!   to eliminate path-vs-symlink TOCTOU races.
+//! - Binds `(st_dev, st_ino)` identity and provides `verify_directory_identity()` before launch.
+
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProfileKind {
+    /// Interactive human user browsing profile.
+    Human,
+    /// Dedicated AI agent browsing profile (never shares cookies/storage with Human).
+    Agent,
+    /// Ephemeral single-task profile destroyed on close.
+    Ephemeral,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProfileError {
+    #[error("invalid profile id `{0}`: must be 1..=48 ASCII alphanumeric, `-` or `_`")]
+    InvalidId(String),
+    #[error("profile path escaped root boundary, contained symlink, or failed ownership/inode check")]
+    PathBoundaryViolation,
+    #[error("cross-profile access denied: caller ({caller:?}:{caller_id}) cannot access ({target:?}:{target_id})")]
+    CrossProfileDenied {
+        caller: ProfileKind,
+        caller_id: String,
+        target: ProfileKind,
+        target_id: String,
+    },
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
+/// Opaque, non-forgeable profile handle (cannot be constructed outside `ProfileManager`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProfileHandle {
+    kind: ProfileKind,
+    id: String,
+    data_dir: PathBuf,
+    #[serde(skip)]
+    dev: u64,
+    #[serde(skip)]
+    ino: u64,
+}
+
+impl ProfileHandle {
+    pub fn kind(&self) -> ProfileKind {
+        self.kind
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Re-verify via `lstat` that `data_dir` is STILL a real directory owned by current euid
+    /// with the exact `(dev, ino)` captured at open time (no symlink swap).
+    #[cfg(unix)]
+    pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
+        let meta = fs::symlink_metadata(&self.data_dir)
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || meta.uid() != euid
+            || meta.dev() != self.dev
+            || meta.ino() != self.ino
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        Ok(())
+    }
+}
+
+pub struct ProfileManager {
+    root: PathBuf,
+    root_dev: u64,
+    root_ino: u64,
+}
+
+impl ProfileManager {
+    #[cfg(unix)]
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, ProfileError> {
+        use std::os::unix::fs::PermissionsExt;
+        let root_path = root.as_ref();
+        if let Ok(meta) = fs::symlink_metadata(root_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+        }
+        fs::create_dir_all(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let canonical = fs::canonicalize(root_path).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let meta = fs::symlink_metadata(&canonical).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let euid = unsafe { libc::geteuid() };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700))
+            .map_err(|e| ProfileError::Io(e.to_string()))?;
+        Ok(Self {
+            root: canonical,
+            root_dev: meta.dev(),
+            root_ino: meta.ino(),
+        })
+    }
+
+    pub fn validate_id(id: &str) -> Result<(), ProfileError> {
+        if id.is_empty()
+            || id.len() > 48
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(ProfileError::InvalidId(id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn folder_name(kind: ProfileKind, id: &str) -> String {
+        let slug = id.to_ascii_lowercase();
+        match kind {
+            ProfileKind::Human => format!("human-{slug}"),
+            ProfileKind::Agent => format!("agent-{slug}"),
+            ProfileKind::Ephemeral => format!("ephemeral-{slug}"),
+        }
+    }
+
+    /// Open or create a profile directory using `openat` + `mkdirat` + `O_NOFOLLOW | O_DIRECTORY` +
+    /// `fstat` ownership verification + `fchmod(0o700)` to prevent symlink/TOCTOU races.
+    #[cfg(unix)]
+    pub fn open_or_create(&self, kind: ProfileKind, id: &str) -> Result<ProfileHandle, ProfileError> {
+        Self::validate_id(id)?;
+        let folder = Self::folder_name(kind, id);
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let folder_c = CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
+
+        // SAFETY: Valid C strings; FDs are closed before returning.
+        let (dev, ino) = unsafe {
+            let root_fd = libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if root_fd < 0 {
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+            let mut root_st: libc::stat = std::mem::zeroed();
+            let euid = libc::geteuid();
+            if libc::fstat(root_fd, &mut root_st) != 0
+                || root_st.st_uid != euid
+                || (root_st.st_dev as u64) != self.root_dev
+                || (root_st.st_ino as u64) != self.root_ino
+            {
+                libc::close(root_fd);
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+
+            let mk_rc = libc::mkdirat(root_fd, folder_c.as_ptr(), 0o700);
+            if mk_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    libc::close(root_fd);
+                    return Err(ProfileError::Io(err.to_string()));
+                }
+            }
+
+            let dir_fd = libc::openat(
+                root_fd,
+                folder_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            libc::close(root_fd);
+            if dir_fd < 0 {
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+
+            let mut dir_st: libc::stat = std::mem::zeroed();
+            if libc::fstat(dir_fd, &mut dir_st) != 0
+                || (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || dir_st.st_uid != euid
+            {
+                libc::close(dir_fd);
+                return Err(ProfileError::PathBoundaryViolation);
+            }
+            if libc::fchmod(dir_fd, 0o700) != 0 {
+                libc::close(dir_fd);
+                return Err(ProfileError::Io(std::io::Error::last_os_error().to_string()));
+            }
+            libc::close(dir_fd);
+            (dir_st.st_dev as u64, dir_st.st_ino as u64)
+        };
+
+        let expected_path = self.root.join(&folder);
+        let handle = ProfileHandle {
+            kind,
+            id: id.to_ascii_lowercase(),
+            data_dir: expected_path,
+            dev,
+            ino,
+        };
+        handle.verify_directory_identity()?;
+        Ok(handle)
+    }
+
+    /// Destroy an ephemeral profile directory ONLY after verifying exact inode identity.
+    #[cfg(unix)]
+    pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
+        if handle.kind != ProfileKind::Ephemeral {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        handle.verify_directory_identity()?;
+        fs::remove_dir_all(&handle.data_dir).map_err(|e| ProfileError::Io(e.to_string()))
+    }
+
+    /// Enforce strict profile isolation between sessions.
+    pub fn authorize_access(
+        caller: &ProfileHandle,
+        target: &ProfileHandle,
+    ) -> Result<(), ProfileError> {
+        if caller.kind != target.kind
+            || caller.id != target.id
+            || caller.dev != target.dev
+            || caller.ino != target.ino
+        {
+            return Err(ProfileError::CrossProfileDenied {
+                caller: caller.kind,
+                caller_id: caller.id.clone(),
+                target: target.kind,
+                target_id: target.id.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_and_human_profiles_never_collide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
+        let agent = mgr.open_or_create(ProfileKind::Agent, "default").unwrap();
+        assert_ne!(human.data_dir(), agent.data_dir());
+        assert!(ProfileManager::authorize_access(&agent, &human).is_err());
+        assert!(ProfileManager::authorize_access(&agent, &agent).is_ok());
+    }
+
+    #[test]
+    fn rejects_traversal_and_symlinks_with_nofollow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        assert!(mgr.open_or_create(ProfileKind::Agent, "../etc").is_err());
+        assert!(mgr.open_or_create(ProfileKind::Agent, "a/b").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp.path().join("agent-evil")).unwrap();
+            assert_eq!(
+                mgr.open_or_create(ProfileKind::Agent, "evil"),
+                Err(ProfileError::PathBoundaryViolation)
+            );
+        }
+    }
+}

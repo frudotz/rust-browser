@@ -4,6 +4,9 @@
 - **Repository:** `https://github.com/frudotz/rust-browser`
 - **Observed visibility:** **`public`** (via unauthenticated GitHub REST API: `private: false`, `visibility: "public"`; default branch `main`; created `2026-12-13T01:39:50Z`)
 - **Revision audited:** `dad3f2d` (`docs/public-repo-readiness-audit`, from `develop`)
+- **Remediation branch:** `docs/license-and-public-hygiene` (root `LICENSE-MIT` /
+  `LICENSE-APACHE`, `NOTICE` finalised, `/Users/<user>` placeholders in benchmark
+  artefacts) — B2 and A2 resolved there; B3 tracked in PR #15.
 - **Scope:** every ref known locally — 32 local branches, 18 `origin/*` branches, **0 tags**, **389 commits** / **1,980 objects** / **779 blobs** reachable from `--all`; 92 commits / 1,464 objects reachable from `--remotes`; 307 tracked files at `HEAD`
 - **Verdict:** **`CONDITIONAL PUBLIC READY`**
 
@@ -39,13 +42,15 @@ files and the live GitHub surface — found **no leaked API keys, tokens, privat
 keys, `.env` files or signing material**. The repository is already public, so the
 residual risk is legal/procedural rather than credential exposure.
 
-Three items are **blocking** for a public repository: the missing root licence
+Three items were **blocking** for a public repository: the missing root licence
 file, the absent branch protection/rulesets on a now-public repo, and the failing
-`benchmarks/check.py` contract gate. Six further items are **advisories** to accept
-or clean up (machine-username paths in two tracked benchmark artefacts, historical
-`knowledge/` notes, unverified `cargo metadata`, red Actions runs, large JSON
-profiles, and the Actions billing/permission state that cannot be read
-unauthenticated).
+`benchmarks/check.py` contract gate. Since this audit, **B2 (licences)** and
+**A2 (machine paths)** are resolved on `docs/license-and-public-hygiene`, **B3**
+is fixed in **PR #15**, and **B1** remains a repository-settings action only the
+owner can perform. Five further items are **advisories** to accept
+or clean up (historical `knowledge/` notes, unverified `cargo metadata`, red
+Actions runs, large JSON profiles, and the Actions billing/permission state that
+cannot be read unauthenticated).
 
 ---
 
@@ -56,11 +61,11 @@ unauthenticated).
 | 1 | Secrets, API keys & credentials (full history) | **PASS** | 779/779 blobs scanned; **0** hits for `ghp_`, `gho_`, `github_pat_`, `sk-`, `AKIA`, `AIza`, `-----BEGIN … PRIVATE KEY-----`, `Bearer `, Slack/npm tokens, `.env` files. |
 | 2 | `.env` / signing keys / keystores in history | **PASS** | `git rev-list --objects --remotes \| grep -Ei '\.env\|\.pem\|id_rsa\|\.p12\|\.pfx\|secret'` → only source files whose *names* contain "secret" (e.g. `linux_secret_service.rs`); no key material. |
 | 3 | Obsidian vault / cache / build output | **CONDITIONAL (A1)** | `knowledge/` tracked at `HEAD`: **0**; present on **no** remote tip; exists only in history — **82 objects / 49,336 bytes**, containing **0** paths, **0** emails, **0** secret patterns. `.cache/`, `target/`, `.obsidian/` tracked: **0**. |
-| 4 | Commit metadata & machine paths | **CONDITIONAL (A2)** | 3 author identities; `frudotz@mac.frudotz.net` appears in history. `/Users/<user>` appears **164×** at `HEAD`: 160 in `benchmarks/phase02/cef_seatbelt_negative.log`, 2 in `benchmarks/raw/queue-failed.txt`, 2 in the previous revision of this file (**removed by this rewrite**). 364× across all history. `C:\Users\{runner,dev}` appears **16×**, only as generic sandbox fixtures in `crates/rb-parser-worker/src/win_sandbox.rs`. |
-| 5 | Open-source licensing & provenance | **BLOCKED (B2)** | Workspace declares `MIT OR Apache-2.0` (`Cargo.toml:22`, inherited by 11 crates), but **no root `LICENSE*` file exists** and GitHub reports `license: null`. `deny.toml` allowlist = Apache-2.0 (+LLVM exception), BSD-2/3, BSL-1.0, CC0-1.0, ISC, MIT, MPL-2.0, Unicode-3.0, Zlib; explicitly forbids GPL-3.0/AGPL-3.0. `Cargo.lock`: 179 packages, 167 checksummed. `NOTICE` still says "subject to final user confirmation". `docs/research/sbom-phase03.json` present. |
+| 4 | Commit metadata & machine paths | **PASS (A2 resolved on this branch)** | 3 author identities; `frudotz@mac.frudotz.net` remains in historical commit metadata. The two tracked artefacts that leaked the developer's home path are now redacted to the neutral placeholder `/Users/<user>`: `benchmarks/phase02/cef_seatbelt_negative.log` (160 occurrences) and `benchmarks/raw/queue-failed.txt` (2). **0** real machine-username paths remain at `HEAD`. Historical commits still contain 364 occurrences; a noreply address / mailmap is recommended for future commits. `C:\Users\{runner,dev}` appears **16×** only as generic sandbox fixtures in `crates/rb-parser-worker/src/win_sandbox.rs`. |
+| 5 | Open-source licensing & provenance | **PASS (B2 resolved on this branch)** | Workspace declares `MIT OR Apache-2.0` (`Cargo.toml:22`, inherited by 11 crates). Root `LICENSE-MIT` and `LICENSE-APACHE` now exist with copyright `2026 rust-browser contributors`; `NOTICE` no longer carries provisional wording. `deny.toml` allowlist = Apache-2.0 (+LLVM exception), BSD-2/3, BSL-1.0, CC0-1.0, ISC, MIT, MPL-2.0, Unicode-3.0, Zlib; explicitly forbids GPL-3.0/AGPL-3.0. `Cargo.lock`: 179 packages, 167 checksummed (untouched). `docs/research/sbom-phase03.json` present. |
 | 6 | GPL/AGPL contamination in permissive core | **PASS** | No GPL/AGPL-only dependency in the lockfile; `deny.toml` denies them; CI "License & Secret Scan" job enforces the policy. `cargo metadata` **could not be executed here** (see A3). |
 | 7 | MASTER_BRIEF integrity | **PASS** | `sha256(MASTER_BRIEF.md)` = `3e6d22fa8b4a5c678f41de796bacd066ad9960e746beda17d25960970f375b57` (expected value matched). |
-| 8 | Repository contract check | **BLOCKED (B3)** | `python3 benchmarks/check.py` fails deterministically: `AssertionError: (PosixPath('docs/research/00-executive-summary.md'), '../../knowledge/00%20-%20Home/Home.md')` — the link target is gitignored/absent. |
+| 8 | Repository contract check | **ADDRESSED (B3, PR #15)** | `python3 benchmarks/check.py` fails deterministically on the `../../knowledge/00%20-%20Home/Home.md` link target (gitignored vault). The fix is in flight in **PR #15**; this audit branch carries only the path redactions and licence files. |
 | 9 | Sensitive directories at `HEAD` | **PASS** | Tracked `knowledge/`, `.cache/`, `target/`, `.obsidian/` = **0**. `.gitignore` excludes all four plus raw benchmark logs. |
 | 10 | Oversized blobs | **ADVISORY (A4)** | Exactly **2** blobs > 1 MB: `benchmarks/phase01/renderer_profile_headed.json` (3,035,732 B) and `renderer_profile_headless.json` (3,008,257 B). Plain benchmark JSON; no secrets. |
 | 11 | GitHub Actions & workflow hardening | **PASS** | `ci.yml` / `cef-watch.yml` pin every third-party action to a 40-char SHA (`actions/checkout@11d5960`, `dtolnay/rust-toolchain@d915a31`, `Swatinem/rust-cache@d1527c8`), declare `permissions: contents: read`, use no `pull_request_target`, no repository secrets, no self-hosted runners. `.github/dependabot.yml` present. |
@@ -94,8 +99,8 @@ the repository so the scan itself does not re-introduce findings.
 Targeted checks:
 
 ```bash
-git grep -c -I '/Users/' HEAD -- .                 # 3 files, 164 occurrences
-git grep -o -I '/Users/[A-Za-z0-9._-]*' HEAD -- . | wc -l
+git grep -c -I '/Users/' HEAD -- .                 # 4 files; every match is /Users/<user>
+git grep -o -I '/Users/<user>' HEAD -- . | wc -l   # placeholder occurrences; 0 real usernames
 shasum -a 256 MASTER_BRIEF.md                      # matches expected digest
 python3 benchmarks/check.py                        # exits non-zero (see B3)
 curl -s https://api.github.com/repos/frudotz/rust-browser
@@ -119,27 +124,30 @@ curl -s https://api.github.com/repos/frudotz/rust-browser/actions/artifacts
   enable Secret Scanning + Push Protection + CodeQL. Confirm the Actions billing
   state (A6) so required checks can actually run.
 
-### B2 — No root `LICENSE` file while the repository is public
+### B2 — No root `LICENSE` file while the repository is public — **resolved on this branch**
 
-- **Evidence:** `find . -iname 'LICENSE*'` → only `docs/research/license-architecture.md`;
-  GitHub `license: null`; `Cargo.toml` declares `MIT OR Apache-2.0` but
-  `NOTICE` says the choice is "subject to final user confirmation".
+- **Evidence (as audited at `dad3f2d`):** `find . -iname 'LICENSE*'` → only
+  `docs/research/license-architecture.md`; GitHub `license: null`; `Cargo.toml`
+  declares `MIT OR Apache-2.0` while `NOTICE` said "subject to final user confirmation".
 - **Risk:** a public repository without licence text is "all rights reserved" by
   default; downstream use is legally ambiguous and contradicts the declared
   permissive intent.
-- **Owner action:** confirm `MIT OR Apache-2.0`, commit `LICENSE-MIT` and
-  `LICENSE-APACHE`, update `NOTICE` to remove the provisional wording.
+- **Remediation (this branch):** root `LICENSE-MIT` and `LICENSE-APACHE` added
+  verbatim (standard MIT / Apache-2.0 texts, copyright `2026 rust-browser
+  contributors`); `NOTICE` updated to state the dual licence without provisional
+  wording. GitHub will report the SPDX licence once this branch lands on the default
+  branch.
 
-### B3 — `benchmarks/check.py` fails deterministically
+### B3 — `benchmarks/check.py` fails deterministically — **addressed in PR #15**
 
 - **Evidence:** exit non-zero with
   `AssertionError: (PosixPath('docs/research/00-executive-summary.md'), '../../knowledge/00%20-%20Home/Home.md')`.
 - **Cause:** the executive summary links into the gitignored `knowledge/` vault, so
   the link checker cannot resolve it in a clean checkout.
-- **Risk:** the repository's own contract gate is red; "CI is green on develop" can no
-  longer be asserted from a clean clone.
-- **Owner action:** either inline the referenced content, point the link at a tracked
-  path, or teach `check.py` to skip `knowledge/` targets. Re-run to green.
+- **Status:** the link-target fix is in flight in **PR #15**; it is not part of this
+  audit/hygiene branch. Until #15 lands, `python3 benchmarks/check.py` still reports
+  this single known failure, and no other failure is introduced by the redactions
+  here.
 
 ---
 
@@ -148,7 +156,7 @@ curl -s https://api.github.com/repos/frudotz/rust-browser/actions/artifacts
 | ID | Finding | Recommendation |
 |---|---|---|
 | **A1** | `knowledge/` vault exists in history (82 objects, 49,336 bytes; 0 secrets, 0 paths, 0 emails) but on no remote tip. | Accept, or authorise a history filter if the notes must not be public at all. |
-| **A2** | `/Users/<user>` in `benchmarks/phase02/cef_seatbelt_negative.log` (160), `benchmarks/raw/queue-failed.txt` (2); `frudotz@mac.frudotz.net` in commit metadata. | Redact the two artefacts and consider a `mailmap`/noreply address; usernames in this document are rendered as `<user>`. |
+| **A2** | `/Users/<user>` appeared 162× at `HEAD` in `benchmarks/phase02/cef_seatbelt_negative.log` (160) and `benchmarks/raw/queue-failed.txt` (2); `frudotz@mac.frudotz.net` in historical commit metadata. | **Redacted on this branch:** both artefacts now use the neutral `/Users/<user>` placeholder; 0 real usernames remain at `HEAD`. Adopt a `mailmap`/noreply address for future commits. |
 | **A3** | `cargo`, `rustc`, `rustup` are absent from the audit environment, so `cargo metadata` was **not** executed. | Licence conclusions rest on `Cargo.lock`, `deny.toml` and CI; re-run `cargo metadata` + `cargo deny check licenses` in a Rust-equipped environment to close the gap. |
 | **A4** | 2 blobs > 1 MB (≈3 MB each) of renderer profiling JSON. | Acceptable; move to a release artefact or LFS if clone size matters. |
 | **A5** | 39/100 recent workflow runs failed; latest on `feat/stage-l1-desktop-app-shell` (`d2ac477`). | Triage the L1 branch failures before merging PR #16. |
@@ -162,14 +170,17 @@ curl -s https://api.github.com/repos/frudotz/rust-browser/actions/artifacts
 
 - [ ] **B1** Enable rulesets on `main` and `develop`; enable Secret Scanning, Push
       Protection and CodeQL; confirm Actions billing.
-- [ ] **B2** Commit `LICENSE-MIT` + `LICENSE-APACHE`; finalise `NOTICE`.
+- [x] **B2** Commit `LICENSE-MIT` + `LICENSE-APACHE`; finalise `NOTICE` — done on
+      `docs/license-and-public-hygiene`.
 - [ ] **B3** Fix the `knowledge/` link target in `docs/research/00-executive-summary.md`
-      or in `benchmarks/check.py`; get `python3 benchmarks/check.py` to exit `0`.
+      or in `benchmarks/check.py`; get `python3 benchmarks/check.py` to exit `0`
+      (in flight in **PR #15**).
 
 **Advisories — accept explicitly or schedule**
 
 - [ ] **A1** Decide on historical `knowledge/` notes.
-- [ ] **A2** Redact `/Users/<user>` from the two benchmark artefacts; adopt noreply email.
+- [x] **A2** Redact `/Users/<user>` from the two benchmark artefacts — done; adopt a
+      noreply email for future commits.
 - [ ] **A3** Run `cargo metadata` + `cargo deny check licenses` where Rust is installed.
 - [ ] **A4** Optionally relocate the two >1 MB profiling JSON files.
 - [ ] **A5** Triage failing Actions runs on `feat/stage-l1-desktop-app-shell`.

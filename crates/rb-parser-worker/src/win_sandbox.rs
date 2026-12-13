@@ -63,6 +63,7 @@ const GENERIC_ALL: Dword = 0x1000_0000;
 const GENERIC_READ: Dword = 0x8000_0000;
 const GENERIC_WRITE: Dword = 0x4000_0000;
 const READ_CONTROL: Dword = 0x0002_0000;
+const FILE_LIST_DIRECTORY: Dword = 0x0000_0001;
 const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
@@ -1184,11 +1185,13 @@ fn stage_protected_appcontainer_image(
     let dir_guard = StagedWorkerDir(stage_dir.clone());
 
     // Open and RETAIN a non-delete-sharing handle to the staging directory through CreateProcessW,
-    // validating directory attributes (non-reparse), owner SID, and SE_DACL_PROTECTED!
+    // including `FILE_LIST_DIRECTORY` so NTFS sharing-mode checks enforce the omitted
+    // `FILE_SHARE_DELETE` (MS-FSA), and validate attributes (non-reparse), owner SID, and
+    // `SE_DACL_PROTECTED`!
     let dir_handle = OwnedWinHandle::new(unsafe {
         CreateFileW(
             dir_w.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,

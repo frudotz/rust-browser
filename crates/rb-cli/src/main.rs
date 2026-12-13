@@ -202,9 +202,112 @@ fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
     Ok(policy)
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn renderer_probe(args: &[String]) -> Result<serde_json::Value, &'static str> {
+    use rb_desktop::renderer_sandbox::{
+        ProofScope, ensure_process_identity, inspect_pid, kernel_self_test, process_start_time,
+    };
+    let mut identity_only = false;
+    let mut expected_start = None;
+    let mut pid = None;
+    let mut parent = None;
+    let mut image = None;
+    let mut self_test = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    let parse_pid = |s: Option<&String>| {
+        s.and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n > 0)
+            .ok_or("expected a positive PID")
+    };
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--self-test" if !self_test => self_test = true,
+            "--identity-only" if !identity_only => identity_only = true,
+            "--start-time" if expected_start.is_none() => {
+                expected_start = Some(
+                    iter.next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or("invalid start time")?,
+                );
+            }
+            "--json" if !json => json = true,
+            "--pid" if pid.is_none() => pid = Some(parse_pid(iter.next())?),
+            "--parent-pid" if parent.is_none() && cfg!(target_os = "linux") => {
+                parent = Some(parse_pid(iter.next())?)
+            }
+            "--executable" if image.is_none() => {
+                image = Some(std::path::Path::new(
+                    iter.next().ok_or("missing expected executable")?,
+                ))
+            }
+            _ => return Err("unexpected or duplicate option"),
+        }
+    }
+    if self_test
+        && pid.is_none()
+        && parent.is_none()
+        && image.is_none()
+        && !identity_only
+        && expected_start.is_none()
+    {
+        return Ok(serde_json::json!(kernel_self_test()?));
+    }
+    let pid = pid
+        .filter(|_| !self_test)
+        .ok_or("specify either --pid PID or --self-test")?;
+    if identity_only {
+        if parent.is_some() || image.is_some() || expected_start.is_some() {
+            return Err("identity query only accepts a PID");
+        }
+        return Ok(serde_json::json!({"pid": pid, "start_time": process_start_time(pid)?}));
+    }
+    let observation = inspect_pid(pid, parent, image)?;
+    if let Some(expected_start) = expected_start {
+        ensure_process_identity(expected_start, observation.start_time)?;
+    }
+    let reason = observation.verify().err();
+    Ok(serde_json::json!({
+        "scope": ProofScope::KernelHarnessOnly,
+        "observation": observation,
+        "sandbox_verified": reason.is_none(),
+        "rejection_reason": reason,
+        "negative_control_detected": false,
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn renderer_probe(_: &[String]) -> Result<serde_json::Value, &'static str> {
+    Err("renderer sandbox inspection unsupported on this platform")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("verify-renderer-sandbox") => {
+            let (mut out, code) = match renderer_probe(&args[2..]) {
+                Ok(out) => {
+                    let code = match out.get("sandbox_verified") {
+                        Some(serde_json::Value::Bool(true)) => 0,
+                        Some(serde_json::Value::Bool(false)) => 1,
+                        None if out["start_time"].is_u64() && out["pid"].is_u64() => 0,
+                        _ => 2,
+                    };
+                    (out, code)
+                }
+                Err(error) => (
+                    serde_json::json!({"error": error, "sandbox_verified": false, "negative_control_detected": false}),
+                    2,
+                ),
+            };
+            out["platform"] = std::env::consts::OS.into();
+            if args[2..].iter().any(|s| s == "--json") {
+                println!("{out}");
+            } else {
+                println!("{out:#}");
+            }
+            std::process::exit(code);
+        }
         Some("status") => {
             let out = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -936,12 +1039,10 @@ fn main() {
                 eprintln!("error: unexpected extra arguments for cri-report");
                 std::process::exit(2);
             }
-            // Evidence-backed, platform-scoped security gates:
-            // `seatbelt_sandbox_100pct` remains FALSE because active Chromium renderer sandbox
-            // proofs on Linux and Windows remain open (3/3 OS parser worker kernel sandboxes and
-            // 3/3 OS-protected keystores are verified, plus macOS ARM64 CEF 158 renderer Seatbelt).
+            let matrix =
+                rb_desktop::renderer_sandbox::CrossPlatformRendererSandboxMatrix::reviewed();
             let security = SecurityGateStatus {
-                seatbelt_sandbox_100pct: false,
+                seatbelt_sandbox_100pct: matrix.all_tier1_verified(),
                 b1_network_ssrf_closed: true,
                 b1_eviction_signals_closed: true,
                 zero_alloy_permission_broadening: true,
@@ -968,7 +1069,7 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage K (B4 OS-sandboxed offline reader sanitizer + 3/3 Tier-1 sandboxes, keystores & daemon IPC)",
+                    "stage": "Stage L3 (paired renderer sandbox evidence)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
@@ -977,8 +1078,10 @@ fn main() {
                         "daemon_ipc_transport": ipc_transport,
                     },
                     "security_gates": security,
+                    "renderer_sandbox_matrix": matrix,
+                    "renderer_sandbox_100pct": matrix.all_tier1_verified(),
                     "gate_evidence": {
-                        "seatbelt_sandbox_100pct": "OPEN (macOS verified; Linux/Windows CEF renderer pending): OS parser worker sandboxes verified on macOS Seatbelt, Linux seccomp-bpf (optional runtime-reported Landlock LSM), and Windows ephemeral zero-capability AppContainer + Job Object; macOS ARM64 CEF 158.0.7 live Seatbelt active on 4/4 observed renderers & 7/7 helpers; Linux & Windows live CEF renderer sandbox proofs pending",
+                        "seatbelt_sandbox_100pct": "Stage L3 requires paired live CEF renderer proofs on macOS, Linux and Windows. See renderer_sandbox_matrix for reviewed evidence.",
                         "b1_network_ssrf_closed": "VERIFIED: rb-net-proxy + live Chrome 158 B1 suite (PR #2)",
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
@@ -1220,6 +1323,9 @@ fn main() {
             eprintln!("rb-cli {}", env!("CARGO_PKG_VERSION"));
             eprintln!("Commands:");
             eprintln!(
+                "  verify-renderer-sandbox (--pid PID | --self-test) [--json]  Inspect live OS sandbox state"
+            );
+            eprintln!(
                 "  status                                    Print security invariants and live footprint"
             );
             eprintln!(
@@ -1250,7 +1356,7 @@ fn main() {
                 "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
             );
             eprintln!(
-                "  cri-report                                Print current Stage K CRI & security gate report"
+                "  cri-report                                Print current CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

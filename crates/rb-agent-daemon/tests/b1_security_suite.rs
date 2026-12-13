@@ -470,15 +470,15 @@ fn b1_authenticated_windows_named_pipe_ipc_missing_worker_fail_closed_ephemeral_
         std::fs::rename(&runtime_dir, tmp.path().join("runtime-hijacked")).is_err(),
         "pinned runtime directory must not be renamable while bound"
     );
-    // Default inherited-ACL directory MUST be rejected!
+    // Default inherited-ACL directory (or Administrators-owned dir on elevated runners) MUST be rejected!
     let loose_dir = tmp.path().join("loose-inherited");
     std::fs::create_dir(&loose_dir).unwrap();
     assert!(
         matches!(
             BoundPrivateRuntimeDir::open_or_create(&loose_dir),
-            Err(IpcError::UnsafeSocketPath(_))
+            Err(IpcError::UnsafeSocketPath(_) | IpcError::PeerUidMismatch { .. })
         ),
-        "runtime directory with inherited ACLs must be rejected"
+        "runtime directory with inherited ACLs or non-TokenUser owner must be rejected"
     );
     let token_file = bound_runtime
         .write_token_file("daemon.token", &valid_token)

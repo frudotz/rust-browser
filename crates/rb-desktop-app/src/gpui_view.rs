@@ -442,7 +442,12 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                         eprintln!("Restart failed: {}", cmd.exec());
                         std::process::exit(1);
                     }
-                    drop(fixture.take());
+                    if let Some(profile) = fixture.take()
+                        && let Err(e) = crate::driver::close_smoke_profile(profile)
+                    {
+                        eprintln!("Smoke profile cleanup failed: {e}");
+                        std::process::exit(1);
+                    }
                     println!("RB_CLEAN_SHUTDOWN");
                 }
                 async {}

@@ -300,6 +300,10 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
 #[cfg(target_os = "macos")]
 #[test]
 fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
     let chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
     assert!(
         chrome.exists(),
@@ -307,24 +311,126 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         chrome.display()
     );
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_thread = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            use std::io::{Read, Write};
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
-            let body = r#"<!doctype html><html><head><title>B1 Dirty Form</title></head><body>
-                <textarea id="draft">Initial</textarea>
-                <script>document.getElementById('draft').value = 'Unsaved user work';</script>
-            </body></html>"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+    let stop = Arc::new(AtomicBool::new(false));
+    let secret_hits = Arc::new(AtomicUsize::new(0));
+
+    // 1. Secret / forbidden local server (NOT in allowed_loopback_ports) — MUST receive 0 hits!
+    let secret_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let secret_port = secret_listener.local_addr().unwrap().port();
+    secret_listener.set_nonblocking(true).unwrap();
+    let stop_secret = Arc::clone(&stop);
+    let hits_secret = Arc::clone(&secret_hits);
+    let secret_thread = thread::spawn(move || {
+        while !stop_secret.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = secret_listener.accept() {
+                hits_secret.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSECRET");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    // 2. Cross-origin OOPIF fixture server (accessed as `http://localhost:<cross_port>`).
+    let cross_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cross_port = cross_listener.local_addr().unwrap().port();
+    cross_listener.set_nonblocking(true).unwrap();
+    let stop_cross = Arc::clone(&stop);
+    let cross_thread = thread::spawn(move || {
+        while !stop_cross.load(Ordering::Acquire) {
+            if let Ok((mut stream, _)) = cross_listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /dirty-frame ") {
+                    r#"<!doctype html><html><body><input id="oopif-in" value="orig"><script>document.getElementById('oopif-in').value='cross-origin-unsaved';</script></body></html>"#
+                } else {
+                    r#"<!doctype html><html><body><p>Clean cross-origin frame</p></body></html>"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // 3. Primary fixture server (`http://127.0.0.1:<fixture_port>`).
+    let fix_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture_port = fix_listener.local_addr().unwrap().port();
+    fix_listener.set_nonblocking(true).unwrap();
+    let stop_fix = Arc::clone(&stop);
+    let fix_thread = thread::spawn(move || {
+        while !stop_fix.load(Ordering::Acquire) {
+            if let Ok((mut stream, _)) = fix_listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+
+                if req.starts_with("GET /ws ") {
+                    // Hold WebSocket upgrade socket open in its own thread so ws.readyState stays CONNECTING (0).
+                    thread::spawn(move || {
+                        let _keep = stream;
+                        thread::sleep(Duration::from_millis(1200));
+                    });
+                    continue;
+                }
+
+                let resp = if req.starts_with("GET /redirect-secret ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    let body = if req.starts_with("GET /clean ") {
+                        "<!doctype html><html><head><title>Clean</title></head><body><p>Idle</p></body></html>".to_string()
+                    } else if req.starts_with("GET /dirty-main ") {
+                        format!(
+                            r#"<!doctype html><html><head><title>B1 Escape + Dirty</title></head><body>
+                            <textarea id="draft">Initial</textarea>
+                            <script>
+                              document.getElementById('draft').value = 'Unsaved user work';
+                              window.__escapesDone = false;
+                              Promise.allSettled([
+                                fetch('http://127.0.0.1:{secret_port}/exfil'),
+                                fetch('http://[::1]:{secret_port}/exfil'),
+                                fetch('http://169.254.169.254/latest/meta-data/'),
+                                fetch('http://127.0.0.1:{fixture_port}/ads/banner.js'),
+                              ]).then(() => {{ window.__escapesDone = true; }});
+                              try {{ new WebSocket('ws://127.0.0.1:{secret_port}/ws'); }} catch (_) {{}}
+                            </script></body></html>"#
+                        )
+                    } else if req.starts_with("GET /oopif-clean ") {
+                        format!(
+                            r#"<!doctype html><html><body><iframe src="http://localhost:{cross_port}/clean-frame"></iframe></body></html>"#
+                        )
+                    } else if req.starts_with("GET /oopif-dirty ") {
+                        format!(
+                            r#"<!doctype html><html><body><iframe src="http://localhost:{cross_port}/dirty-frame"></iframe></body></html>"#
+                        )
+                    } else if req.starts_with("GET /websocket-live ") {
+                        format!(
+                            r#"<!doctype html><html><body><script>window.__ws = new WebSocket('ws://127.0.0.1:{fixture_port}/ws');</script></body></html>"#
+                        )
+                    } else {
+                        "<!doctype html><html><body>OK</body></html>".to_string()
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     });
 
@@ -342,53 +448,166 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
             allow_loopback_for_tests: true,
             ..Default::default()
         },
-        allowed_local_fixture_port: Some(port),
+        allowed_loopback_ports: vec![fixture_port, cross_port],
+        adblock_rules: vec!["/ads/banner.js".into()],
         ..Default::default()
     };
 
     let mut cdp =
-        CdpPipeClient::launch(agent_profile, cfg).expect("launch Chrome over FD 3/4 pipe");
+        CdpPipeClient::launch(agent_profile, cfg).expect("launch Chrome over FD 3/4 pipe + proxy");
     let sid = cdp.attach_initial_page().expect("attach initial page");
 
-    // 1. Dangerous schemes, IMDS, AND untrusted external URLs ALL fail closed! (Codex #2)
+    // 1. Dangerous schemes, IMDS, AND disallowed loopback port rejected BEFORE navigation (B1 #2)!
     assert!(cdp.safe_navigate(&sid, "file:///etc/passwd").is_err());
     assert!(
         cdp.safe_navigate(&sid, "https://169.254.169.254/latest/meta-data/")
             .is_err()
     );
     assert!(matches!(
-        cdp.safe_navigate(&sid, "http://127.0.0.1:1/other-port"),
-        Err(CdpError::UntrustedNavigationDisabled)
+        cdp.safe_navigate(&sid, &format!("http://127.0.0.1:{secret_port}/steal")),
+        Err(CdpError::LoopbackPortDenied(_))
     ));
-
-    // 2. Navigate to explicit allowlisted local fixture over private FD 3/4 pipe
-    let url = format!("http://127.0.0.1:{port}/");
-    cdp.safe_navigate(&sid, &url).unwrap();
-    assert!(cdp.wait_document_complete(&sid, 40));
-
-    // 3. Live probe detects dirty textarea AND leaves unmeasured signals as SignalState::Unknown (Codex #5)
-    let live_probe = cdp.probe_live_tab_state(&sid, false, false);
-    assert_eq!(live_probe.form_dirty, SignalState::Active);
-    assert_eq!(live_probe.websocket_open, SignalState::Unknown);
-    assert!(live_probe.is_protected());
 
     let gov = ResourceGovernor::new(GovernorConfig {
         budget_mib: 50.0,
         ..Default::default()
     });
-    let plan = gov.evaluate(
+
+    // 2. Clean idle page: ALL 6 B1 #5 signals verified Inactive -> governor ALLOWS eviction!
+    let clean_url = format!("http://127.0.0.1:{fixture_port}/clean");
+    cdp.safe_navigate(&sid, &clean_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &clean_url, 80));
+    let clean_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert_eq!(clean_probe.form_dirty, SignalState::Inactive);
+    assert_eq!(clean_probe.media_playing, SignalState::Inactive);
+    assert_eq!(clean_probe.web_audio_active, SignalState::Inactive);
+    assert_eq!(clean_probe.websocket_open, SignalState::Inactive);
+    assert_eq!(clean_probe.notifications_allowed, SignalState::Inactive);
+    assert_eq!(clean_probe.cross_origin_frame_work, SignalState::Inactive);
+    assert!(!clean_probe.is_protected());
+    let plan_clean = gov.evaluate(
         &[TrackedTab {
-            tab_id: "chrome-dirty-1".into(),
-            origin: url,
+            tab_id: "chrome-clean".into(),
+            origin: clean_url,
             footprint_mib: 120.0,
             last_used_epoch_sec: 1,
-            live_probe,
+            live_probe: clean_probe,
         }],
         MemoryPressure::Critical,
     );
-    assert!(plan.evict_tab_ids.is_empty());
-    assert!(plan.queue_new_work);
+    assert_eq!(plan_clean.evict_tab_ids, vec!["chrome-clean".to_string()]);
+
+    // 3. Dirty page + SSRF subresources + WebSocket to secret_port + adblock target!
+    let dirty_url = format!("http://127.0.0.1:{fixture_port}/dirty-main");
+    cdp.safe_navigate(&sid, &dirty_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &dirty_url, 80));
+    assert!(cdp.wait_js_true(&sid, "window.__escapesDone === true", 100));
+    let dirty_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert_eq!(dirty_probe.form_dirty, SignalState::Active);
+    assert!(dirty_probe.is_protected());
+    assert!(
+        cdp.proxy_stats().blocked_policy.load(Ordering::Relaxed) >= 2,
+        "expected proxy to block SSRF subresource/WS attempts"
+    );
+    assert!(
+        cdp.proxy_stats().blocked_adblock.load(Ordering::Relaxed) >= 1,
+        "expected adblock-rust to block /ads/banner.js"
+    );
+
+    // 4. HTTP 302 redirect to secret_port is blocked inside rb-net-proxy before Chrome follows it!
+    let redir_url = format!("http://127.0.0.1:{fixture_port}/redirect-secret");
+    let _ = cdp.safe_navigate(&sid, &redir_url);
+    for _ in 0..40 {
+        let _ = cdp.wait_document_complete(&sid, 1);
+        if cdp.proxy_stats().blocked_redirect.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        cdp.proxy_stats().blocked_redirect.load(Ordering::Relaxed) >= 1,
+        "expected proxy to block 302 redirect to secret_port"
+    );
+
+    // 5. Real cross-origin OOPIF (`127.0.0.1` -> `localhost`): clean OOPIF is verified Inactive!
+    let oopif_clean_url = format!("http://127.0.0.1:{fixture_port}/oopif-clean");
+    cdp.safe_navigate(&sid, &oopif_clean_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &oopif_clean_url, 80));
+    for _ in 0..40 {
+        let p = cdp.probe_live_tab_state(&sid, false, false);
+        if cdp.attached_oopif_count() >= 1 && p.cross_origin_frame_work == SignalState::Inactive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let oopif_clean_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert!(
+        cdp.attached_oopif_count() >= 1,
+        "expected real cross-origin OOPIF to attach"
+    );
+    assert_eq!(oopif_clean_probe.form_dirty, SignalState::Inactive);
+    assert_eq!(
+        oopif_clean_probe.cross_origin_frame_work,
+        SignalState::Inactive
+    );
+
+    // 6. Real cross-origin OOPIF with dirty `<input>` inside OOPIF -> PROTECTED (B1 #5)!
+    let oopif_dirty_url = format!("http://127.0.0.1:{fixture_port}/oopif-dirty");
+    cdp.safe_navigate(&sid, &oopif_dirty_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &oopif_dirty_url, 80));
+    for _ in 0..40 {
+        let p = cdp.probe_live_tab_state(&sid, false, false);
+        if cdp.attached_oopif_count() >= 1 && p.form_dirty == SignalState::Active {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let oopif_dirty_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert!(
+        cdp.attached_oopif_count() >= 1,
+        "expected real cross-origin OOPIF to attach"
+    );
+    assert_eq!(oopif_dirty_probe.form_dirty, SignalState::Active);
+    assert_eq!(
+        oopif_dirty_probe.cross_origin_frame_work,
+        SignalState::Active
+    );
+    assert!(oopif_dirty_probe.is_protected());
+    let plan_oopif = gov.evaluate(
+        &[TrackedTab {
+            tab_id: "chrome-oopif-dirty".into(),
+            origin: oopif_dirty_url,
+            footprint_mib: 120.0,
+            last_used_epoch_sec: 1,
+            live_probe: oopif_dirty_probe,
+        }],
+        MemoryPressure::Critical,
+    );
+    assert!(plan_oopif.evict_tab_ids.is_empty());
+    assert!(plan_oopif.queue_new_work);
+
+    // 7. Live WebSocket in page -> routed via CONNECT proxy & detected as SignalState::Active -> PROTECTED (B1 #5)!
+    let ws_url = format!("http://127.0.0.1:{fixture_port}/websocket-live");
+    cdp.safe_navigate(&sid, &ws_url).unwrap();
+    assert!(cdp.wait_url_complete(&sid, &ws_url, 80));
+    let ws_probe = cdp.probe_live_tab_state(&sid, false, false);
+    assert_eq!(ws_probe.websocket_open, SignalState::Active);
+    assert!(ws_probe.is_protected());
+    assert!(
+        cdp.proxy_stats().allowed_connect.load(Ordering::Relaxed) >= 1,
+        "expected WebSocket to route through authenticated CONNECT tunnel"
+    );
+
+    // 8. ZERO bytes EVER reached `secret_port` despite redirects, subresources, IPv6, and WebSocket escapes!
+    assert_eq!(
+        secret_hits.load(Ordering::SeqCst),
+        0,
+        "B1 #2 ESCAPE: forbidden secret_port received traffic from Chrome!"
+    );
 
     cdp.close();
-    let _ = srv_thread.join();
+    stop.store(true, Ordering::Release);
+    let _ = secret_thread.join();
+    let _ = cross_thread.join();
+    let _ = fix_thread.join();
 }

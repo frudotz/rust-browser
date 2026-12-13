@@ -1,0 +1,18 @@
+[package]
+name = "rb-net-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mandatory local pinned-IP SSRF/redirect/adblock enforcement proxy for Chromium (B1 #2)"
+
+[dependencies]
+adblock.workspace = true
+base64.workspace = true
+rb-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

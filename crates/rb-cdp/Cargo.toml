@@ -9,9 +9,11 @@ description = "Private --remote-debugging-pipe (FD 3/4) Chromium CDP adapter wit
 libc.workspace = true
 rb-core.workspace = true
 rb-governor.workspace = true
+rb-net-proxy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

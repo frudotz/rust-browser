@@ -4,6 +4,7 @@ exclude = ["poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef
 members = [
     "crates/rb-core",
     "crates/rb-governor",
+    "crates/rb-net-proxy",
     "crates/rb-parser-worker",
     "crates/rb-cdp",
     "crates/rb-mcp-server",
@@ -19,11 +20,14 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 rb-core = { path = "crates/rb-core" }
 rb-governor = { path = "crates/rb-governor" }
+rb-net-proxy = { path = "crates/rb-net-proxy" }
 rb-parser-worker = { path = "crates/rb-parser-worker" }
 rb-cdp = { path = "crates/rb-cdp" }
 rb-mcp-server = { path = "crates/rb-mcp-server" }
 rb-agent-daemon = { path = "crates/rb-agent-daemon" }
 
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+base64 = "0.23"
 getrandom = "0.3"
 hex = "0.4"
 html5ever = "0.40"

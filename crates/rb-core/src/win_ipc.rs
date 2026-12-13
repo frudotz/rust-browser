@@ -795,8 +795,6 @@ fn open_or_create_pinned_dir_no_reparse_with_hook(
                 ))
             }
         })?;
-        let created = create_information == FILE_CREATED_INFORMATION;
-        on_leaf_ready(created);
         let mut info = ByHandleFileInformation::default();
         if unsafe { GetFileInformationByHandle(next.raw(), &mut info) } == 0 {
             return Err(IpcError::Io(io::Error::last_os_error()));
@@ -836,6 +834,8 @@ fn open_or_create_pinned_dir_no_reparse_with_hook(
             ))
         }
     })?;
+    let created = create_information == FILE_CREATED_INFORMATION;
+    on_leaf_ready(created);
     let mut info = ByHandleFileInformation::default();
     if unsafe { GetFileInformationByHandle(pinned_dir.raw(), &mut info) } == 0 {
         return Err(IpcError::Io(io::Error::last_os_error()));

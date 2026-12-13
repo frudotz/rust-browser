@@ -52,3 +52,38 @@ fn address_policy() {
         assert_eq!(normalize_address(invalid), Err(BLOCKED));
     }
 }
+
+use rb_desktop::shell::{Locale, QuarantinePrompt};
+use rb_extensions::manifest::ExtensionManifest;
+use rb_extensions::registry::{InstallState, InstalledExtension};
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub struct ExtensionRow<'a> {
+    pub id: &'a str,
+    pub status: &'static str,
+    pub digest: &'a str,
+    pub requested: &'a ExtensionManifest,
+    pub additions: Vec<String>,
+}
+
+impl<'a> From<&'a InstalledExtension> for ExtensionRow<'a> {
+    fn from(e: &'a InstalledExtension) -> Self {
+        let (status, digest, requested) = match &e.state {
+            InstallState::Active => ("approved", &e.sha256_digest, &e.manifest),
+            InstallState::Blocked => ("blocked", &e.sha256_digest, &e.manifest),
+            InstallState::QuarantinedPendingHumanApproval(q) => {
+                ("quarantined", &q.staged_digest, &q.staged_manifest)
+            }
+        };
+        Self {
+            id: &e.id,
+            status,
+            digest,
+            requested,
+            additions: QuarantinePrompt::from_installed(e, Locale::En)
+                .map(|p| p.added_items)
+                .unwrap_or_default(),
+        }
+    }
+}

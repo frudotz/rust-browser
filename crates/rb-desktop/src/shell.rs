@@ -328,6 +328,11 @@ impl CompanionShellState {
         &self.tabs
     }
 
+    /// Apply browser events by stable tab ID. Late events for closed tabs are ignored.
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut TabSummary> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
     pub fn add_bookmark(
         &mut self,
         url: impl Into<String>,

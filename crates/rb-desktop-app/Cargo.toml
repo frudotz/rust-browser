@@ -19,14 +19,12 @@ gpui-window = ["dep:gpui", "dep:gpui_platform"]
 rb-net-proxy.workspace = true
 url.workspace = true
 tempfile.workspace = true
-sha2.workspace = true
 rb-core.workspace = true
 rb-desktop.workspace = true
 rb-extensions.workspace = true
 rb-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"], optional = true }

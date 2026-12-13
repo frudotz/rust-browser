@@ -88,6 +88,7 @@ pub struct QuarantinedUpdate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallState {
     Active,
+    Blocked,
     QuarantinedPendingHumanApproval(Box<QuarantinedUpdate>),
 }
 
@@ -895,6 +896,88 @@ impl ExtensionRegistry {
         }
     }
 
+    /// Interactive installs and updates always require a digest-bound decision, including
+    /// updates without permission changes. Never publish a transient Active record.
+    pub fn stage_for_review(&mut self, id: &str, src: &Path) -> Result<(), RegistryError> {
+        validate_extension_id(id)?;
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        let mut latest =
+            Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        if latest
+            .get(id)
+            .is_some_and(|e| matches!(e.provenance, InstallProvenance::SignedCrx3 { .. }))
+        {
+            return Err(RegistryError::SignedUpdateRequired(id.into()));
+        }
+        let (dir, manifest, digest) =
+            self.stage_into_profile_store_locked(id, src, &ManifestPolicy::default())?;
+        let baseline = ExtensionManifest {
+            manifest_version: 3,
+            name: manifest.name.clone(),
+            version: "uninstalled".into(),
+            key: None,
+            permissions: vec![],
+            optional_permissions: vec![],
+            host_permissions: vec![],
+            optional_host_permissions: vec![],
+            content_scripts: vec![],
+            externally_connectable: Some(ExternallyConnectable::default()),
+        };
+        let entry = latest
+            .entry(id.into())
+            .or_insert_with(|| InstalledExtension {
+                id: id.into(),
+                runtime_mode: ExtensionRuntimeMode::CefChromeStyleNative,
+                provenance: InstallProvenance::UnpackedLocal,
+                dir: dir.clone(),
+                sha256_digest: digest.clone(),
+                manifest: baseline.clone(),
+                state: InstallState::Blocked,
+            });
+        let prior = if matches!(entry.state, InstallState::Blocked) {
+            &baseline
+        } else {
+            &entry.manifest
+        };
+        let diff = PermissionDiff::between(prior, &manifest)?;
+        entry.state = InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+            staged_dir: dir,
+            staged_manifest: manifest,
+            staged_digest: digest,
+            diff,
+        }));
+        self.persist_entries_locked(&latest)?;
+        self.entries = latest;
+        Ok(())
+    }
+
+    /// A stale panel cannot revoke a different version or reject a replacement candidate.
+    pub fn block_extension(
+        &mut self,
+        id: &str,
+        expected: &InstallState,
+        digest: &str,
+    ) -> Result<(), RegistryError> {
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        let mut latest =
+            Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        let entry = latest
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound(id.into()))?;
+        if &entry.state != expected || entry.sha256_digest != digest {
+            return Err(RegistryError::ApprovalDigestMismatch(id.into()));
+        }
+        if let InstallState::QuarantinedPendingHumanApproval(q) = &entry.state {
+            entry.dir = q.staged_dir.clone();
+            entry.manifest = q.staged_manifest.clone();
+            entry.sha256_digest = q.staged_digest.clone();
+        }
+        entry.state = InstallState::Blocked;
+        self.persist_entries_locked(&latest)?;
+        self.entries = latest;
+        Ok(())
+    }
+
     /// Install a NEW verified MV3 extension from an unpacked local directory (serialized under
     /// profile lock; reloads fresh persisted state before duplicate check — C3).
     pub fn install(
@@ -951,7 +1034,9 @@ impl ExtensionRegistry {
             self.stage_into_profile_store_locked(id, new_src_dir, policy)?;
         let diff = PermissionDiff::between(&existing.manifest, &new_manifest)?;
 
-        let updated = if diff.requires_human_reapproval() {
+        let updated = if !matches!(existing.state, InstallState::Active)
+            || diff.requires_human_reapproval()
+        {
             InstalledExtension {
                 state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
                     staged_digest: new_digest,
@@ -1115,7 +1200,9 @@ impl ExtensionRegistry {
             required_publisher_key_hashes_hex: persisted_publisher_hashes_hex,
         };
 
-        let updated = if diff.requires_human_reapproval() {
+        let updated = if !matches!(existing.state, InstallState::Active)
+            || diff.requires_human_reapproval()
+        {
             InstalledExtension {
                 state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
                     staged_digest: new_digest,

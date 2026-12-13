@@ -1,0 +1,63 @@
+{
+  "timestamp": "2026-12-13T02:07:00.396Z",
+  "gate_S1_hardened_k2": {
+    "passed": true,
+    "default_off_blocked": true,
+    "secrets_tested": 9,
+    "secrets_leaked": 0,
+    "leaked_list": [],
+    "ciphertext_bytes": 250,
+    "cross_origin_rejected": true,
+    "redirect_doc_mismatch_rejected": true,
+    "wrong_session_rejected": true,
+    "wrong_tab_rejected": true,
+    "ttl_expired_zeroized": true,
+    "allowlisted_draft_restored": true
+  },
+  "gate_S2_e3_isolation_and_crash": {
+    "default": {
+      "label": "default_chrome158",
+      "pids": {
+        "t0": 1066,
+        "t1": 1069,
+        "t2_oac": 1071,
+        "t3_coop": 1075,
+        "t4_xsite": 1076,
+        "t0_xiframe": 1068
+      },
+      "cross_site_iframe_isolated": true,
+      "cross_site_tab_isolated": true,
+      "oac_origin_isolated": true,
+      "coop_isolated": true,
+      "same_origin_shared_process": false,
+      "survived_after_t0_crash": {
+        "t1": true,
+        "t2_oac": true,
+        "t3_coop": true,
+        "t4_xsite": true
+      }
+    },
+    "process_per_site": {
+      "label": "process_per_site_chrome158",
+      "pids": {
+        "t0": 1230,
+        "t1": 1230,
+        "t2_oac": 1235,
+        "t3_coop": 1239,
+        "t4_xsite": 1232,
+        "t0_xiframe": 1232
+      },
+      "cross_site_iframe_isolated": true,
+      "cross_site_tab_isolated": true,
+      "oac_origin_isolated": true,
+      "coop_isolated": true,
+      "same_origin_shared_process": true,
+      "survived_after_t0_crash": {
+        "t1": false,
+        "t2_oac": true,
+        "t3_coop": true,
+        "t4_xsite": true
+      }
+    }
+  }
+}

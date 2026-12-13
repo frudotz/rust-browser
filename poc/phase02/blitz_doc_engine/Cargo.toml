@@ -1,0 +1,13 @@
+[package]
+name = "blitz-doc-bench"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+anyrender = "0.16.0"
+anyrender_tiny_skia = "0.2.0"
+anyrender_vello_cpu = "0.20.0"
+blitz-dom = { version = "=0.3.0-beta.7", default-features = false, features = ["svg", "accessibility", "system-fonts"] }
+blitz-html = "=0.3.0-beta.7"
+blitz-paint = { version = "=0.3.0-beta.7", default-features = false, features = ["svg"] }
+blitz-traits = "=0.3.0-beta.7"

@@ -16,4 +16,9 @@
 [Debloat ve yeniden inşa karar matrisi](debloat-vs-rebuild.md) · [Chrome 159, Brave ve Rust kontrol deneyleri](../../benchmarks/challenge/results.md) · [yöntem](../../benchmarks/challenge/README.md). Chrome 158 bulguları ayrı korunur.
 
 ## Phase 0.1 renderer, yaşam döngüsü, GPUI+CEF ve motor deneyleri · 13.12.2026
-[Renderer profili ve yaşam döngüsü](phase01-renderer-and-lifecycle.md) · [GPUI+CEF, Servo ve çift motor maliyeti](phase01-engines-and-gpui-cef.md) · [Ortak modüler Rust çekirdek mimarisi](phase01-modular-core.md) · [Bağımsız mühendislik incelemesi (Codex)](phase01-independent-review.md) · [Phase 0.1 protokolü ve ham veriler](../../benchmarks/phase01/README.md). Phase 0.2 çıkış kapıları açık; üretim geliştirme başlatılmadı.
+[Renderer profili ve yaşam döngüsü](phase01-renderer-and-lifecycle.md) · [GPUI+CEF, Servo ve çift motor maliyeti](phase01-engines-and-gpui-cef.md) · [Ortak modüler Rust çekirdek mimarisi](phase01-modular-core.md) · [Bağımsız mühendislik incelemesi (Codex)](phase01-independent-review.md) · [Phase 0.1 protokolü ve ham veriler](../../benchmarks/phase01/README.md).
+
+## Phase 0.2 PoC doğrulamaları, bağımsız inceleme ve uzlaştırılmış kararlar · 13.12.2026
+[Bağımsız mühendislik incelemesi (Codex)](phase02-independent-review.md) · [Blitz kaynak denetimi (Codex)](phase02-doc-engine-audit.md) · [CEF 158 optimizasyonu, güvenlik ve tek-host GPUI+CEF](phase02-cef-and-gpui-integration.md) · [Blitz, adaptif 3 katmanlı PoC, S1/S2/U1/U2 ve Bootstrap %95 GA](phase02-adaptive-and-benchmarks.md) · [Nihai GO / CONDITIONAL GO / NO-GO karar matrisi](phase02-final-decisions.md) · [Phase 0.2 protokolü ve ham veriler](../../benchmarks/phase02/README.md).
+- **PoC kapıları (macOS arm64):** CEF GPU/Hot-Pool, tek-host GPUI+CEF, Blitz yerel belge, U1/U2 ve Bootstrap ortalama %95 GA doğrulandı.
+- **Açık üretim kapıları:** B1 (daemon/IPC izolasyonu), B2 (K2 — kapalı kalır), B3 (E3 — varsayılan dışı), B4 (Blitz OS sandbox), günlük ağırlıklı %50 RAM kabulü ve Windows x64 (`BLOCKED`). Faz 1 çekirdek geliştirmeye kapsamı sınırlı GO önerildi; üretim geliştirme başlatılmadı.

@@ -1,0 +1,467 @@
+{
+  "timestamp": "2026-12-13T02:05:56Z",
+  "blitz_version": "0.3.0-beta.7",
+  "binary_mib": 20.72,
+  "avg_doc_html_kb": 268.5,
+  "net_provider": "DummyNetProvider (zero network / file access)",
+  "features_exercised": [
+    "html5ever",
+    "stylo_css_cascade",
+    "taffy_flexbox_grid",
+    "tables_colspan_rowspan",
+    "inline_svg_usvg",
+    "png_raster_decode",
+    "hyperlinks",
+    "turkish_utf8_parley",
+    "scroll_repaint_1280x800"
+  ],
+  "results": {
+    "1": {
+      "blitz_tiny_skia": {
+        "median_mib": 20.34,
+        "median_first_resolve_ms": 51.59,
+        "median_first_paint_ms": 5.48,
+        "median_scroll_p50_ms": 0.24,
+        "median_scroll_p95_ms": 2.16,
+        "non_white_px": 289517,
+        "scroll_diff_samples": 15938,
+        "runs": [
+          {
+            "rusage_mib": 20.391,
+            "first_resolve_ms": 156.88,
+            "total_resolve_ms": 156.88,
+            "first_paint_ms": 4.61,
+            "scroll_p50_ms": 0.21,
+            "scroll_p95_ms": 1.68,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 9.55,
+              "Malloc Large": 7.81,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 20.344,
+            "first_resolve_ms": 51.59,
+            "total_resolve_ms": 51.59,
+            "first_paint_ms": 5.48,
+            "scroll_p50_ms": 0.25,
+            "scroll_p95_ms": 2.16,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 9.5,
+              "Malloc Large": 7.81,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 20.344,
+            "first_resolve_ms": 51.36,
+            "total_resolve_ms": 51.36,
+            "first_paint_ms": 5.6,
+            "scroll_p50_ms": 0.24,
+            "scroll_p95_ms": 2.16,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 9.48,
+              "Malloc Large": 7.81,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "blitz_vello_cpu": {
+        "median_mib": 19.72,
+        "median_first_paint_ms": 2.86,
+        "median_scroll_p50_ms": 0.49,
+        "median_scroll_p95_ms": 0.71,
+        "non_white_px": 289475,
+        "runs": [
+          {
+            "rusage_mib": 19.719,
+            "first_resolve_ms": 51.02,
+            "total_resolve_ms": 51.02,
+            "first_paint_ms": 2.96,
+            "scroll_p50_ms": 0.49,
+            "scroll_p95_ms": 0.71,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 12.78,
+              "Malloc Large": 3.91,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 19.829,
+            "first_resolve_ms": 44.69,
+            "total_resolve_ms": 44.69,
+            "first_paint_ms": 2.74,
+            "scroll_p50_ms": 0.49,
+            "scroll_p95_ms": 0.69,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 12.88,
+              "Malloc Large": 3.91,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 19.688,
+            "first_resolve_ms": 51.62,
+            "total_resolve_ms": 51.62,
+            "first_paint_ms": 2.86,
+            "scroll_p50_ms": 0.5,
+            "scroll_p95_ms": 0.71,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 12.72,
+              "Malloc Large": 3.91,
+              "__DATA_CONST": 0.66,
+              "Malloc Metadata": 0.59,
+              "page table": 0.45,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "chrome158_headed": {
+        "median_mib": 274.73,
+        "runs": [
+          {
+            "total_mib": 289.748,
+            "procs": 11
+          },
+          {
+            "total_mib": 274.732,
+            "procs": 11
+          },
+          {
+            "total_mib": 273.545,
+            "procs": 11
+          }
+        ]
+      },
+      "worker_only_save_vs_chrome_pct": 92.6,
+      "modeled_worker_plus_gpui31m_save_vs_chrome_pct": 81.36
+    },
+    "12": {
+      "blitz_tiny_skia": {
+        "median_mib": 69.36,
+        "median_first_resolve_ms": 51.63,
+        "median_first_paint_ms": 3.93,
+        "median_scroll_p50_ms": 0.21,
+        "median_scroll_p95_ms": 1.68,
+        "non_white_px": 289517,
+        "scroll_diff_samples": 15938,
+        "runs": [
+          {
+            "rusage_mib": 69.094,
+            "first_resolve_ms": 27.42,
+            "total_resolve_ms": 188.72,
+            "first_paint_ms": 3.93,
+            "scroll_p50_ms": 0.21,
+            "scroll_p95_ms": 1.67,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 58.05,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.72,
+              "__DATA_CONST": 0.66,
+              "page table": 0.52,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 69.423,
+            "first_resolve_ms": 51.63,
+            "total_resolve_ms": 215.89,
+            "first_paint_ms": 3.93,
+            "scroll_p50_ms": 0.21,
+            "scroll_p95_ms": 1.68,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 58.31,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.78,
+              "__DATA_CONST": 0.66,
+              "page table": 0.52,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 69.36,
+            "first_resolve_ms": 52.98,
+            "total_resolve_ms": 217.65,
+            "first_paint_ms": 3.92,
+            "scroll_p50_ms": 0.21,
+            "scroll_p95_ms": 1.68,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 58.25,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.78,
+              "__DATA_CONST": 0.66,
+              "page table": 0.52,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "blitz_vello_cpu": {
+        "median_mib": 68.22,
+        "median_first_paint_ms": 1.97,
+        "median_scroll_p50_ms": 0.42,
+        "median_scroll_p95_ms": 0.52,
+        "non_white_px": 289475,
+        "runs": [
+          {
+            "rusage_mib": 68.219,
+            "first_resolve_ms": 50.97,
+            "total_resolve_ms": 216.27,
+            "first_paint_ms": 1.97,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 61.03,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.77,
+              "__DATA_CONST": 0.66,
+              "page table": 0.52,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 68.235,
+            "first_resolve_ms": 50.64,
+            "total_resolve_ms": 217.82,
+            "first_paint_ms": 1.97,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 61.05,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.77,
+              "__DATA_CONST": 0.66,
+              "page table": 0.53,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 68.141,
+            "first_resolve_ms": 53.58,
+            "total_resolve_ms": 218.06,
+            "first_paint_ms": 1.99,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 60.94,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.77,
+              "__DATA_CONST": 0.66,
+              "page table": 0.53,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "chrome158_headed": {
+        "median_mib": 584.06,
+        "runs": [
+          {
+            "total_mib": 584.06,
+            "procs": 22
+          },
+          {
+            "total_mib": 584.076,
+            "procs": 22
+          },
+          {
+            "total_mib": 577.856,
+            "procs": 22
+          }
+        ]
+      },
+      "worker_only_save_vs_chrome_pct": 88.12,
+      "modeled_worker_plus_gpui31m_save_vs_chrome_pct": 82.84
+    },
+    "20": {
+      "blitz_tiny_skia": {
+        "median_mib": 104.58,
+        "median_first_resolve_ms": 39.19,
+        "median_first_paint_ms": 3.91,
+        "median_scroll_p50_ms": 0.2,
+        "median_scroll_p95_ms": 1.67,
+        "non_white_px": 289517,
+        "scroll_diff_samples": 15938,
+        "runs": [
+          {
+            "rusage_mib": 104.548,
+            "first_resolve_ms": 27.64,
+            "total_resolve_ms": 311.16,
+            "first_paint_ms": 3.91,
+            "scroll_p50_ms": 0.21,
+            "scroll_p95_ms": 1.69,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 93.31,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.86,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 104.579,
+            "first_resolve_ms": 39.19,
+            "total_resolve_ms": 319.53,
+            "first_paint_ms": 3.93,
+            "scroll_p50_ms": 0.2,
+            "scroll_p95_ms": 1.67,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 93.34,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.86,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 105.173,
+            "first_resolve_ms": 50.44,
+            "total_resolve_ms": 331.42,
+            "first_paint_ms": 3.89,
+            "scroll_p50_ms": 0.2,
+            "scroll_p95_ms": 1.66,
+            "non_white_px": 289517,
+            "scroll_diff_samples": 15938,
+            "top_vm_cats_mib": {
+              "Malloc Small": 93.89,
+              "Malloc Large": 7.81,
+              "Malloc Metadata": 0.92,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "blitz_vello_cpu": {
+        "median_mib": 103.73,
+        "median_first_paint_ms": 1.96,
+        "median_scroll_p50_ms": 0.42,
+        "median_scroll_p95_ms": 0.52,
+        "non_white_px": 289475,
+        "runs": [
+          {
+            "rusage_mib": 103.829,
+            "first_resolve_ms": 45.39,
+            "total_resolve_ms": 326.5,
+            "first_paint_ms": 1.97,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 96.45,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.91,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 103.735,
+            "first_resolve_ms": 46.51,
+            "total_resolve_ms": 326.5,
+            "first_paint_ms": 1.96,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 96.38,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.91,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          },
+          {
+            "rusage_mib": 103.657,
+            "first_resolve_ms": 50.25,
+            "total_resolve_ms": 331.89,
+            "first_paint_ms": 1.96,
+            "scroll_p50_ms": 0.42,
+            "scroll_p95_ms": 0.52,
+            "non_white_px": 289475,
+            "scroll_diff_samples": 9932,
+            "top_vm_cats_mib": {
+              "Malloc Small": 96.27,
+              "Malloc Large": 3.91,
+              "Malloc Metadata": 0.91,
+              "__DATA_CONST": 0.66,
+              "page table": 0.56,
+              "__DATA_DIRTY": 0.37
+            }
+          }
+        ]
+      },
+      "chrome158_headed": {
+        "median_mib": 801.84,
+        "runs": [
+          {
+            "total_mib": 801.836,
+            "procs": 30
+          },
+          {
+            "total_mib": 802.477,
+            "procs": 30
+          },
+          {
+            "total_mib": 782.554,
+            "procs": 30
+          }
+        ]
+      },
+      "worker_only_save_vs_chrome_pct": 86.96,
+      "modeled_worker_plus_gpui31m_save_vs_chrome_pct": 83.11
+    }
+  }
+}

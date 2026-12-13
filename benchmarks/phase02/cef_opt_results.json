@@ -1,0 +1,1888 @@
+{
+  "timestamp": "2026-12-13T01:54:39Z",
+  "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "chrome_version": "158.0.8127.108",
+  "seatbelt_negative_test": {
+    "sandbox_blocked_outside_open": true,
+    "helper_fail_closed": true,
+    "log_file": "benchmarks/phase02/cef_seatbelt_negative.log"
+  },
+  "tls_negative_test": {
+    "self_signed_rejected": true,
+    "page_loaded": false,
+    "server_http_hits": 0,
+    "evidence": [
+      "CEF_LOAD_ERROR bid=1 code=-202",
+      "[94979:7388443:1213/045109.305131:ERROR:net/socket/ssl_client_socket_impl.cc:946] handshake failed; returned -1, SSL error code 1, net_error -202",
+      "[94979:7388443:1213/045109.307326:ERROR:net/socket/ssl_client_socket_impl.cc:946] handshake failed; returned -1, SSL error code 1, net_error -202",
+      "[94979:7388443:1213/045109.323242:ERROR:net/socket/ssl_client_socket_impl.cc:946] handshake failed; returned -1, SSL error code 1, net_error -202"
+    ]
+  },
+  "chrome_matched_headed": {
+    "1": {
+      "median_total_mib": 282.39,
+      "median_gpu_mib": 43.02,
+      "median_rend_mib": 153.1,
+      "runs": [
+        {
+          "total_mib": 282.451,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 65.627,
+            "gpu": 45.485,
+            "renderer": 152.697,
+            "other": 18.643
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 282.389,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 67.705,
+            "gpu": 43.017,
+            "renderer": 153.103,
+            "other": 18.564
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 280.326,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 65.564,
+            "gpu": 42.892,
+            "renderer": 153.228,
+            "other": 18.643
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "other": 2
+          }
+        }
+      ]
+    },
+    "5": {
+      "median_total_mib": 441.57,
+      "median_gpu_mib": 105.17,
+      "median_rend_mib": 237.95,
+      "runs": [
+        {
+          "total_mib": 441.566,
+          "proc_count": 15,
+          "by_role_mib": {
+            "browser": 77.986,
+            "gpu": 105.657,
+            "renderer": 237.952,
+            "other": 19.971
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 11,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 443.051,
+          "proc_count": 15,
+          "by_role_mib": {
+            "browser": 78.096,
+            "gpu": 105.173,
+            "renderer": 237.764,
+            "other": 22.018
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 11,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 441.457,
+          "proc_count": 15,
+          "by_role_mib": {
+            "browser": 78.314,
+            "gpu": 103.61,
+            "renderer": 239.483,
+            "other": 20.049
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 11,
+            "other": 2
+          }
+        }
+      ]
+    },
+    "10": {
+      "median_total_mib": 575.31,
+      "median_gpu_mib": 118.3,
+      "median_rend_mib": 348.33,
+      "runs": [
+        {
+          "total_mib": 572.588,
+          "proc_count": 20,
+          "by_role_mib": {
+            "browser": 86.095,
+            "gpu": 117.329,
+            "renderer": 347.755,
+            "other": 21.408
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 16,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 576.479,
+          "proc_count": 20,
+          "by_role_mib": {
+            "browser": 87.533,
+            "gpu": 118.298,
+            "renderer": 349.177,
+            "other": 21.471
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 16,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 575.307,
+          "proc_count": 20,
+          "by_role_mib": {
+            "browser": 86.455,
+            "gpu": 119.157,
+            "renderer": 348.334,
+            "other": 21.361
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 16,
+            "other": 2
+          }
+        }
+      ]
+    },
+    "20": {
+      "median_total_mib": 808.48,
+      "median_gpu_mib": 110.22,
+      "median_rend_mib": 566.72,
+      "runs": [
+        {
+          "total_mib": 808.477,
+          "proc_count": 30,
+          "by_role_mib": {
+            "browser": 107.096,
+            "gpu": 110.392,
+            "renderer": 566.518,
+            "other": 24.471
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 26,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 805.852,
+          "proc_count": 30,
+          "by_role_mib": {
+            "browser": 104.033,
+            "gpu": 110.22,
+            "renderer": 567.222,
+            "other": 24.377
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 26,
+            "other": 2
+          }
+        },
+        {
+          "total_mib": 808.539,
+          "proc_count": 30,
+          "by_role_mib": {
+            "browser": 107.299,
+            "gpu": 110.22,
+            "renderer": 566.722,
+            "other": 24.299
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 26,
+            "other": 2
+          }
+        }
+      ]
+    }
+  },
+  "cef_naive": {
+    "1": {
+      "median_total_mib": 247.46,
+      "median_gpu_mib": 45.03,
+      "median_rend_mib": 98.44,
+      "runs": [
+        {
+          "total_mib": 243.134,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 55.439,
+            "gpu": 45.032,
+            "renderer": 97.691,
+            "utility": 44.971,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.8,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.19,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        },
+        {
+          "total_mib": 247.463,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 57.502,
+            "gpu": 44.751,
+            "renderer": 98.442,
+            "utility": 46.768,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.58,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.19,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        },
+        {
+          "total_mib": 251.665,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 59.283,
+            "gpu": 47.095,
+            "renderer": 98.488,
+            "utility": 46.799,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.66,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.19,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        }
+      ]
+    },
+    "5": {
+      "median_total_mib": 515.22,
+      "median_gpu_mib": 156.44,
+      "median_rend_mib": 244.79,
+      "runs": [
+        {
+          "total_mib": 515.218,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 67.877,
+            "gpu": 156.408,
+            "renderer": 244.791,
+            "utility": 46.143,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "Owned physical footprint (unmapped) (graphics)": 60.0,
+            "IOSurface": 34.08,
+            "IOAccelerator (graphics)": 15.05,
+            "App-Specific Tag 14": 12.8,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        },
+        {
+          "total_mib": 513.218,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 66.017,
+            "gpu": 156.439,
+            "renderer": 244.478,
+            "utility": 46.283,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "Owned physical footprint (unmapped) (graphics)": 60.0,
+            "IOSurface": 34.08,
+            "IOAccelerator (graphics)": 15.02,
+            "App-Specific Tag 14": 12.78,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        },
+        {
+          "total_mib": 521.546,
+          "proc_count": 11,
+          "by_role_mib": {
+            "browser": 70.643,
+            "gpu": 159.345,
+            "renderer": 245.181,
+            "utility": 46.377,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 7,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "Owned physical footprint (unmapped) (graphics)": 60.0,
+            "IOSurface": 37.59,
+            "IOAccelerator (graphics)": 15.08,
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 12.14,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        }
+      ]
+    },
+    "10": {
+      "median_total_mib": 773.82,
+      "median_gpu_mib": 216.16,
+      "median_rend_mib": 432.31,
+      "runs": [
+        {
+          "total_mib": 784.022,
+          "proc_count": 16,
+          "by_role_mib": {
+            "browser": 76.736,
+            "gpu": 225.564,
+            "renderer": 433.657,
+            "utility": 48.065,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "IOSurface": 80.94,
+            "Owned physical footprint (unmapped) (graphics)": 71.34,
+            "IOAccelerator (graphics)": 20.81,
+            "App-Specific Tag 14": 14.86,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        },
+        {
+          "total_mib": 768.615,
+          "proc_count": 16,
+          "by_role_mib": {
+            "browser": 75.83,
+            "gpu": 214.642,
+            "renderer": 430.266,
+            "utility": 47.877,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "Owned physical footprint (unmapped) (graphics)": 71.14,
+            "IOSurface": 70.41,
+            "IOAccelerator (graphics)": 20.81,
+            "App-Specific Tag 14": 14.97,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        },
+        {
+          "total_mib": 773.819,
+          "proc_count": 16,
+          "by_role_mib": {
+            "browser": 77.502,
+            "gpu": 216.158,
+            "renderer": 432.313,
+            "utility": 47.846,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 12,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "Owned physical footprint (unmapped) (graphics)": 72.78,
+            "IOSurface": 70.39,
+            "IOAccelerator (graphics)": 20.81,
+            "App-Specific Tag 14": 14.84,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0
+          }
+        }
+      ]
+    },
+    "20": {
+      "median_total_mib": 1286.38,
+      "median_gpu_mib": 330.89,
+      "median_rend_mib": 810.59,
+      "runs": [
+        {
+          "total_mib": 1286.38,
+          "proc_count": 26,
+          "by_role_mib": {
+            "browser": 93.939,
+            "gpu": 330.892,
+            "renderer": 810.593,
+            "utility": 50.955,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "IOSurface": 143.25,
+            "Owned physical footprint (unmapped) (graphics)": 92.56,
+            "IOAccelerator (graphics)": 32.12,
+            "App-Specific Tag 14": 19.89,
+            "__DATA_CONST": 12.48,
+            "Untagged": 10.16
+          }
+        },
+        {
+          "total_mib": 1298.536,
+          "proc_count": 26,
+          "by_role_mib": {
+            "browser": 93.939,
+            "gpu": 337.923,
+            "renderer": 815.374,
+            "utility": 51.299,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "IOSurface": 145.52,
+            "Owned physical footprint (unmapped) (graphics)": 97.19,
+            "IOAccelerator (graphics)": 32.11,
+            "App-Specific Tag 14": 19.86,
+            "__DATA_CONST": 12.48,
+            "Untagged": 10.14
+          }
+        },
+        {
+          "total_mib": 1279.755,
+          "proc_count": 26,
+          "by_role_mib": {
+            "browser": 93.674,
+            "gpu": 328.705,
+            "renderer": 806.327,
+            "utility": 51.049,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 22,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "IOSurface": 139.73,
+            "Owned physical footprint (unmapped) (graphics)": 91.38,
+            "IOAccelerator (graphics)": 30.97,
+            "App-Specific Tag 14": 23.09,
+            "__DATA_CONST": 12.48,
+            "Untagged": 10.3
+          }
+        }
+      ]
+    }
+  },
+  "cef_detached_hidden": {
+    "1": {
+      "median_total_mib": 251.62,
+      "median_gpu_mib": 47.2,
+      "median_rend_mib": 98.03,
+      "runs": [
+        {
+          "total_mib": 252.369,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 62.08,
+            "gpu": 47.189,
+            "renderer": 98.035,
+            "utility": 45.065,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.66,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.23,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        },
+        {
+          "total_mib": 251.619,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 61.408,
+            "gpu": 47.204,
+            "renderer": 97.988,
+            "utility": 45.018,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.66,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.23,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        },
+        {
+          "total_mib": 250.025,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 59.158,
+            "gpu": 47.22,
+            "renderer": 98.613,
+            "utility": 45.033,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 8.69,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.19,
+            "Owned physical footprint (unmapped) (graphics)": 3.14,
+            "Owned physical footprint (unmapped)": 3.0
+          }
+        }
+      ]
+    },
+    "5": {
+      "median_total_mib": 263.9,
+      "median_gpu_mib": 55.5,
+      "median_rend_mib": 98.32,
+      "runs": [
+        {
+          "total_mib": 262.884,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 63.205,
+            "gpu": 55.611,
+            "renderer": 98.317,
+            "utility": 45.752,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 11.38,
+            "Owned physical footprint (unmapped)": 6.0,
+            "IOSurface": 5.12,
+            "Owned physical footprint (unmapped) (graphics)": 4.69,
+            "Malloc Small": 4.17
+          }
+        },
+        {
+          "total_mib": 263.9,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 65.408,
+            "gpu": 55.501,
+            "renderer": 97.254,
+            "utility": 45.737,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 11.56,
+            "Owned physical footprint (unmapped)": 6.0,
+            "IOSurface": 5.12,
+            "Owned physical footprint (unmapped) (graphics)": 4.86,
+            "Malloc Small": 4.17
+          }
+        },
+        {
+          "total_mib": 267.525,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 65.72,
+            "gpu": 55.454,
+            "renderer": 98.613,
+            "utility": 47.737,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 11.55,
+            "Owned physical footprint (unmapped)": 6.0,
+            "IOSurface": 5.12,
+            "Owned physical footprint (unmapped) (graphics)": 4.86,
+            "Malloc Small": 4.17
+          }
+        }
+      ]
+    },
+    "10": {
+      "median_total_mib": 272.32,
+      "median_gpu_mib": 56.84,
+      "median_rend_mib": 98.05,
+      "runs": [
+        {
+          "total_mib": 273.087,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 72.221,
+            "gpu": 56.626,
+            "renderer": 97.363,
+            "utility": 46.877,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "__DATA_CONST": 12.48,
+            "App-Specific Tag 14": 12.45,
+            "Owned physical footprint (unmapped)": 6.0,
+            "Owned physical footprint (unmapped) (graphics)": 5.23,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.19
+          }
+        },
+        {
+          "total_mib": 271.978,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 70.158,
+            "gpu": 57.048,
+            "renderer": 98.051,
+            "utility": 46.721,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "App-Specific Tag 14": 12.78,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0,
+            "Owned physical footprint (unmapped) (graphics)": 5.23,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.2
+          }
+        },
+        {
+          "total_mib": 272.322,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 70.33,
+            "gpu": 56.845,
+            "renderer": 98.16,
+            "utility": 46.987,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "App-Specific Tag 14": 12.98,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0,
+            "IOSurface": 5.12,
+            "Owned physical footprint (unmapped) (graphics)": 4.86,
+            "Malloc Small": 4.2
+          }
+        }
+      ]
+    },
+    "20": {
+      "median_total_mib": 287.43,
+      "median_gpu_mib": 60.91,
+      "median_rend_mib": 97.93,
+      "runs": [
+        {
+          "total_mib": 294.947,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 86.642,
+            "gpu": 61.548,
+            "renderer": 98.129,
+            "utility": 48.627,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "App-Specific Tag 14": 16.73,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0,
+            "IOSurface": 5.12,
+            "Owned physical footprint (unmapped) (graphics)": 4.98,
+            "Malloc Small": 4.3
+          }
+        },
+        {
+          "total_mib": 282.431,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 79.986,
+            "gpu": 57.736,
+            "renderer": 95.645,
+            "utility": 49.065,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "App-Specific Tag 14": 16.08,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0,
+            "Malloc Small": 4.2,
+            "IOSurface": 3.89,
+            "Owned physical footprint (unmapped) (graphics)": 3.34
+          }
+        },
+        {
+          "total_mib": 287.431,
+          "proc_count": 7,
+          "by_role_mib": {
+            "browser": 79.627,
+            "gpu": 60.908,
+            "renderer": 97.926,
+            "utility": 48.971,
+            "other": 0.0
+          },
+          "counts": {
+            "browser": 1,
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2,
+            "other": 0
+          },
+          "seatbelt_client_by_role": {
+            "gpu": 1,
+            "renderer": 3,
+            "utility": 2
+          },
+          "no_sandbox_flag_seen": false,
+          "gpu_vm_cats_mib": {
+            "App-Specific Tag 14": 15.88,
+            "__DATA_CONST": 12.48,
+            "Owned physical footprint (unmapped)": 6.0,
+            "Owned physical footprint (unmapped) (graphics)": 5.23,
+            "IOSurface": 5.12,
+            "Malloc Small": 4.3
+          }
+        }
+      ]
+    }
+  },
+  "cef_hotpool_3cycles": {
+    "keep_1": {
+      "mode": "hotpool",
+      "keep": 1,
+      "cycles": 3,
+      "events": [
+        "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96233",
+        "CEF_EVICT_REQUESTED cycle=0 count=19",
+        "CEF_EVICT_CONFIRMED cycle=0 closed=19 remaining=1",
+        "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96233",
+        "CEF_EVICT_REQUESTED cycle=1 count=19",
+        "CEF_EVICT_CONFIRMED cycle=1 closed=19 remaining=1",
+        "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96233",
+        "CEF_EVICT_REQUESTED cycle=2 count=19",
+        "CEF_EVICT_CONFIRMED cycle=2 closed=19 remaining=1"
+      ],
+      "snapshots": [
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96233",
+          "snap": {
+            "total_mib": 1297.13,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 97.033,
+              "gpu": 339.939,
+              "renderer": 808.874,
+              "utility": 51.284,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 149.03,
+              "Owned physical footprint (unmapped) (graphics)": 94.5,
+              "IOAccelerator (graphics)": 32.22,
+              "App-Specific Tag 14": 20.92,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.2
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=0 closed=19 remaining=1",
+          "snap": {
+            "total_mib": 293.822,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 86.564,
+              "gpu": 60.72,
+              "renderer": 97.707,
+              "utility": 48.83,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "App-Specific Tag 14": 18.36,
+              "__DATA_CONST": 12.48,
+              "Owned physical footprint (unmapped)": 6.0,
+              "Owned physical footprint (unmapped) (graphics)": 5.23,
+              "IOSurface": 5.12,
+              "Malloc Small": 4.33
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96233",
+          "snap": {
+            "total_mib": 1270.458,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 97.721,
+              "gpu": 320.673,
+              "renderer": 800.374,
+              "utility": 51.69,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 138.27,
+              "Owned physical footprint (unmapped) (graphics)": 89.86,
+              "IOAccelerator (graphics)": 31.94,
+              "App-Specific Tag 14": 19.66,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.55
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=1 closed=19 remaining=1",
+          "snap": {
+            "total_mib": 295.01,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 86.205,
+              "gpu": 62.423,
+              "renderer": 97.129,
+              "utility": 49.252,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "App-Specific Tag 14": 19.7,
+              "__DATA_CONST": 12.48,
+              "Owned physical footprint (unmapped)": 6.0,
+              "Owned physical footprint (unmapped) (graphics)": 5.23,
+              "IOSurface": 5.12,
+              "Malloc Small": 4.33
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96233",
+          "snap": {
+            "total_mib": 1278.161,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 95.939,
+              "gpu": 331.861,
+              "renderer": 798.593,
+              "utility": 51.768,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 148.03,
+              "Owned physical footprint (unmapped) (graphics)": 90.5,
+              "IOAccelerator (graphics)": 32.0,
+              "App-Specific Tag 14": 20.28,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.69
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=2 closed=19 remaining=1",
+          "snap": {
+            "total_mib": 297.9,
+            "proc_count": 7,
+            "by_role_mib": {
+              "browser": 88.205,
+              "gpu": 63.267,
+              "renderer": 97.082,
+              "utility": 49.346,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 3,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "App-Specific Tag 14": 20.39,
+              "__DATA_CONST": 12.48,
+              "Owned physical footprint (unmapped)": 6.0,
+              "Owned physical footprint (unmapped) (graphics)": 5.23,
+              "IOSurface": 5.12,
+              "Malloc Small": 4.33
+            }
+          }
+        }
+      ]
+    },
+    "keep_3": {
+      "mode": "hotpool",
+      "keep": 3,
+      "cycles": 3,
+      "events": [
+        "CEF_LOAD_ERROR bid=19 code=-101",
+        "CEF_LOAD_ERROR bid=18 code=-101",
+        "CEF_LOAD_ERROR bid=17 code=-101",
+        "CEF_LOAD_ERROR bid=16 code=-101",
+        "CEF_LOAD_ERROR bid=15 code=-101",
+        "CEF_LOAD_ERROR bid=14 code=-101",
+        "CEF_LOAD_ERROR bid=13 code=-101",
+        "CEF_LOAD_ERROR bid=2 code=-101",
+        "CEF_LOAD_ERROR bid=1 code=-101",
+        "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96360",
+        "CEF_EVICT_REQUESTED cycle=0 count=17",
+        "CEF_EVICT_CONFIRMED cycle=0 closed=17 remaining=3",
+        "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96360",
+        "CEF_EVICT_REQUESTED cycle=1 count=17",
+        "CEF_EVICT_CONFIRMED cycle=1 closed=17 remaining=3",
+        "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96360",
+        "CEF_EVICT_REQUESTED cycle=2 count=17",
+        "CEF_EVICT_CONFIRMED cycle=2 closed=17 remaining=3"
+      ],
+      "snapshots": [
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96360",
+          "snap": {
+            "total_mib": 1295.723,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 90.455,
+              "gpu": 346.83,
+              "renderer": 807.264,
+              "utility": 51.174,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 153.81,
+              "Owned physical footprint (unmapped) (graphics)": 97.95,
+              "IOAccelerator (graphics)": 32.06,
+              "App-Specific Tag 14": 20.03,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.25
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=0 closed=17 remaining=3",
+          "snap": {
+            "total_mib": 430.543,
+            "proc_count": 9,
+            "by_role_mib": {
+              "browser": 80.642,
+              "gpu": 124.095,
+              "renderer": 176.835,
+              "utility": 48.971,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 48.8,
+              "App-Specific Tag 14": 19.05,
+              "IOSurface": 16.52,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 8.39,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96360",
+          "snap": {
+            "total_mib": 1262.645,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 88.924,
+              "gpu": 315.939,
+              "renderer": 806.421,
+              "utility": 51.362,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 133.73,
+              "Owned physical footprint (unmapped) (graphics)": 91.89,
+              "IOAccelerator (graphics)": 31.94,
+              "App-Specific Tag 14": 20.19,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.52
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=1 closed=17 remaining=3",
+          "snap": {
+            "total_mib": 420.59,
+            "proc_count": 9,
+            "by_role_mib": {
+              "browser": 82.408,
+              "gpu": 112.267,
+              "renderer": 176.71,
+              "utility": 49.205,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 35.52,
+              "App-Specific Tag 14": 20.25,
+              "IOSurface": 16.52,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 8.31,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96360",
+          "snap": {
+            "total_mib": 1267.067,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 89.158,
+              "gpu": 320.173,
+              "renderer": 806.296,
+              "utility": 51.44,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 137.25,
+              "Owned physical footprint (unmapped) (graphics)": 91.89,
+              "IOAccelerator (graphics)": 31.94,
+              "App-Specific Tag 14": 20.78,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.67
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=2 closed=17 remaining=3",
+          "snap": {
+            "total_mib": 431.965,
+            "proc_count": 9,
+            "by_role_mib": {
+              "browser": 82.642,
+              "gpu": 122.939,
+              "renderer": 177.116,
+              "utility": 49.268,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 5,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 45.52,
+              "App-Specific Tag 14": 20.78,
+              "IOSurface": 16.52,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 8.34,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        }
+      ]
+    },
+    "keep_5": {
+      "mode": "hotpool",
+      "keep": 5,
+      "cycles": 3,
+      "events": [
+        "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96470",
+        "CEF_EVICT_REQUESTED cycle=0 count=15",
+        "CEF_EVICT_CONFIRMED cycle=0 closed=15 remaining=5",
+        "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96470",
+        "CEF_EVICT_REQUESTED cycle=1 count=15",
+        "CEF_EVICT_CONFIRMED cycle=1 closed=15 remaining=5",
+        "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96470",
+        "CEF_EVICT_REQUESTED cycle=2 count=15",
+        "CEF_EVICT_CONFIRMED cycle=2 closed=15 remaining=5"
+      ],
+      "snapshots": [
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=0 unique_ok=20 total_browsers=20 pid=96470",
+          "snap": {
+            "total_mib": 1284.223,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 91.002,
+              "gpu": 334.47,
+              "renderer": 807.374,
+              "utility": 51.377,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 143.25,
+              "Owned physical footprint (unmapped) (graphics)": 98.5,
+              "IOAccelerator (graphics)": 32.25,
+              "App-Specific Tag 14": 19.7,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.22
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=0 closed=15 remaining=5",
+          "snap": {
+            "total_mib": 538.249,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 82.205,
+              "gpu": 161.423,
+              "renderer": 245.197,
+              "utility": 49.424,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 59.22,
+              "IOSurface": 37.59,
+              "App-Specific Tag 14": 20.02,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 11.66,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=1 unique_ok=20 total_browsers=20 pid=96470",
+          "snap": {
+            "total_mib": 1286.207,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 91.424,
+              "gpu": 333.345,
+              "renderer": 809.921,
+              "utility": 51.518,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 145.53,
+              "Owned physical footprint (unmapped) (graphics)": 93.42,
+              "IOAccelerator (graphics)": 32.03,
+              "App-Specific Tag 14": 21.2,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.59
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=1 closed=15 remaining=5",
+          "snap": {
+            "total_mib": 542.202,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 82.252,
+              "gpu": 163.439,
+              "renderer": 246.916,
+              "utility": 49.596,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 56.14,
+              "IOSurface": 41.11,
+              "App-Specific Tag 14": 21.27,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 11.59,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        },
+        {
+          "stage": "loaded",
+          "event": "CEF_ALL_LOADED cycle=2 unique_ok=20 total_browsers=20 pid=96470",
+          "snap": {
+            "total_mib": 1292.489,
+            "proc_count": 26,
+            "by_role_mib": {
+              "browser": 88.439,
+              "gpu": 338.423,
+              "renderer": 814.077,
+              "utility": 51.549,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 22,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "IOSurface": 149.05,
+              "Owned physical footprint (unmapped) (graphics)": 94.06,
+              "IOAccelerator (graphics)": 31.97,
+              "App-Specific Tag 14": 22.0,
+              "__DATA_CONST": 12.48,
+              "Untagged": 10.81
+            }
+          }
+        },
+        {
+          "stage": "evicted",
+          "event": "CEF_EVICT_CONFIRMED cycle=2 closed=15 remaining=5",
+          "snap": {
+            "total_mib": 546.39,
+            "proc_count": 11,
+            "by_role_mib": {
+              "browser": 82.658,
+              "gpu": 165.064,
+              "renderer": 249.041,
+              "utility": 49.627,
+              "other": 0.0
+            },
+            "counts": {
+              "browser": 1,
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2,
+              "other": 0
+            },
+            "seatbelt_client_by_role": {
+              "gpu": 1,
+              "renderer": 7,
+              "utility": 2
+            },
+            "no_sandbox_flag_seen": false,
+            "gpu_vm_cats_mib": {
+              "Owned physical footprint (unmapped) (graphics)": 56.78,
+              "IOSurface": 41.11,
+              "App-Specific Tag 14": 22.0,
+              "__DATA_CONST": 12.48,
+              "IOAccelerator (graphics)": 11.62,
+              "Owned physical footprint (unmapped)": 6.0
+            }
+          }
+        }
+      ]
+    }
+  },
+  "cef_hidden_alive_20": {
+    "median_total_mib": 1100.71,
+    "median_gpu_mib": 160.41,
+    "median_rend_mib": 796.36,
+    "median_rend_procs": 22,
+    "runs": [
+      {
+        "total_mib": 1100.708,
+        "proc_count": 26,
+        "by_role_mib": {
+          "browser": 91.33,
+          "gpu": 159.658,
+          "renderer": 796.546,
+          "utility": 53.174,
+          "other": 0.0
+        },
+        "counts": {
+          "browser": 1,
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2,
+          "other": 0
+        },
+        "seatbelt_client_by_role": {
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2
+        },
+        "no_sandbox_flag_seen": false,
+        "gpu_vm_cats_mib": {
+          "IOSurface": 58.81,
+          "Owned physical footprint (unmapped) (graphics)": 41.36,
+          "App-Specific Tag 14": 18.2,
+          "__DATA_CONST": 12.48,
+          "Owned physical footprint (unmapped)": 6.0,
+          "IOAccelerator (graphics)": 5.81
+        }
+      },
+      {
+        "total_mib": 1106.426,
+        "proc_count": 26,
+        "by_role_mib": {
+          "browser": 90.814,
+          "gpu": 168.08,
+          "renderer": 796.358,
+          "utility": 51.174,
+          "other": 0.0
+        },
+        "counts": {
+          "browser": 1,
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2,
+          "other": 0
+        },
+        "seatbelt_client_by_role": {
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2
+        },
+        "no_sandbox_flag_seen": false,
+        "gpu_vm_cats_mib": {
+          "IOSurface": 63.58,
+          "Owned physical footprint (unmapped) (graphics)": 41.61,
+          "App-Specific Tag 14": 17.94,
+          "__DATA_CONST": 12.48,
+          "Owned physical footprint (unmapped)": 9.55,
+          "IOAccelerator (graphics)": 5.81
+        }
+      },
+      {
+        "total_mib": 1099.864,
+        "proc_count": 26,
+        "by_role_mib": {
+          "browser": 92.674,
+          "gpu": 160.408,
+          "renderer": 795.687,
+          "utility": 51.096,
+          "other": 0.0
+        },
+        "counts": {
+          "browser": 1,
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2,
+          "other": 0
+        },
+        "seatbelt_client_by_role": {
+          "gpu": 1,
+          "renderer": 22,
+          "utility": 2
+        },
+        "no_sandbox_flag_seen": false,
+        "gpu_vm_cats_mib": {
+          "IOSurface": 59.7,
+          "Owned physical footprint (unmapped) (graphics)": 41.61,
+          "App-Specific Tag 14": 18.16,
+          "__DATA_CONST": 12.48,
+          "Owned physical footprint (unmapped)": 6.0,
+          "IOAccelerator (graphics)": 5.81
+        }
+      }
+    ]
+  }
+}

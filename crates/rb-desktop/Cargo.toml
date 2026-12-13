@@ -1,0 +1,16 @@
+[package]
+name = "rb-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ADR-0008 desktop shell contract: profile-verified CEF 158 Chrome Style launch arguments, GPUI companion shell state, and TR/EN permission prompts"
+
+[dependencies]
+rb-core.workspace = true
+rb-extensions.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

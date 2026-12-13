@@ -1,0 +1,71 @@
+{
+  "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
+  "cargo_gpui_version": "0.3.0",
+  "openssl_to_rustcrypto_crx3_verify": {
+    "extension_id": "lhelkfacoiapeohnglbeijafocpdjmkf",
+    "verified_proof_count": 2,
+    "algorithms": [
+      "RsaPkcs1v15Sha256",
+      "EcdsaP256Sha256"
+    ],
+    "publisher_policy_enforced": true,
+    "tamper_rejected": true,
+    "tamper_error": "CRX3 cryptographic signature verification failed: RSA PKCS#1 v1.5 SHA-256 failed: signature error"
+  },
+  "rb_desktop_launch_plans": {
+    "human_runtime_mode": "CefChromeStyleNative",
+    "human_verified_extension_count": 1,
+    "human_has_load_extension_flag": true,
+    "chromium_dnr_metadata_isolated_in_runtime_dir": true,
+    "golden_store_intact_post_cef_exit": true,
+    "agent_disable_extensions": true,
+    "agent_proxy_bound": true
+  },
+  "live_cef_crx3_experiment": {
+    "label": "chrome-style-crx3-verified",
+    "mode": "chrome-style",
+    "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
+    "events": [
+      "STAGE_D_CEF_VERSION cef=158.0.7 chrome=158.0.8127.108",
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=32252",
+      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 nsapp_total_windows=2 pid=32252",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:59205/test.html pid=32252",
+      "STAGE_D_CONSOLE STAGE_D_MV3_PROBE {\"adBlocked\":true,\"okLoaded\":true,\"unauthorizedInjected\":false}"
+    ],
+    "mv3_probe": {
+      "adBlocked": true,
+      "okLoaded": true,
+      "unauthorizedInjected": false
+    },
+    "server_observed": {
+      "ad_server_hits": 0,
+      "ok_server_hits": 1,
+      "sw_reports": []
+    },
+    "process_tree": {
+      "total_mib": 299.464,
+      "proc_count": 8,
+      "by_role_mib": {
+        "host_gpui_cef": 76.939,
+        "gpu": 37.564,
+        "renderer": 139.974,
+        "utility": 44.987,
+        "other": 0.0
+      },
+      "counts": {
+        "host_gpui_cef": 1,
+        "gpu": 1,
+        "renderer": 4,
+        "utility": 2,
+        "other": 0
+      },
+      "seatbelt_client_by_role": {
+        "gpu": 1,
+        "renderer": 4,
+        "utility": 2
+      },
+      "no_sandbox_flag_seen": false
+    },
+    "stderr_tail": []
+  }
+}

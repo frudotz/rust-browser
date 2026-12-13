@@ -2,15 +2,20 @@
 //! verified non-symlink store identity, atomic key creation, and update quarantine (C2, C3, M1–M6).
 
 use crate::ExtensionRuntimeMode;
+use crate::crx3::{
+    Crx3Error, Crx3VerifyPolicy, VerifiedCrx3, extract_verified_crx3_zip, verify_crx3_file,
+};
 use crate::manifest::{
     ExtensionManifest, ManifestError, ManifestPolicy, PermissionDiff, open_regular_nofollow,
 };
 #[cfg(not(unix))]
-use crate::manifest::{compute_extension_digest, stage_and_verify_copy_non_unix};
+use crate::manifest::{
+    compute_extension_digest, copy_runtime_non_unix_and_digest, stage_and_verify_copy_non_unix,
+};
 #[cfg(unix)]
 use crate::manifest::{
-    compute_extension_digest_fd, fstat_fd, mkdirat_and_open_0700, open_dir_nofollow_fd,
-    openat_dir_nofollow, remove_tree_at_fd, stage_and_verify_copy_into_fd,
+    compute_extension_digest_fd, copy_runtime_from_fd_and_digest, fstat_fd, mkdirat_and_open_0700,
+    open_dir_nofollow_fd, openat_dir_nofollow, remove_tree_at_fd, stage_and_verify_copy_into_fd,
     validate_single_component,
 };
 use rb_core::crypto::{CryptoError, SecretToken, ct_eq, hmac_sha256_hex};
@@ -36,6 +41,8 @@ pub enum RegistryError {
     Profile(#[from] ProfileError),
     #[error("manifest error: {0}")]
     Manifest(#[from] ManifestError),
+    #[error("CRX3 verification/extraction error: {0}")]
+    Crx3(#[from] Crx3Error),
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
     #[error("invalid extension id `{0}`")]
@@ -642,6 +649,58 @@ impl ExtensionRegistry {
         Ok(updated)
     }
 
+    /// Cryptographically verify a CRX3 package, safely extract it into a private profile-owned
+    /// ephemeral directory, validate its MV3 manifest, and install it under the cryptographically
+    /// bound 32-char Chromium extension ID (`[a-p]{32}`).
+    pub fn install_crx3(
+        &mut self,
+        crx_path: &Path,
+        crx_policy: &Crx3VerifyPolicy,
+        manifest_policy: &ManifestPolicy,
+    ) -> Result<(VerifiedCrx3, InstalledExtension), RegistryError> {
+        self.profile.verify_directory_identity()?;
+        let (verified, zip_bytes) = verify_crx3_file(crx_path, crx_policy)?;
+        let tmp_extract = tempfile::Builder::new()
+            .prefix(".rb-crx3-extract-")
+            .tempdir_in(self.profile.data_dir())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp_extract.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        extract_verified_crx3_zip(&zip_bytes, tmp_extract.path())?;
+        let installed =
+            self.install(&verified.extension_id, tmp_extract.path(), manifest_policy)?;
+        Ok((verified, installed))
+    }
+
+    /// Cryptographically verify a CRX3 update package pinned strictly to `id`, safely extract it,
+    /// and stage the update through the `PermissionDiff` quarantine gate.
+    pub fn stage_update_crx3(
+        &mut self,
+        id: &str,
+        crx_path: &Path,
+        crx_policy: &Crx3VerifyPolicy,
+        manifest_policy: &ManifestPolicy,
+    ) -> Result<(VerifiedCrx3, InstalledExtension), RegistryError> {
+        validate_extension_id(id)?;
+        self.profile.verify_directory_identity()?;
+        let mut pinned_policy = crx_policy.clone();
+        pinned_policy.expected_extension_id = Some(id.to_string());
+        let (verified, zip_bytes) = verify_crx3_file(crx_path, &pinned_policy)?;
+        let tmp_extract = tempfile::Builder::new()
+            .prefix(".rb-crx3-extract-")
+            .tempdir_in(self.profile.data_dir())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp_extract.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        extract_verified_crx3_zip(&zip_bytes, tmp_extract.path())?;
+        let updated = self.stage_update(id, tmp_extract.path(), manifest_policy)?;
+        Ok((verified, updated))
+    }
+
     /// Explicitly approve a quarantined update matching `expected_staged_digest` under the profile lock.
     pub fn approve_quarantined_update(
         &mut self,
@@ -714,6 +773,127 @@ impl ExtensionRegistry {
             }
         }
         Ok(out)
+    }
+
+    /// Materialize a fresh, profile-owned per-session runtime copy of every Active extension under
+    /// `<profile>/runtime_extensions/session-<nonce>/` so CEF/Chromium can safely write
+    /// `_metadata/generated_indexed_rulesets/` (0700 dirs, 0400 immutable extension files) WITHOUT
+    /// mutating the `0500/0400` immutable golden store.
+    ///
+    /// Every file is copied and simultaneously SHA-256 verified against the HMAC-authenticated
+    /// lockfile digest via descriptor-relative `openat` on Unix; any mismatch fails closed and
+    /// cleans up the session directory.
+    pub fn materialize_verified_runtime_extensions(
+        &self,
+    ) -> Result<(Option<PathBuf>, Vec<PathBuf>), RegistryError> {
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        #[cfg(unix)]
+        let store_fd = self.open_verified_store_fd()?;
+        #[cfg(not(unix))]
+        verify_store_root_identity(&self.store_root, self.store_root_id)?;
+
+        let latest = Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        let active: Vec<&InstalledExtension> = latest
+            .values()
+            .filter(|e| matches!(e.state, InstallState::Active))
+            .collect();
+        if active.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+
+        let runtime_root = self.profile.data_dir().join("runtime_extensions");
+        let _ = ensure_non_symlink_store_root(&runtime_root)?;
+        let nonce = SecretToken::generate()?;
+        let session_name = format!("session-{}", &nonce.as_str()[..16]);
+        let session_dir = runtime_root.join(&session_name);
+
+        #[cfg(unix)]
+        {
+            let (rt_fd, _) = open_dir_nofollow_fd(&runtime_root)
+                .map_err(|_| RegistryError::IntegrityCheckFailed)?;
+            let session_fd = mkdirat_and_open_0700(&rt_fd, &session_name)?;
+            let mut out = Vec::with_capacity(active.len());
+
+            for ext in active {
+                let child_name = match extract_direct_child_name(&ext.dir, &self.store_root) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(session_fd);
+                        let _ = remove_tree_at_fd(&rt_fd, &session_name);
+                        return Err(e);
+                    }
+                };
+                let (golden_fd, _) = match openat_dir_nofollow(&store_fd, child_name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(session_fd);
+                        let _ = remove_tree_at_fd(&rt_fd, &session_name);
+                        return Err(RegistryError::IntegrityCheckFailed);
+                    }
+                };
+                let dst_ext_fd = match mkdirat_and_open_0700(&session_fd, &ext.id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(session_fd);
+                        let _ = remove_tree_at_fd(&rt_fd, &session_name);
+                        return Err(RegistryError::Manifest(e));
+                    }
+                };
+                let live_digest = match copy_runtime_from_fd_and_digest(&golden_fd, &dst_ext_fd) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        drop(dst_ext_fd);
+                        drop(session_fd);
+                        let _ = remove_tree_at_fd(&rt_fd, &session_name);
+                        return Err(RegistryError::Manifest(e));
+                    }
+                };
+                if !ct_eq(live_digest.as_bytes(), ext.sha256_digest.as_bytes()) {
+                    drop(dst_ext_fd);
+                    drop(session_fd);
+                    let _ = remove_tree_at_fd(&rt_fd, &session_name);
+                    return Err(RegistryError::DirectoryTampered(
+                        ext.id.clone(),
+                        ext.sha256_digest.clone(),
+                        live_digest,
+                    ));
+                }
+                out.push(session_dir.join(&ext.id));
+            }
+            Ok((Some(session_dir), out))
+        }
+
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&session_dir)?;
+            let mut out = Vec::with_capacity(active.len());
+            for ext in active {
+                let verify =
+                    verify_direct_child_in_store(&ext.dir, &self.store_root, self.store_root_id);
+                if let Err(e) = verify {
+                    let _ = remove_readonly_tree(&session_dir);
+                    return Err(e);
+                }
+                let dst = session_dir.join(&ext.id);
+                let live_digest = match copy_runtime_non_unix_and_digest(&ext.dir, &dst) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = remove_readonly_tree(&session_dir);
+                        return Err(RegistryError::Manifest(e));
+                    }
+                };
+                if !ct_eq(live_digest.as_bytes(), ext.sha256_digest.as_bytes()) {
+                    let _ = remove_readonly_tree(&session_dir);
+                    return Err(RegistryError::DirectoryTampered(
+                        ext.id.clone(),
+                        ext.sha256_digest.clone(),
+                        live_digest,
+                    ));
+                }
+                out.push(dst);
+            }
+            Ok((Some(session_dir), out))
+        }
     }
 }
 
@@ -846,6 +1026,104 @@ mod tests {
         assert!(matches!(
             ExtensionRegistry::open(h, key),
             Err(RegistryError::IntegrityCheckFailed)
+        ));
+    }
+
+    #[test]
+    fn installs_verified_crx3_and_pins_extension_id_on_quarantined_update() {
+        use crate::crx3::{build_signed_crx3, extension_id_from_spki_der, spki_sha256};
+        use p256::ecdsa::SigningKey as P256SigningKey;
+        use p256::pkcs8::EncodePublicKey as _;
+        use std::io::Cursor;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "crxtest").unwrap();
+        let mac_key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let mut reg = ExtensionRegistry::open(human, mac_key).unwrap();
+
+        let make_key = || {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).unwrap();
+            P256SigningKey::from_bytes(&seed.into()).unwrap()
+        };
+        let dev_key = make_key();
+        let pub_key = make_key();
+        let other_key = make_key();
+
+        let dev_spki = dev_key.verifying_key().to_public_key_der().unwrap();
+        let pub_spki = pub_key.verifying_key().to_public_key_der().unwrap();
+        let other_spki = other_key.verifying_key().to_public_key_der().unwrap();
+        let expected_id = extension_id_from_spki_der(dev_spki.as_bytes());
+        let pub_hash = spki_sha256(pub_spki.as_bytes());
+
+        let pack = |manifest: &str| {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                zw.start_file("manifest.json", SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(manifest.as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let zip_v1 = pack(
+            r#"{"manifest_version":3,"name":"CrxExt","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
+        );
+        let crx_v1 =
+            build_signed_crx3(&zip_v1, &[], &[&dev_key, &pub_key], dev_spki.as_bytes()).unwrap();
+        let crx_v1_path = tmp.path().join("ext-v1.crx");
+        fs::write(&crx_v1_path, &crx_v1).unwrap();
+
+        let crx_policy = Crx3VerifyPolicy {
+            required_publisher_key_hashes: vec![pub_hash],
+            expected_extension_id: None,
+        };
+        let (verified, installed) = reg
+            .install_crx3(&crx_v1_path, &crx_policy, &ManifestPolicy::default())
+            .unwrap();
+        assert_eq!(verified.extension_id, expected_id);
+        assert_eq!(installed.id, expected_id);
+        assert_eq!(installed.state, InstallState::Active);
+
+        // Update signed by a DIFFERENT developer key MUST be rejected (key/ID pinning)!
+        let zip_v2 = pack(
+            r#"{"manifest_version":3,"name":"CrxExt","version":"2.0.0","permissions":["declarativeNetRequest"],"host_permissions":["https://example.com/*"]}"#,
+        );
+        let crx_wrong_dev =
+            build_signed_crx3(&zip_v2, &[], &[&other_key, &pub_key], other_spki.as_bytes())
+                .unwrap();
+        let crx_wrong_path = tmp.path().join("ext-wrong.crx");
+        fs::write(&crx_wrong_path, &crx_wrong_dev).unwrap();
+        assert!(matches!(
+            reg.stage_update_crx3(
+                &expected_id,
+                &crx_wrong_path,
+                &crx_policy,
+                &ManifestPolicy::default()
+            ),
+            Err(RegistryError::Crx3(Crx3Error::UnexpectedExtensionId { .. }))
+        ));
+
+        // Update signed by the SAME developer + publisher expanding host_permissions -> QUARANTINED!
+        let crx_v2 =
+            build_signed_crx3(&zip_v2, &[], &[&dev_key, &pub_key], dev_spki.as_bytes()).unwrap();
+        let crx_v2_path = tmp.path().join("ext-v2.crx");
+        fs::write(&crx_v2_path, &crx_v2).unwrap();
+        let (_, staged) = reg
+            .stage_update_crx3(
+                &expected_id,
+                &crx_v2_path,
+                &crx_policy,
+                &ManifestPolicy::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            staged.state,
+            InstallState::QuarantinedPendingHumanApproval(_)
         ));
     }
 }

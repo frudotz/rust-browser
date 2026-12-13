@@ -9,9 +9,13 @@ use rb_core::SecurityInvariants;
 #[cfg(unix)]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
+use rb_core::profile::{ProfileKind, ProfileManager};
+use rb_desktop::launch::{CefLaunchConfig, build_cef_launch_plan, prepare_verified_cef_launch};
+use rb_extensions::crx3::{Crx3VerifyPolicy, verify_crx3_file};
 use rb_extensions::manifest::{
     ManifestPolicy, compute_extension_digest, parse_and_validate_manifest,
 };
+use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
@@ -20,6 +24,30 @@ fn find_sibling_worker() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("rb-parser-worker");
     candidate.is_file().then_some(candidate)
+}
+
+fn parse_publisher_hash_flag(args: &[String]) -> Result<Vec<[u8; 32]>, String> {
+    let mut hashes = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--require-publisher-sha256" {
+            let Some(hex_str) = args.get(i + 1) else {
+                return Err("missing 64-hex argument for --require-publisher-sha256".into());
+            };
+            let decoded = hex::decode(hex_str.trim())
+                .map_err(|e| format!("invalid publisher sha256 hex: {e}"))?;
+            if decoded.len() != 32 {
+                return Err("publisher sha256 must be exactly 32 bytes (64 hex chars)".into());
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&decoded);
+            hashes.push(arr);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(hashes)
 }
 
 fn main() {
@@ -89,6 +117,178 @@ fn main() {
                         .unwrap()
                     );
                 }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("verify-crx3") => {
+            let Some(crx_file) = args.get(2) else {
+                eprintln!(
+                    "Usage: rb-cli verify-crx3 <file.crx> [--require-publisher-sha256 <64-hex>]"
+                );
+                std::process::exit(2);
+            };
+            let pub_hashes = match parse_publisher_hash_flag(&args[3..]) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let policy = Crx3VerifyPolicy {
+                required_publisher_key_hashes: pub_hashes,
+                expected_extension_id: None,
+            };
+            match verify_crx3_file(&PathBuf::from(crx_file), &policy) {
+                Ok((verified, _)) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "verified": verified,
+                        }))
+                        .unwrap()
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("install-crx3") => {
+            let (Some(profiles_root), Some(profile_name), Some(crx_file)) =
+                (args.get(2), args.get(3), args.get(4))
+            else {
+                eprintln!(
+                    "Usage: rb-cli install-crx3 <profiles_root> <human_profile_name> <file.crx> [--require-publisher-sha256 <64-hex>]"
+                );
+                std::process::exit(2);
+            };
+            let pub_hashes = match parse_publisher_hash_flag(&args[5..]) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let res = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                let mgr = ProfileManager::new(PathBuf::from(profiles_root))?;
+                let profile = mgr.open_or_create(ProfileKind::Human, profile_name)?;
+                let key = ExtensionRegistry::load_or_create_profile_key(&profile)?;
+                let mut reg = ExtensionRegistry::open(profile, key)?;
+                let crx_policy = Crx3VerifyPolicy {
+                    required_publisher_key_hashes: pub_hashes,
+                    expected_extension_id: None,
+                };
+                let (verified, installed) = reg.install_crx3(
+                    &PathBuf::from(crx_file),
+                    &crx_policy,
+                    &ManifestPolicy::default(),
+                )?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "verified": verified,
+                    "installed": installed,
+                }))
+            })();
+            match res {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("print-launch-plan") | Some("prepare-launch") => {
+            let is_prepare = args.get(1).map(String::as_str) == Some("prepare-launch");
+            let (Some(profiles_root), Some(kind_str), Some(profile_name)) =
+                (args.get(2), args.get(3), args.get(4))
+            else {
+                eprintln!(
+                    "Usage: rb-cli <print-launch-plan|prepare-launch> <profiles_root> <human|agent|ephemeral> <profile_name> [--start-url <url>] [--proxy-port <port>] [--lang <lang>]"
+                );
+                std::process::exit(2);
+            };
+            let kind = match kind_str.as_str() {
+                "human" => ProfileKind::Human,
+                "agent" => ProfileKind::Agent,
+                "ephemeral" => ProfileKind::Ephemeral,
+                other => {
+                    eprintln!("invalid profile kind `{other}`");
+                    std::process::exit(2);
+                }
+            };
+            let mut cfg = CefLaunchConfig::default();
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--start-url" => {
+                        let Some(u) = args.get(i + 1) else {
+                            eprintln!("missing value for --start-url");
+                            std::process::exit(2);
+                        };
+                        cfg.start_url = u.clone();
+                        i += 2;
+                    }
+                    "--proxy-port" => {
+                        let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) else {
+                            eprintln!("invalid port for --proxy-port");
+                            std::process::exit(2);
+                        };
+                        cfg.proxy_loopback_port = Some(p);
+                        i += 2;
+                    }
+                    "--lang" => {
+                        let Some(l) = args.get(i + 1) else {
+                            eprintln!("missing value for --lang");
+                            std::process::exit(2);
+                        };
+                        cfg.lang = Some(l.clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown option `{other}`");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let res = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                let mgr = ProfileManager::new(PathBuf::from(profiles_root))?;
+                let profile = mgr.open_or_create(kind, profile_name)?;
+                let reg = if kind == ProfileKind::Human {
+                    let key = ExtensionRegistry::load_or_create_profile_key(&profile)?;
+                    Some(ExtensionRegistry::open(profile.clone(), key)?)
+                } else {
+                    None
+                };
+                if is_prepare {
+                    let prepared = prepare_verified_cef_launch(&profile, reg.as_ref(), &cfg)?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "prepared": prepared,
+                    }))
+                } else {
+                    let plan = build_cef_launch_plan(&profile, reg.as_ref(), &cfg)?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "plan": plan,
+                    }))
+                }
+            })();
+            match res {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
                 Err(e) => {
                     println!(
                         "{}",
@@ -188,6 +388,15 @@ fn main() {
             );
             eprintln!(
                 "  validate-extension <dir>                  Validate MV3 manifest & compute SHA-256 directory digest"
+            );
+            eprintln!(
+                "  verify-crx3 <file.crx> [...]              Cryptographically verify a CRX3 package (RSA/ECDSA)"
+            );
+            eprintln!(
+                "  install-crx3 <root> <profile> <crx> [...] Verify, extract & install CRX3 into Human profile store"
+            );
+            eprintln!(
+                "  print-launch-plan <root> <kind> <name>    Print verified CEF 158 Chrome Style launch plan"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

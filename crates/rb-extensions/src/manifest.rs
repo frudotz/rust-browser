@@ -924,6 +924,106 @@ pub(crate) fn stage_and_verify_copy_into_fd(
     Ok((manifest, digest))
 }
 
+/// Descriptor-relative copy + simultaneous streaming SHA-256 verification from a pinned golden
+/// store directory into a fresh per-session runtime directory (`0o700` dirs so Chromium can write
+/// `_metadata/generated_indexed_rulesets/`, `0o400` read-only extension files).
+#[cfg(unix)]
+pub(crate) fn copy_runtime_from_fd_and_digest(
+    src_root_fd: &OwnedFd,
+    dst_root_fd: &OwnedFd,
+) -> Result<String, ManifestError> {
+    fn copy_inner(
+        src_dir_fd: &OwnedFd,
+        dst_dir_fd: &OwnedFd,
+        rel_prefix: &str,
+        depth: usize,
+        st: &mut WalkState,
+    ) -> Result<(), ManifestError> {
+        if depth > MAX_EXTENSION_DEPTH {
+            return Err(ManifestError::QuotaExceeded(format!(
+                "directory depth exceeded {MAX_EXTENSION_DEPTH}"
+            )));
+        }
+        let remaining = MAX_EXTENSION_FILES.saturating_sub(st.entry_count);
+        let names = read_dir_entry_names(src_dir_fd, remaining)?;
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+
+        for name in names {
+            st.entry_count += 1;
+            if st.entry_count > MAX_EXTENSION_FILES {
+                return Err(ManifestError::QuotaExceeded(format!(
+                    "more than {MAX_EXTENSION_FILES} entries"
+                )));
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let (entry_fd, meta) = openat_entry_nofollow(src_dir_fd, &name)?;
+            match meta.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    st.hasher.update(b"D");
+                    st.hasher.update((rel.len() as u64).to_le_bytes());
+                    st.hasher.update(rel.as_bytes());
+                    let child_dst = mkdirat_and_open_0700(dst_dir_fd, &name)?;
+                    copy_inner(&entry_fd, &child_dst, &rel, depth + 1, st)?;
+                }
+                libc::S_IFREG => {
+                    let mut f = File::from(entry_fd);
+                    let mut dst_file = openat_create_new_file_0600(dst_dir_fd, &name)?;
+                    st.hasher.update(b"F");
+                    st.hasher.update((rel.len() as u64).to_le_bytes());
+                    st.hasher.update(rel.as_bytes());
+                    let mut actual_len = 0u64;
+                    let mut file_hasher = Sha256::new();
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        actual_len = actual_len.saturating_add(n as u64);
+                        st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                        if st.total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                            return Err(ManifestError::QuotaExceeded(format!(
+                                "exceeded {MAX_EXTENSION_TOTAL_BYTES} bytes"
+                            )));
+                        }
+                        dst_file.write_all(&buf[..n])?;
+                        file_hasher.update(&buf[..n]);
+                    }
+                    dst_file.sync_all()?;
+                    fchmod_fd(dst_file.as_raw_fd(), 0o400)?;
+                    st.hasher.update(actual_len.to_le_bytes());
+                    st.hasher.update(file_hasher.finalize());
+                }
+                libc::S_IFLNK => return Err(ManifestError::SymlinkForbidden(rel)),
+                _ => return Err(ManifestError::SpecialFileForbidden(rel)),
+            }
+        }
+        Ok(())
+    }
+
+    let mut st = WalkState {
+        hasher: Sha256::new(),
+        entry_count: 0,
+        total_bytes: 0,
+        capture_manifest: false,
+        manifest_bytes: None,
+    };
+    copy_inner(src_root_fd, dst_root_fd, "", 0, &mut st)?;
+    Ok(hex::encode(st.hasher.finalize()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn copy_runtime_non_unix_and_digest(
+    src_dir: &Path,
+    dest_dir: &Path,
+) -> Result<String, ManifestError> {
+    fs::create_dir_all(dest_dir)?;
+    compute_or_stage_non_unix(src_dir, Some(dest_dir)).map(|(_, d)| d)
+}
+
 #[cfg(not(unix))]
 pub(crate) fn stage_and_verify_copy_non_unix(
     src_dir: &Path,

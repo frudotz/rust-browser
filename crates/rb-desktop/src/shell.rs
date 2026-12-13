@@ -1,0 +1,313 @@
+//! GPUI 0.3 companion shell state: tabs, bounded history/bookmarks, TR/EN localization,
+//! and human-in-the-loop MV3 extension quarantine approval queue.
+
+use rb_extensions::registry::{ExtensionRegistry, InstallState, InstalledExtension, RegistryError};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+pub const MAX_HISTORY_ENTRIES: usize = 1000;
+pub const MAX_BOOKMARKS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Locale {
+    En,
+    Tr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSummary {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_pinned: bool,
+    pub is_dirty_protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkEntry {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePrompt {
+    pub extension_id: String,
+    pub extension_name: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub staged_digest: String,
+    pub added_items: Vec<String>,
+    pub title: String,
+    pub warning_body: String,
+}
+
+impl QuarantinePrompt {
+    pub fn from_installed(ext: &InstalledExtension, locale: Locale) -> Option<Self> {
+        let InstallState::QuarantinedPendingHumanApproval(q) = &ext.state else {
+            return None;
+        };
+        let mut added_items = Vec::new();
+        for p in &q.diff.added_permissions {
+            added_items.push(format!("permission:{p}"));
+        }
+        for p in &q.diff.added_optional_permissions {
+            added_items.push(format!("optional_permission:{p}"));
+        }
+        for h in &q.diff.added_host_permissions {
+            added_items.push(format!("host:{h}"));
+        }
+        for h in &q.diff.added_optional_host_permissions {
+            added_items.push(format!("optional_host:{h}"));
+        }
+        for c in &q.diff.added_content_script_matches {
+            added_items.push(format!("content_script:{c}"));
+        }
+        for e in &q.diff.added_externally_connectable_matches {
+            added_items.push(format!("externally_connectable:{e}"));
+        }
+
+        let (title, warning_body) = match locale {
+            Locale::En => (
+                format!("Extension update quarantined: {}", ext.manifest.name),
+                format!(
+                    "Version {} -> {} requests expanded permissions ({}). Approval is required before activation.",
+                    ext.manifest.version,
+                    q.staged_manifest.version,
+                    added_items.join(", ")
+                ),
+            ),
+            Locale::Tr => (
+                format!(
+                    "Uzantı güncellemesi karantinaya alındı: {}",
+                    ext.manifest.name
+                ),
+                format!(
+                    "{} -> {} sürümü genişletilmiş izinler istiyor ({}). Etkinleştirmeden önce insan onayı gereklidir.",
+                    ext.manifest.version,
+                    q.staged_manifest.version,
+                    added_items.join(", ")
+                ),
+            ),
+        };
+
+        Some(Self {
+            extension_id: ext.id.clone(),
+            extension_name: ext.manifest.name.clone(),
+            from_version: ext.manifest.version.clone(),
+            to_version: q.staged_manifest.version.clone(),
+            staged_digest: q.staged_digest.clone(),
+            added_items,
+            title,
+            warning_body,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanionShellState {
+    locale: Locale,
+    next_id: u64,
+    tabs: Vec<TabSummary>,
+    active_tab_id: Option<u64>,
+    bookmarks: Vec<BookmarkEntry>,
+    history: VecDeque<HistoryEntry>,
+    quarantine_prompts: Vec<QuarantinePrompt>,
+}
+
+impl CompanionShellState {
+    pub fn new(locale: Locale) -> Self {
+        Self {
+            locale,
+            next_id: 1,
+            tabs: Vec::new(),
+            active_tab_id: None,
+            bookmarks: Vec::new(),
+            history: VecDeque::new(),
+            quarantine_prompts: Vec::new(),
+        }
+    }
+
+    pub fn locale(&self) -> Locale {
+        self.locale
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
+    pub fn open_tab(&mut self, url: impl Into<String>, title: impl Into<String>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let url_s = url.into();
+        let title_s = title.into();
+        self.tabs.push(TabSummary {
+            id,
+            title: title_s.clone(),
+            url: url_s.clone(),
+            is_loading: true,
+            can_go_back: false,
+            can_go_forward: false,
+            is_pinned: false,
+            is_dirty_protected: false,
+        });
+        self.active_tab_id = Some(id);
+        self.record_history(url_s, title_s);
+        id
+    }
+
+    pub fn close_tab(&mut self, id: u64) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        self.tabs.remove(pos);
+        if self.active_tab_id == Some(id) {
+            self.active_tab_id = self
+                .tabs
+                .get(pos.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|t| t.id);
+        }
+        true
+    }
+
+    pub fn active_tab(&self) -> Option<&TabSummary> {
+        let id = self.active_tab_id?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tabs(&self) -> &[TabSummary] {
+        &self.tabs
+    }
+
+    pub fn add_bookmark(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        folder: impl Into<String>,
+    ) -> Option<u64> {
+        if self.bookmarks.len() >= MAX_BOOKMARKS {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.bookmarks.push(BookmarkEntry {
+            id,
+            title: title.into(),
+            url: url.into(),
+            folder: folder.into(),
+        });
+        Some(id)
+    }
+
+    pub fn bookmarks(&self) -> &[BookmarkEntry] {
+        &self.bookmarks
+    }
+
+    fn record_history(&mut self, url: String, title: String) {
+        if url == "about:blank" {
+            return;
+        }
+        if self.history.len() >= MAX_HISTORY_ENTRIES {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistoryEntry { url, title });
+    }
+
+    pub fn history(&self) -> &VecDeque<HistoryEntry> {
+        &self.history
+    }
+
+    /// Synchronize quarantined extension update prompts from a Human profile's `ExtensionRegistry`.
+    pub fn sync_quarantine_prompts(&mut self, registry: &ExtensionRegistry) {
+        self.quarantine_prompts = registry
+            .entries()
+            .values()
+            .filter_map(|ext| QuarantinePrompt::from_installed(ext, self.locale))
+            .collect();
+    }
+
+    pub fn quarantine_prompts(&self) -> &[QuarantinePrompt] {
+        &self.quarantine_prompts
+    }
+
+    /// Explicitly approve a quarantined extension update using its exact staged digest and refresh prompts.
+    pub fn approve_quarantined(
+        &mut self,
+        registry: &mut ExtensionRegistry,
+        extension_id: &str,
+        staged_digest: &str,
+    ) -> Result<InstalledExtension, RegistryError> {
+        let activated = registry.approve_quarantined_update(extension_id, staged_digest)?;
+        self.sync_quarantine_prompts(registry);
+        Ok(activated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_core::profile::{ProfileKind, ProfileManager};
+    use rb_extensions::manifest::ManifestPolicy;
+    use std::fs;
+
+    #[test]
+    fn companion_shell_tracks_tabs_bookmarks_tr_quarantine_prompts_and_human_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr.open_or_create(ProfileKind::Human, "shell").unwrap();
+        let key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let mut reg = ExtensionRegistry::open(human, key).unwrap();
+
+        let v1 = tmp.path().join("v1");
+        fs::create_dir_all(&v1).unwrap();
+        fs::write(
+            v1.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Kalkan","version":"1.0.0","permissions":["activeTab"]}"#,
+        )
+        .unwrap();
+        reg.install("kalkan", &v1, &ManifestPolicy::default())
+            .unwrap();
+
+        let v2 = tmp.path().join("v2");
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(
+            v2.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Kalkan","version":"2.0.0","permissions":["activeTab"],"host_permissions":["https://example.org/*"]}"#,
+        )
+        .unwrap();
+        reg.stage_update("kalkan", &v2, &ManifestPolicy::default())
+            .unwrap();
+
+        let mut shell = CompanionShellState::new(Locale::Tr);
+        let t1 = shell.open_tab("https://example.org", "Example");
+        assert_eq!(shell.active_tab().unwrap().id, t1);
+        assert!(
+            shell
+                .add_bookmark("https://example.org", "Example", "Genel")
+                .is_some()
+        );
+
+        shell.sync_quarantine_prompts(&reg);
+        assert_eq!(shell.quarantine_prompts().len(), 1);
+        let prompt = shell.quarantine_prompts()[0].clone();
+        assert!(prompt.title.contains("karantinaya alındı"));
+        assert!(prompt.warning_body.contains("host:https://example.org/*"));
+
+        let approved = shell
+            .approve_quarantined(&mut reg, &prompt.extension_id, &prompt.staged_digest)
+            .unwrap();
+        assert_eq!(approved.state, InstallState::Active);
+        assert!(shell.quarantine_prompts().is_empty());
+    }
+}

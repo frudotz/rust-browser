@@ -19,6 +19,9 @@ use rb_extensions::registry::ExtensionRegistry;
 use rb_mcp_server::McpServer;
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_storage::downloads::sanitize_download_filename;
+use rb_storage::state::BrowsingStateStore;
+use rb_storage::vault::{CredentialVault, ProfileKeyFileProvider};
 
 fn find_sibling_worker() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -338,6 +341,58 @@ fn main() {
                 }
             }
         }
+        Some("sanitize-download") => {
+            let Some(raw_name) = args.get(2) else {
+                eprintln!("Usage: rb-cli sanitize-download <filename>");
+                std::process::exit(2);
+            };
+            if args.len() > 3 {
+                eprintln!("error: unexpected extra arguments for sanitize-download");
+                std::process::exit(2);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "sanitized_filename": sanitize_download_filename(raw_name),
+                }))
+                .unwrap()
+            );
+        }
+        Some("storage-status") => {
+            let (Some(profiles_root), Some(profile_name)) = (args.get(2), args.get(3)) else {
+                eprintln!("Usage: rb-cli storage-status <profiles_root> <human_profile_name>");
+                std::process::exit(2);
+            };
+            if args.len() > 4 {
+                eprintln!("error: unexpected extra arguments for storage-status");
+                std::process::exit(2);
+            }
+            let res = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                let mgr = ProfileManager::new(PathBuf::from(profiles_root))?;
+                let profile = mgr.open_or_create(ProfileKind::Human, profile_name)?;
+                let vault = CredentialVault::open(profile.clone(), &ProfileKeyFileProvider)?;
+                let store = BrowsingStateStore::open(profile, &ProfileKeyFileProvider)?;
+                let creds = vault.list_metadata()?;
+                let snap = store.snapshot()?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "credential_count": creds.len(),
+                    "bookmark_count": snap.bookmarks.len(),
+                    "history_count": snap.history.len(),
+                }))
+            })();
+            match res {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("parse") => {
             let Some(path) = args.get(2) else {
                 eprintln!("Usage: rb-cli parse <local.html>");
@@ -437,6 +492,12 @@ fn main() {
             );
             eprintln!(
                 "  print-launch-plan <root> <kind> <name>    Print verified CEF 158 Chrome Style launch plan"
+            );
+            eprintln!(
+                "  sanitize-download <filename>              Sanitize download filename against RTLO/traversal"
+            );
+            eprintln!(
+                "  storage-status <root> <human_profile>     Inspect authenticated storage counts (no secrets)"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

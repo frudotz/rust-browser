@@ -1,0 +1,26 @@
+[package]
+name = "rb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage E per-profile encrypted XChaCha20-Poly1305 credential vault, HKDF-SHA256 subkeys, authenticated bookmarks/history, and RTLO-safe OS-quarantined downloads"
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+rb-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

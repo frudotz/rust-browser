@@ -14,4 +14,5 @@ rb-extensions.workspace = true
 rb-governor.workspace = true
 rb-mcp-server.workspace = true
 rb-parser-worker.workspace = true
+rb-storage.workspace = true
 serde_json.workspace = true

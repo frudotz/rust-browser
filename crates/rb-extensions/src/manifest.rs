@@ -344,105 +344,108 @@ impl PermissionDiff {
         let old_c = old.categorized_host_patterns()?;
         let new_c = new.categorized_host_patterns()?;
 
-        // Per-script effective content-script scope check (M6):
-        // Every `(new_cs, m)` must be covered by some `old_cs` that matched `m` AND whose
-        // `exclude_matches` is a subset of `new_cs.exclude_matches` (no loosened exclusions!).
-        // Store unique dropped exclusion strings (NEVER Cartesian `(m, dropped)` pairs) and
-        // deduplicate `old` scripts by index so output size is strictly linear in `old` manifest size.
-        let mut old_by_match: std::collections::BTreeMap<&str, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for (idx, old_cs) in old_c.content_scripts.iter().enumerate() {
-            for m in &old_cs.matches {
-                old_by_match.entry(m.as_str()).or_default().push(idx);
+        // Intern exact sets once per script. Hash collisions still require equality.
+        // Compare compact scope keys, never the product of overlapping script lists.
+        use std::collections::{HashMap, HashSet};
+        fn intern<'a>(
+            sets: &mut HashMap<&'a BTreeSet<String>, usize>,
+            set: &'a BTreeSet<String>,
+        ) -> usize {
+            let next = sets.len();
+            *sets.entry(set).or_insert(next)
+        }
+        let mut sets = HashMap::new();
+        let keys: Vec<_> = old_c
+            .content_scripts
+            .iter()
+            .chain(&new_c.content_scripts)
+            .map(|cs| {
+                (
+                    intern(&mut sets, &cs.exclude_matches),
+                    intern(&mut sets, &cs.include_globs),
+                    intern(&mut sets, &cs.exclude_globs),
+                    cs.all_frames,
+                    cs.match_about_blank,
+                    cs.match_origin_as_fallback,
+                    cs.world as u8,
+                    cs.run_at as u8,
+                )
+            })
+            .collect();
+        let (old_keys, new_keys) = keys.split_at(old_c.content_scripts.len());
+        let mut first = HashMap::new();
+        let mut covered = HashSet::new();
+        for (idx, cs) in old_c.content_scripts.iter().enumerate() {
+            for m in &cs.matches {
+                first.entry(m).or_insert(idx);
+                covered.insert((m, old_keys[idx]));
             }
         }
         let mut added_content_script_matches = BTreeSet::new();
         let mut removed_content_script_exclude_matches = BTreeSet::new();
         let mut content_script_scope_changes = BTreeSet::new();
-        for new_cs in &new_c.content_scripts {
-            // Scoped per `new_cs` and storing only `old_idx` so auxiliary memory is strictly O(|old|).
-            let mut reported_old_indices: BTreeSet<usize> = BTreeSet::new();
-            let mut reported_scope_fields = [false; 7];
+        let mut reported = HashSet::new();
+        for (new_cs, &key) in new_c.content_scripts.iter().zip(new_keys) {
             for m in &new_cs.matches {
-                let Some(old_indices) = old_by_match.get(m.as_str()) else {
+                if covered.contains(&(m, key)) {
+                    continue;
+                }
+                let Some(&idx) = first.get(m) else {
                     added_content_script_matches.insert(m.clone());
                     continue;
                 };
-                let covered_without_loosening = old_indices.iter().any(|&old_idx| {
-                    old_c.content_scripts[old_idx]
-                        .exclude_matches
-                        .is_subset(&new_cs.exclude_matches)
-                });
-                if !covered_without_loosening {
-                    for &old_idx in old_indices {
-                        if reported_old_indices.insert(old_idx) {
-                            for dropped in old_c.content_scripts[old_idx]
+                // A representative explains the change. Require review even for
+                // stricter exclusions when there is no exact prior scope.
+                let old_scope = &old_c.content_scripts[idx];
+                let prior = old_keys[idx];
+                if prior.0 != key.0 {
+                    content_script_scope_changes.insert("exclude_matches changed".into());
+                    if reported.insert(idx) {
+                        removed_content_script_exclude_matches.extend(
+                            old_scope
                                 .exclude_matches
-                                .difference(&new_cs.exclude_matches)
-                            {
-                                removed_content_script_exclude_matches.insert(dropped.clone());
-                            }
-                        }
+                                .iter()
+                                .filter(|m| !new_cs.exclude_matches.contains(*m))
+                                .cloned(),
+                        );
                     }
                 }
-                for &old_idx in old_indices {
-                    let old_scope = &old_c.content_scripts[old_idx];
-                    if !reported_scope_fields[0] && old_scope.all_frames != new_cs.all_frames {
-                        reported_scope_fields[0] = true;
-                        content_script_scope_changes.insert(format!(
-                            "all_frames: {} -> {}",
-                            old_scope.all_frames, new_cs.all_frames
-                        ));
+                if prior.1 != key.1 {
+                    content_script_scope_changes.insert("include_globs changed".into());
+                }
+                if prior.2 != key.2 {
+                    content_script_scope_changes.insert("exclude_globs changed".into());
+                }
+                for (field, before, after) in [
+                    ("all_frames", old_scope.all_frames, new_cs.all_frames),
+                    (
+                        "match_about_blank",
+                        old_scope.match_about_blank,
+                        new_cs.match_about_blank,
+                    ),
+                    (
+                        "match_origin_as_fallback",
+                        old_scope.match_origin_as_fallback,
+                        new_cs.match_origin_as_fallback,
+                    ),
+                ] {
+                    if before != after {
+                        content_script_scope_changes
+                            .insert(format!("{field}: {before} -> {after}"));
                     }
-                    if !reported_scope_fields[1]
-                        && old_scope.match_about_blank != new_cs.match_about_blank
-                    {
-                        reported_scope_fields[1] = true;
-                        content_script_scope_changes.insert(format!(
-                            "match_about_blank: {} -> {}",
-                            old_scope.match_about_blank, new_cs.match_about_blank
-                        ));
-                    }
-                    if !reported_scope_fields[2]
-                        && old_scope.match_origin_as_fallback != new_cs.match_origin_as_fallback
-                    {
-                        reported_scope_fields[2] = true;
-                        content_script_scope_changes.insert(format!(
-                            "match_origin_as_fallback: {} -> {}",
-                            old_scope.match_origin_as_fallback, new_cs.match_origin_as_fallback
-                        ));
-                    }
-                    if !reported_scope_fields[3] && old_scope.world != new_cs.world {
-                        reported_scope_fields[3] = true;
-                        content_script_scope_changes.insert(format!(
-                            "world: {} -> {}",
-                            world_label(old_scope.world),
-                            world_label(new_cs.world)
-                        ));
-                    }
-                    if !reported_scope_fields[4] && old_scope.run_at != new_cs.run_at {
-                        reported_scope_fields[4] = true;
-                        content_script_scope_changes.insert(format!(
-                            "run_at: {:?} -> {:?}",
-                            old_scope.run_at, new_cs.run_at
-                        ));
-                    }
-                    if !reported_scope_fields[5] && old_scope.include_globs != new_cs.include_globs
-                    {
-                        reported_scope_fields[5] = true;
-                        content_script_scope_changes.insert(format!(
-                            "include_globs: {:?} -> {:?}",
-                            old_scope.include_globs, new_cs.include_globs
-                        ));
-                    }
-                    if !reported_scope_fields[6] && old_scope.exclude_globs != new_cs.exclude_globs
-                    {
-                        reported_scope_fields[6] = true;
-                        content_script_scope_changes.insert(format!(
-                            "exclude_globs: {:?} -> {:?}",
-                            old_scope.exclude_globs, new_cs.exclude_globs
-                        ));
-                    }
+                }
+                if old_scope.world != new_cs.world {
+                    content_script_scope_changes.insert(format!(
+                        "world: {} -> {}",
+                        world_label(old_scope.world),
+                        world_label(new_cs.world)
+                    ));
+                }
+                if old_scope.run_at != new_cs.run_at {
+                    content_script_scope_changes.insert(format!(
+                        "run_at: {:?} -> {:?}",
+                        old_scope.run_at, new_cs.run_at
+                    ));
                 }
             }
         }
@@ -1666,7 +1669,7 @@ mod tests {
         );
         assert!(
             diff.content_script_scope_changes
-                .contains("exclude_globs: {\"*admin*\"} -> {}")
+                .contains("exclude_globs changed")
         );
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1693,9 +1696,9 @@ mod tests {
             host_permissions: vec![],
             optional_host_permissions: vec![],
             content_scripts: (0..50)
-                .map(|_| ContentScriptEntry {
+                .map(|i| ContentScriptEntry {
                     matches: vec!["https://example.com/*".into()],
-                    exclude_globs: vec!["*admin*".into()],
+                    exclude_globs: vec![format!("*{i}{}*", "x".repeat(1024))],
                     ..Default::default()
                 })
                 .collect(),
@@ -1704,8 +1707,9 @@ mod tests {
         let new = ExtensionManifest {
             version: "2".into(),
             content_scripts: (0..50)
-                .map(|_| ContentScriptEntry {
+                .map(|i| ContentScriptEntry {
                     matches: vec!["https://example.com/*".into()],
+                    exclude_globs: vec![format!("*new{i}*")],
                     all_frames: true,
                     world: ContentScriptWorld::Main,
                     ..Default::default()
@@ -1715,7 +1719,13 @@ mod tests {
         };
 
         let diff = PermissionDiff::between(&old, &new).unwrap();
-        assert!(diff.content_script_scope_changes.len() <= 7 * 50);
+        assert!(diff.requires_human_reapproval());
+        assert!(serde_json::to_vec(&diff).unwrap().len() < 1024);
+        assert!(
+            !PermissionDiff::between(&old, &old)
+                .unwrap()
+                .requires_human_reapproval()
+        );
     }
 
     #[cfg(unix)]

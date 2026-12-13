@@ -20,10 +20,10 @@ KNOWN_SPDX_DISALLOWED = {
     "GPL-2.0-ONLY", "GPL-2.0-OR-LATER", "GPL-3.0-ONLY", "GPL-3.0-OR-LATER",
     "AGPL-3.0-ONLY", "AGPL-3.0-OR-LATER", "LGPL-2.1-ONLY", "LGPL-2.1-OR-LATER",
     "LGPL-3.0-ONLY", "LGPL-3.0-OR-LATER", "CDDL-1.0", "EPL-1.0", "EPL-2.0",
-    "CC-BY-4.0", "OPENSSL",
+    "ARTISTIC-2.0", "CC-BY-4.0", "OPENSSL",
 }
 KNOWN_SPDX_EXCEPTIONS = {
-    "APACHE-2.0", "CLASSPATH-EXCEPTION-2.0", "GCC-EXCEPTION-2.0",
+    "CLASSPATH-EXCEPTION-2.0", "GCC-EXCEPTION-2.0",
     "GCC-EXCEPTION-3.1", "LLVM-EXCEPTION", "LINUX-SYSCALL-NOTE",
 }
 PERMITTED_EXCEPTIONS = {"APACHE-2.0": {"LLVM-EXCEPTION"}}
@@ -161,6 +161,8 @@ def self_test():
         "UNKNOWN OR MIT": False,
         "MIT AND GPL-3.0-only": False,
         "MIT WITH Classpath-exception-2.0": False,
+        "MIT OR Artistic-2.0": True,
+        "MIT OR MIT WITH Apache-2.0": False,
         "MIT OR": False,
         "MIT:malformed": False,
     }

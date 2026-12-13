@@ -270,18 +270,32 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let mut state_removed = false;
         let mut errors = Vec::new();
 
-        // Apply every infallible close before processing operations that can fail.
-        for (id, event) in &events {
-            if matches!(event, Event::Closed) && self.session.shell_mut().close_tab(*id) {
-                state_removed = true;
-                persist = true;
+        // Preserve completion-before-close order. Collect errors so a bad
+        // download cannot suppress a later close or state reconciliation.
+        let mut deferred = Vec::new();
+        for (id, event) in events {
+            match event {
+                Event::Closed => {
+                    if self.session.shell_mut().close_tab(id) {
+                        state_removed = true;
+                        persist = true;
+                    }
+                }
+                Event::Download { name, source, file } => {
+                    if self
+                        .shell()
+                        .tabs()
+                        .iter()
+                        .any(|tab| tab.id == id && !tab.is_suspended)
+                        && let Err(err) = self.download(&name, &source, file)
+                    {
+                        errors.push(format!("tab {id}: could not save download: {err}"));
+                    }
+                }
+                other => deferred.push((id, other)),
             }
         }
-
-        for (id, event) in events {
-            if matches!(event, Event::Closed) {
-                continue;
-            }
+        for (id, event) in deferred {
             if let Event::QueueOverflow = &event {
                 self.notice = Some("CEF event queue overflow; browser state may be stale".into());
                 match self.engine.list_open_tabs() {
@@ -366,11 +380,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                     self.notice =
                         Some("CEF event queue overflow; browser state may be stale".into())
                 }
-                Event::Download { name, source, file } => {
-                    if let Err(err) = self.download(&name, &source, file) {
-                        errors.push(format!("tab {id}: could not save download: {err}"));
-                    }
-                }
+                Event::Download { .. } => unreachable!("handled in the first pass"),
                 Event::Loading {
                     busy,
                     back,
@@ -633,6 +643,33 @@ mod tests {
                 .iter()
                 .any(|tab| tab.id == suspended_id && tab.is_suspended)
         );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn completed_download_survives_close_in_same_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let id = app.active().id;
+        let path = root.path().join("partial");
+        std::fs::write(&path, b"download").unwrap();
+        app.engine.events.push_back((
+            id,
+            Event::Download {
+                name: "valid.txt".into(),
+                source: "https://example.com/file".into(),
+                file: std::fs::File::open(path).unwrap(),
+            },
+        ));
+        app.engine.events.push_back((id, Event::Closed));
+        app.poll().unwrap();
+        assert_eq!(app.downloads.notices().count(), 1);
         app.shutdown().unwrap();
     }
 

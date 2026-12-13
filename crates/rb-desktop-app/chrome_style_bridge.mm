@@ -121,9 +121,29 @@ void cancel_tab_downloads(uint64_t tab) {
     if (it == active_downloads.end()) continue;
     it->second.cancel_requested = true;
     if (!it->second.callback) continue;
-    it->second.callback->cancel(it->second.callback);
+    auto* cb = it->second.callback;
+    it->second.callback = nullptr;  // Transfer our reference across reentrant cancel.
     discard_download(it);
+    cb->cancel(cb);
+    release(cb);
   }
+}
+// Chrome Style can bypass LifeSpanHandler::DoClose on native window close.
+// Keep the owner alive until the first update supplies a cancellation handle.
+bool defer_download_close(uint64_t id) {
+  auto it = tabs.find(id);
+  if (it == tabs.end() || !has_download_waiting_for_first_update(id)) return false;
+  if (!it->second.pending_close_for_download) {
+    it->second.pending_close_for_download = true;
+    auto* window = it->second.window;
+    if (window) window->hide(window);
+  }
+  cancel_tab_downloads(id);
+  return true;
+}
+bool accepts_download(uint64_t id) {
+  auto it = tabs.find(id);
+  return !terminating && it != tabs.end() && !it->second.pending_close_for_download;
 }
 void cleanup_staging() {
   if (staging.empty()) return;
@@ -169,24 +189,16 @@ void init_handlers() {
   };
   life.do_close = [](auto*, cef_browser_t* b) {
     auto id = lookup(b);
-    bool waiting_for_download = id && has_download_waiting_for_first_update(id);
-    if (waiting_for_download) {
-      auto tab = tabs.find(id);
-      if (tab != tabs.end()) {
-        tab->second.pending_close_for_download = true;
-        if (tab->second.window) tab->second.window->hide(tab->second.window);
-        cancel_tab_downloads(id);
-      }
-    }
+    bool waiting_for_download = defer_download_close(id);
     release(b);
     return int(waiting_for_download);
   };
   life.on_before_close = [](auto*, cef_browser_t* b) {
     auto id = lookup(b);
     if (id) {
-      cancel_tab_downloads(id);
       auto t = tabs.at(id);
       tabs.erase(id);
+      cancel_tab_downloads(id);
       release(t.browser);
       release(t.window);
       release(t.view);
@@ -270,7 +282,7 @@ void init_handlers() {
   };
   init_base(&downloads.base, sizeof(downloads));
   downloads.can_download = [](auto*, cef_browser_t* b, const cef_string_t* url, const cef_string_t*) {
-    int allow = lookup(b) && rb_allowed(utf8(url).c_str());
+    int allow = accepts_download(lookup(b)) && rb_allowed(utf8(url).c_str());
     release(b);
     return allow;
   };
@@ -279,7 +291,7 @@ void init_handlers() {
     auto download_id = item->get_id(item);
     auto owner_tab = lookup(b);
     auto source = take(item->get_url(item));
-    if (owner_tab && rb_allowed(source.c_str())) {
+    if (accepts_download(owner_tab) && rb_allowed(source.c_str())) {
       auto path = staging + "/" + std::to_string(download_id);
       active_downloads[download_id] =
           ActiveDownload{owner_tab, utf8(name), path, source, nullptr, false, 0};
@@ -297,15 +309,15 @@ void init_handlers() {
       auto& download = it->second;
       auto owner_tab = download.tab;
       if (download.cancel_requested) {
-        cb->cancel(cb);
         discard_download(it);
+        cb->cancel(cb);
         maybe_close_pending_tab(owner_tab);
       } else {
         auto received = std::max<int64_t>(0, item->get_received_bytes(item));
         auto next_total = staged_bytes - download.received + received;
         if (received > kDownloadLimit || next_total > kSessionStagingLimit) {
-          cb->cancel(cb);
           discard_download(it);
+          cb->cancel(cb);
           maybe_close_pending_tab(owner_tab);
         } else {
           if (!download.callback) {
@@ -349,8 +361,17 @@ void init_handlers() {
     w->base.add_child_view(&w->base, &tab.view->base);
   };
   windows.can_close = [](auto*, cef_window_t* w) {
+    uint64_t owner = 0;
+    auto* incoming = &w->base.base;
+    for (const auto& [id, tab] : tabs) {
+      if (!tab.window) continue;
+      auto* candidate = &tab.window->base.base;
+      incoming->base.add_ref(&incoming->base);
+      if (candidate->is_same(candidate, incoming)) { owner = id; break; }
+    }
+    bool defer = defer_download_close(owner);
     release(w);
-    return 1;
+    return defer ? 0 : 1;
   };
 }
 } // namespace
@@ -401,17 +422,25 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     auto* created_window = cef_window_create_top_level(&windows);
     release(created_window);
     creating = 0;
-    if (!t.window || !t.browser || t.view->get_runtime_style(t.view) != CEF_RUNTIME_STYLE_CHROME) {
-      if (t.browser)
-        closing_browsers[t.browser->get_identifier(t.browser)] = t.browser;
-      if (t.window) t.window->close(t.window);
-      if (t.browser) {
-        auto* host = t.browser->get_host(t.browser);
+    auto opened = tabs.find(id);
+    if (opened == tabs.end()) return 0;
+    auto failed = opened->second;
+    if (!failed.window || !failed.browser ||
+        failed.view->get_runtime_style(failed.view) != CEF_RUNTIME_STYLE_CHROME) {
+      if (defer_download_close(id)) return 0;
+      // OnBeforeClose may run synchronously. Transfer ownership before close.
+      tabs.erase(id);
+      auto* browser = failed.browser;
+      int key = browser ? browser->get_identifier(browser) : 0;
+      if (browser) closing_browsers[key] = browser;
+      cancel_tab_downloads(id);
+      if (failed.window) failed.window->close(failed.window);
+      if (browser && closing_browsers.count(key)) {
+        auto* host = browser->get_host(browser);
         if (host) { host->close_browser(host, 1); release(host); }
       }
-      release(t.window);
-      release(t.view);
-      tabs.erase(id);
+      release(failed.window);
+      release(failed.view);
       return 0;
     }
     op = 2;
@@ -435,16 +464,11 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
       t.window->show(t.window);
       break;
     case 3: {
-      t.window->hide(t.window);
-      bool waiting_for_download =
-          has_download_waiting_for_first_update(id);
-      if (waiting_for_download) t.pending_close_for_download = true;
+      if (defer_download_close(id)) break;
       cancel_tab_downloads(id);
-      if (waiting_for_download) {
-        maybe_close_pending_tab(id);
-      } else {
-        t.window->close(t.window);
-      }
+      auto it = tabs.find(id);
+      if (it != tabs.end() && it->second.window)
+        it->second.window->close(it->second.window);
       break;
     }
     case 4: b->go_back(b); break;
@@ -460,44 +484,39 @@ extern "C" int rb_shutdown() {
   if (stopped) return 1;
   [timer invalidate];
   timer = nil;
-  std::vector<unsigned> download_ids;
-  for (const auto& [id, _] : active_downloads) download_ids.push_back(id);
-  for (auto id : download_ids) {
-    auto it = active_downloads.find(id);
-    if (it == active_downloads.end()) continue;
-    if (it->second.callback) it->second.callback->cancel(it->second.callback);
-    discard_download(it);
-  }
-  staged_bytes = 0;
-  cleanup_staging();
-
+  terminating = true;
   std::vector<uint64_t> ids;
-  for (auto& [id,t] : tabs) ids.push_back(id);
-  std::vector<cef_browser_t*> detached_browsers;
-  for (const auto& [browser_id,browser] : unassigned_browsers)
-    detached_browsers.push_back(browser);
-  for (const auto& [browser_id,browser] : closing_browsers)
-    detached_browsers.push_back(browser);
-  for (auto* browser : detached_browsers) {
-    auto* host = browser->get_host(browser);
-    if (host) { host->close_browser(host, 1); release(host); }
+  for (const auto& [id, tab] : tabs) ids.push_back(id);
+  // Snapshot identifiers only. A close may remove other entries synchronously.
+  for (auto* group : {&unassigned_browsers, &closing_browsers}) {
+    std::vector<int> detached;
+    for (const auto& [id, browser] : *group) detached.push_back(id);
+    for (int id : detached) {
+      auto it = group->find(id);
+      if (it == group->end()) continue;
+      auto* host = it->second->get_host(it->second);
+      if (host) { host->close_browser(host, 1); release(host); }
+    }
   }
   for (auto id : ids) {
-    auto* b = tabs.at(id).browser;
+    if (defer_download_close(id)) continue;
+    cancel_tab_downloads(id);
+    auto it = tabs.find(id);
+    if (it == tabs.end()) continue;
+    auto* b = it->second.browser;
     if (!b) return 0;
-    tabs.at(id).pending_close_for_download = false;
     auto* host = b->get_host(b);
     if (host) { host->close_browser(host, 1); release(host); }
   }
-  for (int i = 0; (!tabs.empty() || !unassigned_browsers.empty() ||
-                    !closing_browsers.empty()) && i < 200; ++i) {
+  auto pending = [] {
+    return !tabs.empty() || !unassigned_browsers.empty() ||
+           !closing_browsers.empty() || !active_downloads.empty();
+  };
+  for (int i = 0; pending() && i < 200; ++i) {
     cef_do_message_loop_work();
     usleep(1000);
   }
-  if (!tabs.empty() || !unassigned_browsers.empty() || !closing_browsers.empty()) {
-    cleanup_staging();
-    return 0;
-  }
+  if (pending()) return 0;
   cef_shutdown();
   cleanup_staging();
   stopped = true;

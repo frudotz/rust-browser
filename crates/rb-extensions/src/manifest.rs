@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(not(unix), test))]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -370,7 +372,93 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, ManifestError> 
 }
 
 #[cfg(unix)]
-fn open_dir_nofollow_fd(path: &Path) -> Result<OwnedFd, ManifestError> {
+struct DirGuard(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `fdopendir` and has not been closed yet.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn clear_errno() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: thread-local errno pointer provided by libc.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: thread-local errno pointer provided by libc.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn current_errno() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: thread-local errno pointer provided by libc.
+    unsafe {
+        *libc::__error()
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: thread-local errno pointer provided by libc.
+    unsafe {
+        *libc::__errno_location()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_single_component(name: &str) -> Result<std::ffi::CString, ManifestError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(ManifestError::InvalidEntryName(name.to_string()));
+    }
+    std::ffi::CString::new(name).map_err(|_| ManifestError::InvalidEntryName(name.to_string()))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_dir_nofollow_fd(path: &Path) -> Result<(OwnedFd, libc::stat), ManifestError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(path.as_os_str().as_bytes())
@@ -393,7 +481,90 @@ fn open_dir_nofollow_fd(path: &Path) -> Result<OwnedFd, ManifestError> {
         }
         return Err(ManifestError::Io(e));
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    Ok((owned, st))
+}
+
+#[cfg(unix)]
+pub(crate) fn openat_dir_nofollow(
+    parent_fd: &OwnedFd,
+    name: &str,
+) -> Result<(OwnedFd, libc::stat), ManifestError> {
+    let cname = validate_single_component(name)?;
+    // SAFETY: valid parent directory FD and single NUL-terminated component.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ManifestError::SymlinkForbidden(name.to_string()));
+        }
+        return Err(ManifestError::Io(e));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    Ok((owned, st))
+}
+
+#[cfg(unix)]
+pub(crate) fn mkdirat_and_open_0700(
+    parent_fd: &OwnedFd,
+    name: &str,
+) -> Result<OwnedFd, ManifestError> {
+    let cname = validate_single_component(name)?;
+    // SAFETY: valid parent directory FD and single NUL-terminated component.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), 0o700) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    let (dir_fd, _) = openat_dir_nofollow(parent_fd, name)?;
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn openat_create_new_file_0600(parent_fd: &OwnedFd, name: &str) -> Result<File, ManifestError> {
+    let cname = validate_single_component(name)?;
+    // SAFETY: valid parent directory FD and single component; mode cast to `c_uint` for C varargs.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ManifestError::SymlinkForbidden(name.to_string()));
+        }
+        return Err(ManifestError::Io(e));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn fchmod_fd(fd: i32, mode: libc::mode_t) -> Result<(), ManifestError> {
+    // SAFETY: `fd` is a valid open file/directory descriptor.
+    if unsafe { libc::fchmod(fd, mode) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -401,9 +572,7 @@ fn openat_entry_nofollow(
     parent_fd: &OwnedFd,
     name: &str,
 ) -> Result<(OwnedFd, libc::stat), ManifestError> {
-    use std::ffi::CString;
-    let cname =
-        CString::new(name).map_err(|_| ManifestError::InvalidEntryName(name.to_string()))?;
+    let cname = validate_single_component(name)?;
     // SAFETY: valid parent directory FD and NUL-terminated single path component (no slashes).
     let fd = unsafe {
         libc::openat(
@@ -428,7 +597,10 @@ fn openat_entry_nofollow(
 }
 
 #[cfg(unix)]
-fn read_dir_entry_names(dir_fd: &OwnedFd) -> Result<Vec<String>, ManifestError> {
+fn read_dir_entry_names(
+    dir_fd: &OwnedFd,
+    max_remaining: usize,
+) -> Result<Vec<String>, ManifestError> {
     // Dup the directory FD so `fdopendir` takes ownership of the dup without closing `dir_fd`.
     let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
@@ -439,19 +611,25 @@ fn read_dir_entry_names(dir_fd: &OwnedFd) -> Result<Vec<String>, ManifestError> 
         unsafe { libc::close(dup_fd) };
         return Err(ManifestError::Io(io::Error::last_os_error()));
     }
+    // RAII guard ensures `closedir` runs ONLY AFTER any borrowed error strings are owned.
+    let guard = DirGuard(dirp);
     let mut names = Vec::new();
     loop {
-        // SAFETY: `dirp` is a valid open `DIR*`.
-        let ent = unsafe { libc::readdir(dirp) };
+        clear_errno();
+        // SAFETY: `guard.0` is a valid open `DIR*`.
+        let ent = unsafe { libc::readdir(guard.0) };
         if ent.is_null() {
+            let err = current_errno();
+            if err != 0 {
+                return Err(ManifestError::Io(io::Error::from_raw_os_error(err)));
+            }
             break;
         }
+        // SAFETY: `ent` is non-null and valid until the next `readdir` or `closedir` on drop.
         let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
         let Ok(s) = cname.to_str() else {
-            unsafe { libc::closedir(dirp) };
-            return Err(ManifestError::InvalidEntryName(
-                cname.to_string_lossy().into_owned(),
-            ));
+            let owned = cname.to_string_lossy().into_owned();
+            return Err(ManifestError::InvalidEntryName(owned));
         };
         if s == "." || s == ".." {
             continue;
@@ -461,12 +639,16 @@ fn read_dir_entry_names(dir_fd: &OwnedFd) -> Result<Vec<String>, ManifestError> 
             || s.contains('\\')
             || s.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
-            unsafe { libc::closedir(dirp) };
             return Err(ManifestError::InvalidEntryName(s.to_string()));
+        }
+        if names.len() >= max_remaining {
+            return Err(ManifestError::QuotaExceeded(format!(
+                "more than {MAX_EXTENSION_FILES} entries"
+            )));
         }
         names.push(s.to_string());
     }
-    unsafe { libc::closedir(dirp) };
+    drop(guard);
     names.sort();
     Ok(names)
 }
@@ -478,7 +660,7 @@ pub fn parse_and_validate_manifest(
 ) -> Result<ExtensionManifest, ManifestError> {
     #[cfg(unix)]
     let file = {
-        let dir_fd = open_dir_nofollow_fd(ext_dir)?;
+        let (dir_fd, _) = open_dir_nofollow_fd(ext_dir)?;
         let (file_fd, st) = openat_entry_nofollow(&dir_fd, "manifest.json")?;
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(ManifestError::SpecialFileForbidden("manifest.json".into()));
@@ -509,27 +691,29 @@ pub fn parse_and_validate_manifest(
 }
 
 #[cfg(unix)]
-struct WalkState<'a> {
+struct WalkState {
     hasher: Sha256,
     entry_count: usize,
     total_bytes: u64,
-    dest_root: Option<&'a Path>,
+    capture_manifest: bool,
     manifest_bytes: Option<Vec<u8>>,
 }
 
 #[cfg(unix)]
 fn traverse_dir_fd(
-    dir_fd: &OwnedFd,
+    src_dir_fd: &OwnedFd,
+    dst_dir_fd: Option<&OwnedFd>,
     rel_prefix: &str,
     depth: usize,
-    st: &mut WalkState<'_>,
+    st: &mut WalkState,
 ) -> Result<(), ManifestError> {
     if depth > MAX_EXTENSION_DEPTH {
         return Err(ManifestError::QuotaExceeded(format!(
             "directory depth exceeded {MAX_EXTENSION_DEPTH}"
         )));
     }
-    let names = read_dir_entry_names(dir_fd)?;
+    let remaining = MAX_EXTENSION_FILES.saturating_sub(st.entry_count);
+    let names = read_dir_entry_names(src_dir_fd, remaining)?;
     let mut buf = [0u8; STREAM_BUF_BYTES];
 
     for name in names {
@@ -545,31 +729,26 @@ fn traverse_dir_fd(
             format!("{rel_prefix}/{name}")
         };
 
-        let (entry_fd, meta) = openat_entry_nofollow(dir_fd, &name)?;
+        let (entry_fd, meta) = openat_entry_nofollow(src_dir_fd, &name)?;
         match meta.st_mode & libc::S_IFMT {
             libc::S_IFDIR => {
                 st.hasher.update(b"D");
                 st.hasher.update((rel.len() as u64).to_le_bytes());
                 st.hasher.update(rel.as_bytes());
-                if let Some(dst_root) = st.dest_root {
-                    fs::create_dir_all(dst_root.join(&rel))?;
+                let child_dst = if let Some(parent_dst) = dst_dir_fd {
+                    Some(mkdirat_and_open_0700(parent_dst, &name)?)
+                } else {
+                    None
+                };
+                traverse_dir_fd(&entry_fd, child_dst.as_ref(), &rel, depth + 1, st)?;
+                if let Some(child_fd) = child_dst {
+                    fchmod_fd(child_fd.as_raw_fd(), 0o500)?;
                 }
-                traverse_dir_fd(&entry_fd, &rel, depth + 1, st)?;
             }
             libc::S_IFREG => {
                 let mut f = File::from(entry_fd);
-                let mut dst_file = if let Some(dst_root) = st.dest_root {
-                    let dst_path = dst_root.join(&rel);
-                    if let Some(parent) = dst_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let mut opts = OpenOptions::new();
-                    opts.write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .custom_flags(libc::O_NOFOLLOW);
-                    Some(opts.open(&dst_path)?)
+                let mut dst_file = if let Some(parent_dst) = dst_dir_fd {
+                    Some(openat_create_new_file_0600(parent_dst, &name)?)
                 } else {
                     None
                 };
@@ -578,7 +757,7 @@ fn traverse_dir_fd(
                 st.hasher.update((rel.len() as u64).to_le_bytes());
                 st.hasher.update(rel.as_bytes());
 
-                let capture_manifest = st.dest_root.is_some() && rel == "manifest.json";
+                let capture_manifest = st.capture_manifest && rel == "manifest.json";
                 let mut captured = if capture_manifest {
                     Some(Vec::new())
                 } else {
@@ -613,6 +792,7 @@ fn traverse_dir_fd(
                 }
                 if let Some(df) = dst_file {
                     df.sync_all()?;
+                    fchmod_fd(df.as_raw_fd(), 0o400)?;
                 }
                 st.hasher.update(actual_len.to_le_bytes());
                 st.hasher.update(file_hasher.finalize());
@@ -627,21 +807,26 @@ fn traverse_dir_fd(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn compute_extension_digest_fd(root_fd: &OwnedFd) -> Result<String, ManifestError> {
+    let mut st = WalkState {
+        hasher: Sha256::new(),
+        entry_count: 0,
+        total_bytes: 0,
+        capture_manifest: false,
+        manifest_bytes: None,
+    };
+    traverse_dir_fd(root_fd, None, "", 0, &mut st)?;
+    Ok(hex::encode(st.hasher.finalize()))
+}
+
 /// Stream-hash an extension directory using descriptor-relative `openat` + `O_NOFOLLOW | O_NONBLOCK`
 /// on Unix (and deterministic sorted walk on non-Unix) with fixed 8 KiB buffers.
 pub fn compute_extension_digest(ext_dir: &Path) -> Result<String, ManifestError> {
     #[cfg(unix)]
     {
-        let root_fd = open_dir_nofollow_fd(ext_dir)?;
-        let mut st = WalkState {
-            hasher: Sha256::new(),
-            entry_count: 0,
-            total_bytes: 0,
-            dest_root: None,
-            manifest_bytes: None,
-        };
-        traverse_dir_fd(&root_fd, "", 0, &mut st)?;
-        Ok(hex::encode(st.hasher.finalize()))
+        let (root_fd, _) = open_dir_nofollow_fd(ext_dir)?;
+        compute_extension_digest_fd(&root_fd)
     }
     #[cfg(not(unix))]
     {
@@ -649,51 +834,52 @@ pub fn compute_extension_digest(ext_dir: &Path) -> Result<String, ManifestError>
     }
 }
 
-/// Single-pass descriptor-relative copy + stream-hash + manifest validation into a profile-owned
-/// read-only staging directory (eliminates TOCTOU across intermediate directories and files — C2).
-pub(crate) fn stage_and_verify_copy(
+/// Single-pass descriptor-relative copy + stream-hash + manifest validation into a pinned
+/// destination directory descriptor (eliminates TOCTOU on BOTH source and destination — C2).
+#[cfg(unix)]
+pub(crate) fn stage_and_verify_copy_into_fd(
+    src_dir: &Path,
+    dst_root_fd: &OwnedFd,
+    policy: &ManifestPolicy,
+) -> Result<(ExtensionManifest, String), ManifestError> {
+    let (src_root_fd, _) = open_dir_nofollow_fd(src_dir)?;
+    let mut st = WalkState {
+        hasher: Sha256::new(),
+        entry_count: 0,
+        total_bytes: 0,
+        capture_manifest: true,
+        manifest_bytes: None,
+    };
+    traverse_dir_fd(&src_root_fd, Some(dst_root_fd), "", 0, &mut st)?;
+    let raw_manifest = st.manifest_bytes.ok_or_else(|| {
+        ManifestError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "manifest.json missing from extension directory",
+        ))
+    })?;
+    let digest = hex::encode(st.hasher.finalize());
+    let manifest: ExtensionManifest = serde_json::from_slice(&raw_manifest)?;
+    validate_manifest(&manifest, policy)?;
+    fchmod_fd(dst_root_fd.as_raw_fd(), 0o500)?;
+    Ok((manifest, digest))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stage_and_verify_copy_non_unix(
     src_dir: &Path,
     dest_dir: &Path,
     policy: &ManifestPolicy,
 ) -> Result<(ExtensionManifest, String), ManifestError> {
     fs::create_dir_all(dest_dir)?;
-    #[cfg(unix)]
-    let (raw_manifest, digest) = {
-        let root_fd = open_dir_nofollow_fd(src_dir)?;
-        let mut st = WalkState {
-            hasher: Sha256::new(),
-            entry_count: 0,
-            total_bytes: 0,
-            dest_root: Some(dest_dir),
-            manifest_bytes: None,
-        };
-        traverse_dir_fd(&root_fd, "", 0, &mut st)?;
-        let raw = st.manifest_bytes.ok_or_else(|| {
-            ManifestError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "manifest.json missing from extension directory",
-            ))
-        })?;
-        (raw, hex::encode(st.hasher.finalize()))
-    };
-    #[cfg(not(unix))]
-    let (raw_manifest, digest) = {
-        let (maybe_raw, d) = compute_or_stage_non_unix(src_dir, Some(dest_dir))?;
-        let raw = maybe_raw.ok_or_else(|| {
-            ManifestError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "manifest.json missing from extension directory",
-            ))
-        })?;
-        (raw, d)
-    };
-
+    let (maybe_raw, digest) = compute_or_stage_non_unix(src_dir, Some(dest_dir))?;
+    let raw_manifest = maybe_raw.ok_or_else(|| {
+        ManifestError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "manifest.json missing from extension directory",
+        ))
+    })?;
     let manifest: ExtensionManifest = serde_json::from_slice(&raw_manifest)?;
     validate_manifest(&manifest, policy)?;
-
-    #[cfg(unix)]
-    set_tree_readonly(dest_dir)?;
-
     Ok((manifest, digest))
 }
 
@@ -738,6 +924,7 @@ fn compute_or_stage_non_unix(
                 "directory depth exceeded {MAX_EXTENSION_DEPTH}"
             )));
         }
+        let remaining = MAX_EXTENSION_FILES.saturating_sub(st.entry_count);
         let mut names = Vec::new();
         for entry in fs::read_dir(abs_dir)? {
             let entry = entry?;
@@ -755,6 +942,11 @@ fn compute_or_stage_non_unix(
                 || s.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
                 return Err(ManifestError::InvalidEntryName(s.to_string()));
+            }
+            if names.len() >= remaining {
+                return Err(ManifestError::QuotaExceeded(format!(
+                    "more than {MAX_EXTENSION_FILES} entries"
+                )));
             }
             names.push(s.to_string());
         }
@@ -848,30 +1040,6 @@ fn compute_or_stage_non_unix(
     Ok((state.manifest_bytes, hex::encode(state.hasher.finalize())))
 }
 
-#[cfg(unix)]
-fn set_tree_readonly(root: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut dirs = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        dirs.push(d.clone());
-        for entry in fs::read_dir(&d)? {
-            let entry = entry?;
-            let p = entry.path();
-            let md = fs::symlink_metadata(&p)?;
-            if md.is_dir() {
-                stack.push(p);
-            } else if md.is_file() {
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o400))?;
-            }
-        }
-    }
-    for d in dirs.into_iter().rev() {
-        fs::set_permissions(&d, fs::Permissions::from_mode(0o500))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,6 +1116,18 @@ mod tests {
         assert!(
             matches!(err, ManifestError::SpecialFileForbidden(_)),
             "expected SpecialFileForbidden for FIFO, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_control_char_entry_name_without_uaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("bad\x07name"), "x").unwrap();
+        let err = compute_extension_digest(tmp.path()).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::InvalidEntryName(ref s) if s == "bad\x07name"),
+            "expected InvalidEntryName, got {err:?}"
         );
     }
 }

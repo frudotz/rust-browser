@@ -53,9 +53,9 @@ def write_plist(path: Path, name: str, bid: str, is_helper: bool):
 
 
 def detect_gpui_version():
-    lock_src = ROOT / "poc" / "phase02" / "gpui_cef_host" / "Cargo.lock"
-    if lock_src.exists():
-        txt = lock_src.read_text()
+    lock_dst = ROOT / "poc" / "stage-d-chrome-style" / "Cargo.lock"
+    if lock_dst.exists():
+        txt = lock_dst.read_text()
         m = re.search(r'\[\[package\]\]\s+name\s*=\s*"gpui"\s+version\s*=\s*"([^"]+)"', txt)
         if m:
             return m.group(1)

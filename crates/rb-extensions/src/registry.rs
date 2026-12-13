@@ -3,8 +3,14 @@
 
 use crate::ExtensionRuntimeMode;
 use crate::manifest::{
-    ExtensionManifest, ManifestError, ManifestPolicy, PermissionDiff, compute_extension_digest,
-    open_regular_nofollow, stage_and_verify_copy,
+    ExtensionManifest, ManifestError, ManifestPolicy, PermissionDiff, open_regular_nofollow,
+};
+#[cfg(not(unix))]
+use crate::manifest::{compute_extension_digest, stage_and_verify_copy_non_unix};
+#[cfg(unix)]
+use crate::manifest::{
+    compute_extension_digest_fd, mkdirat_and_open_0700, open_dir_nofollow_fd, openat_dir_nofollow,
+    stage_and_verify_copy_into_fd, validate_single_component,
 };
 use rb_core::crypto::{CryptoError, SecretToken, ct_eq, hmac_sha256_hex};
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
@@ -12,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -105,14 +113,9 @@ impl ProfileLockGuard {
         if !md.is_file() {
             return Err(RegistryError::IntegrityCheckFailed);
         }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: valid open file descriptor; released automatically when `_file` closes.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(RegistryError::Io(std::io::Error::last_os_error()));
-            }
-        }
+        // Cross-platform exclusive OS file lock (Unix `flock(LOCK_EX)` & Windows `LockFileEx`,
+        // stable in Rust >= 1.89); released automatically when `_file` is dropped.
+        file.lock()?;
         Ok(Self { _file: file })
     }
 }
@@ -188,13 +191,14 @@ fn ensure_non_symlink_store_root(store_root: &Path) -> Result<(u64, u64), Regist
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        fs::set_permissions(store_root, fs::Permissions::from_mode(0o700))?;
-        let md = fs::symlink_metadata(store_root)?;
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(RegistryError::IntegrityCheckFailed);
+        let (dir_fd, st) =
+            open_dir_nofollow_fd(store_root).map_err(|_| RegistryError::IntegrityCheckFailed)?;
+        // SAFETY: `dir_fd` is a valid open directory descriptor opened with `O_DIRECTORY | O_NOFOLLOW`.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(RegistryError::Io(std::io::Error::last_os_error()));
         }
-        Ok((md.dev(), md.ino()))
+        #[allow(clippy::unnecessary_cast)]
+        Ok((st.st_dev as u64, st.st_ino as u64))
     }
     #[cfg(not(unix))]
     {
@@ -202,26 +206,19 @@ fn ensure_non_symlink_store_root(store_root: &Path) -> Result<(u64, u64), Regist
     }
 }
 
+#[cfg(not(unix))]
 fn verify_store_root_identity(
     store_root: &Path,
-    expected: (u64, u64),
+    _expected: (u64, u64),
 ) -> Result<(), RegistryError> {
     let md = fs::symlink_metadata(store_root)?;
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err(RegistryError::IntegrityCheckFailed);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (md.dev(), md.ino()) != expected {
-            return Err(RegistryError::IntegrityCheckFailed);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = expected;
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn verify_direct_child_in_store(
     ext_dir: &Path,
     store_root: &Path,
@@ -242,6 +239,31 @@ fn verify_direct_child_in_store(
         return Err(RegistryError::IntegrityCheckFailed);
     }
     Ok(())
+}
+
+fn extract_direct_child_name<'a>(
+    ext_dir: &'a Path,
+    store_root: &Path,
+) -> Result<&'a str, RegistryError> {
+    let Some(parent) = ext_dir.parent() else {
+        return Err(RegistryError::IntegrityCheckFailed);
+    };
+    if parent != store_root {
+        return Err(RegistryError::IntegrityCheckFailed);
+    }
+    let Some(name) = ext_dir.file_name().and_then(|n| n.to_str()) else {
+        return Err(RegistryError::IntegrityCheckFailed);
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || ext_dir != store_root.join(name)
+    {
+        return Err(RegistryError::IntegrityCheckFailed);
+    }
+    Ok(name)
 }
 
 /// Human-profile-only, HMAC-SHA256-authenticated, lock-serialized extension registry.
@@ -357,12 +379,47 @@ impl ExtensionRegistry {
         &self.entries
     }
 
+    #[cfg(unix)]
+    fn open_verified_store_fd(&self) -> Result<OwnedFd, RegistryError> {
+        self.profile.verify_directory_identity()?;
+        let (store_fd, st) = open_dir_nofollow_fd(&self.store_root)
+            .map_err(|_| RegistryError::IntegrityCheckFailed)?;
+        #[allow(clippy::unnecessary_cast)]
+        let actual = (st.st_dev as u64, st.st_ino as u64);
+        if actual != self.store_root_id {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+        Ok(store_fd)
+    }
+
+    fn verify_and_digest_child_locked(&self, ext_dir: &Path) -> Result<String, RegistryError> {
+        let child_name = extract_direct_child_name(ext_dir, &self.store_root)?;
+        #[cfg(unix)]
+        {
+            let store_fd = self.open_verified_store_fd()?;
+            let (child_fd, _) = openat_dir_nofollow(&store_fd, child_name)
+                .map_err(|_| RegistryError::IntegrityCheckFailed)?;
+            Ok(compute_extension_digest_fd(&child_fd)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child_name;
+            verify_direct_child_in_store(ext_dir, &self.store_root, self.store_root_id)?;
+            Ok(compute_extension_digest(ext_dir)?)
+        }
+    }
+
     fn persist_entries_locked(
         &self,
         entries: &BTreeMap<String, InstalledExtension>,
     ) -> Result<(), RegistryError> {
-        self.profile.verify_directory_identity()?;
-        verify_store_root_identity(&self.store_root, self.store_root_id)?;
+        #[cfg(unix)]
+        let _store_fd = self.open_verified_store_fd()?;
+        #[cfg(not(unix))]
+        {
+            self.profile.verify_directory_identity()?;
+            verify_store_root_identity(&self.store_root, self.store_root_id)?;
+        }
         let binding = profile_binding_string(&self.profile);
         let hmac_sha256_hex =
             compute_lockfile_hmac(&self.mac_key, LOCKFILE_VERSION, &binding, entries);
@@ -385,42 +442,101 @@ impl ExtensionRegistry {
         src_dir: &Path,
         policy: &ManifestPolicy,
     ) -> Result<(PathBuf, ExtensionManifest, String), RegistryError> {
-        verify_store_root_identity(&self.store_root, self.store_root_id)?;
         let nonce = SecretToken::generate()?;
-        let staging_dir = self
-            .store_root
-            .join(format!(".staging-{id}-{}", &nonce.as_str()[..12]));
-        let res = stage_and_verify_copy(src_dir, &staging_dir, policy);
-        let (manifest, digest) = match res {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = remove_readonly_tree(&staging_dir);
-                return Err(RegistryError::Manifest(e));
-            }
-        };
-        let final_dir = self.store_root.join(format!("{id}-{}", &digest[..16]));
-        match fs::symlink_metadata(&final_dir) {
-            Ok(_) => {
-                let _ = remove_readonly_tree(&staging_dir);
-                verify_direct_child_in_store(&final_dir, &self.store_root, self.store_root_id)?;
-                let existing_digest = compute_extension_digest(&final_dir)?;
-                if !ct_eq(existing_digest.as_bytes(), digest.as_bytes()) {
-                    return Err(RegistryError::DirectoryTampered(
-                        id.to_string(),
-                        digest,
-                        existing_digest,
-                    ));
+        let staging_name = format!(".staging-{id}-{}", &nonce.as_str()[..12]);
+
+        #[cfg(unix)]
+        {
+            let store_fd = self.open_verified_store_fd()?;
+            let staging_fd = mkdirat_and_open_0700(&store_fd, &staging_name)?;
+            let staging_path = self.store_root.join(&staging_name);
+            let (manifest, digest) =
+                match stage_and_verify_copy_into_fd(src_dir, &staging_fd, policy) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(staging_fd);
+                        let _ = remove_readonly_tree(&staging_path);
+                        return Err(RegistryError::Manifest(e));
+                    }
+                };
+            drop(staging_fd);
+            let final_name = format!("{id}-{}", &digest[..16]);
+            let final_dir = self.store_root.join(&final_name);
+
+            match openat_dir_nofollow(&store_fd, &final_name) {
+                Ok((existing_fd, _)) => {
+                    let _ = remove_readonly_tree(&staging_path);
+                    let existing_digest = compute_extension_digest_fd(&existing_fd)?;
+                    if !ct_eq(existing_digest.as_bytes(), digest.as_bytes()) {
+                        return Err(RegistryError::DirectoryTampered(
+                            id.to_string(),
+                            digest,
+                            existing_digest,
+                        ));
+                    }
+                }
+                Err(ManifestError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let c_staging = validate_single_component(&staging_name)?;
+                    let c_final = validate_single_component(&final_name)?;
+                    // SAFETY: `store_fd` is verified; both names are single NUL-terminated components.
+                    if unsafe {
+                        libc::renameat(
+                            store_fd.as_raw_fd(),
+                            c_staging.as_ptr(),
+                            store_fd.as_raw_fd(),
+                            c_final.as_ptr(),
+                        )
+                    } != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        let _ = remove_readonly_tree(&staging_path);
+                        return Err(RegistryError::Io(err));
+                    }
+                }
+                Err(_) => {
+                    let _ = remove_readonly_tree(&staging_path);
+                    return Err(RegistryError::IntegrityCheckFailed);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::rename(&staging_dir, &final_dir)?;
-            }
-            Err(e) => {
-                let _ = remove_readonly_tree(&staging_dir);
-                return Err(RegistryError::Io(e));
-            }
+            Ok((final_dir, manifest, digest))
         }
-        Ok((final_dir, manifest, digest))
+
+        #[cfg(not(unix))]
+        {
+            verify_store_root_identity(&self.store_root, self.store_root_id)?;
+            let staging_dir = self.store_root.join(&staging_name);
+            let res = stage_and_verify_copy_non_unix(src_dir, &staging_dir, policy);
+            let (manifest, digest) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = remove_readonly_tree(&staging_dir);
+                    return Err(RegistryError::Manifest(e));
+                }
+            };
+            let final_dir = self.store_root.join(format!("{id}-{}", &digest[..16]));
+            match fs::symlink_metadata(&final_dir) {
+                Ok(_) => {
+                    let _ = remove_readonly_tree(&staging_dir);
+                    verify_direct_child_in_store(&final_dir, &self.store_root, self.store_root_id)?;
+                    let existing_digest = compute_extension_digest(&final_dir)?;
+                    if !ct_eq(existing_digest.as_bytes(), digest.as_bytes()) {
+                        return Err(RegistryError::DirectoryTampered(
+                            id.to_string(),
+                            digest,
+                            existing_digest,
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(&staging_dir, &final_dir)?;
+                }
+                Err(e) => {
+                    let _ = remove_readonly_tree(&staging_dir);
+                    return Err(RegistryError::Io(e));
+                }
+            }
+            Ok((final_dir, manifest, digest))
+        }
     }
 
     /// Install a NEW verified MV3 extension (serialized under profile lock; reloads fresh persisted
@@ -526,8 +642,7 @@ impl ExtensionRegistry {
         if !ct_eq(staged_digest.as_bytes(), expected_staged_digest.as_bytes()) {
             return Err(RegistryError::ApprovalDigestMismatch(id.to_string()));
         }
-        verify_direct_child_in_store(&staged_dir, &self.store_root, self.store_root_id)?;
-        let live_digest = compute_extension_digest(&staged_dir)?;
+        let live_digest = self.verify_and_digest_child_locked(&staged_dir)?;
         if !ct_eq(live_digest.as_bytes(), staged_digest.as_bytes()) {
             return Err(RegistryError::DirectoryTampered(
                 id.to_string(),
@@ -550,16 +665,18 @@ impl ExtensionRegistry {
     }
 
     /// Reload and verify every Active extension under the profile lock (checking store identity,
-    /// direct-child non-symlink containment, and streaming SHA-256 digest).
+    /// descriptor-pinned direct-child containment, and streaming SHA-256 digest).
     pub fn verified_active_dirs(&self) -> Result<Vec<PathBuf>, RegistryError> {
         let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        #[cfg(unix)]
+        let _store_fd = self.open_verified_store_fd()?;
+        #[cfg(not(unix))]
         verify_store_root_identity(&self.store_root, self.store_root_id)?;
         let latest = Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
         let mut out = Vec::new();
         for ext in latest.values() {
             if matches!(ext.state, InstallState::Active) {
-                verify_direct_child_in_store(&ext.dir, &self.store_root, self.store_root_id)?;
-                let live = compute_extension_digest(&ext.dir)?;
+                let live = self.verify_and_digest_child_locked(&ext.dir)?;
                 if !ct_eq(live.as_bytes(), ext.sha256_digest.as_bytes()) {
                     return Err(RegistryError::DirectoryTampered(
                         ext.id.clone(),

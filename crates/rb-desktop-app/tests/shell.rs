@@ -242,6 +242,7 @@ fn cli_smoke_is_isolated_and_structured() {
     assert_eq!(summary["clean_shutdown"], true);
     assert_eq!(summary["safe_mode_recovered"], true);
     assert_eq!(summary["ok"], true);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]

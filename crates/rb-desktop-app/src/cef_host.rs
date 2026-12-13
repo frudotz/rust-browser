@@ -25,6 +25,7 @@ pub enum Event {
     },
     Closed,
     Blocked,
+    QueueOverflow,
     Download {
         name: String,
         source: String,
@@ -37,6 +38,49 @@ pub trait BrowserEngineAdapter {
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
     fn drain(&mut self) -> Vec<(u64, Event)>;
     fn shutdown(&mut self) -> io::Result<()>;
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+const MAX_PENDING_EVENTS: usize = 1024;
+#[cfg(all(feature = "gpui-window", target_os = "macos"))]
+const MAX_EVENT_TEXT_BYTES: usize = 4096;
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
+    if events.len() >= MAX_PENDING_EVENTS - 1 {
+        return false;
+    }
+    events.push((tab, event));
+    true
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, Event)> {
+    let mut drained = std::mem::take(events);
+    if overflowed {
+        drained.push((0, Event::QueueOverflow));
+    }
+    drained
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_event_queue_is_bounded_and_reports_overflow() {
+        let mut events = Vec::new();
+        let mut overflowed = false;
+        for _ in 0..MAX_PENDING_EVENTS * 2 {
+            overflowed |= !enqueue_event(&mut events, 1, Event::Closed);
+        }
+
+        assert_eq!(events.len(), MAX_PENDING_EVENTS - 1);
+        let drained = drain_events(&mut events, overflowed);
+        assert_eq!(drained.len(), MAX_PENDING_EVENTS);
+        assert!(matches!(drained.last(), Some((0, Event::QueueOverflow))));
+        assert!(events.is_empty());
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +163,7 @@ pub(crate) mod native {
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
         static EVENTS: RefCell<Vec<(u64,Event)>> = const { RefCell::new(Vec::new()) };
+        static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
     unsafe extern "C" {
@@ -136,20 +181,26 @@ pub(crate) mod native {
         fn rb_shutdown() -> i32;
     }
     // All C strings are borrowed from the bridge for the duration of a callback.
-    unsafe fn text(ptr: *const c_char) -> String {
-        unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned()
+    unsafe fn text(ptr: *const c_char, max_bytes: usize) -> String {
+        let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+        String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned()
+    }
+    fn push_event(tab: u64, event: Event) {
+        EVENTS.with_borrow_mut(|events| {
+            if !enqueue_event(events, tab, event) {
+                EVENT_OVERFLOW.set(true);
+            }
+        });
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_allowed(url: *const c_char) -> i32 {
-        i32::from(normalize_address(&unsafe { text(url) }).is_ok())
+        i32::from(normalize_address(&unsafe { text(url, MAX_EVENT_TEXT_BYTES + 1) }).is_ok())
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_event(tab: u64, kind: i32, value: *const c_char, flags: i32) {
         let event = match kind {
-            0 => Event::Address(unsafe { text(value) }),
-            1 => Event::Title(unsafe { text(value) }),
+            0 => Event::Address(unsafe { text(value, rb_storage::session::MAX_TAB_URL_BYTES + 1) }),
+            1 => Event::Title(unsafe { text(value, rb_storage::session::MAX_TAB_TITLE_BYTES) }),
             2 => Event::Loading {
                 busy: flags & 1 != 0,
                 back: flags & 2 != 0,
@@ -158,7 +209,7 @@ pub(crate) mod native {
             3 => Event::Closed,
             _ => Event::Blocked,
         };
-        EVENTS.with_borrow_mut(|events| events.push((tab, event)));
+        push_event(tab, event);
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_download(tab: u64, id: u32, name: *const c_char, url: *const c_char) {
@@ -168,14 +219,14 @@ pub(crate) mod native {
         };
         let event = match std::fs::File::open(&path) {
             Ok(file) => Event::Download {
-                name: unsafe { text(name) },
-                source: unsafe { text(url) },
+                name: unsafe { text(name, MAX_EVENT_TEXT_BYTES) },
+                source: unsafe { text(url, MAX_EVENT_TEXT_BYTES + 1) },
                 file,
             },
             Err(_) => Event::Blocked,
         };
         let _ = std::fs::remove_file(path);
-        EVENTS.with_borrow_mut(|events| events.push((tab, event)));
+        push_event(tab, event);
     }
 
     pub(crate) struct CefRuntimeAdapter {
@@ -270,12 +321,14 @@ pub(crate) mod native {
             if unsafe { rb_terminating() } != 0 {
                 return Vec::new();
             }
-            EVENTS.take()
+            let overflowed = EVENT_OVERFLOW.replace(false);
+            EVENTS.with_borrow_mut(|events| drain_events(events, overflowed))
         }
         fn shutdown(&mut self) -> io::Result<()> {
             success(unsafe { rb_shutdown() })?;
             STAGING.set(None);
             EVENTS.take();
+            EVENT_OVERFLOW.set(false);
             Ok(())
         }
     }

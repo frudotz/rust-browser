@@ -6,6 +6,8 @@ use crate::{
 };
 use rb_core::profile::ProfileKind;
 use serde_json::json;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     io::{self, BufRead},
     path::Path,
@@ -17,7 +19,32 @@ pub fn smoke(root: &Path, kind: ProfileKind, safe: bool) -> Result<()> {
     // Never approve test content or simulate crashes in an existing user's profile.
     std::fs::create_dir_all(root)?;
     let sandbox = tempfile::tempdir_in(root)?;
-    let root = sandbox.path();
+    let result = run_smoke(sandbox.path(), kind, safe);
+    make_directories_removable(sandbox.path())?;
+    sandbox.close()?;
+    println!("{}", result?);
+    Ok(())
+}
+
+fn make_directories_removable(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path)? {
+        make_directories_removable(&entry?.path())?;
+    }
+    #[cfg(unix)]
+    let permissions = std::fs::Permissions::from_mode(metadata.permissions().mode() | 0o700);
+    #[cfg(not(unix))]
+    let mut permissions = metadata.permissions();
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+fn run_smoke(root: &Path, kind: ProfileKind, safe: bool) -> Result<serde_json::Value> {
     let mut app = Shell::boot(root, kind, safe, Default::default())?;
     app.navigate("https://example.org/first")?;
     app.navigate("https://example.org/second")?;
@@ -67,12 +94,10 @@ pub fn smoke(root: &Path, kind: ProfileKind, safe: bool) -> Result<()> {
         return Err("Recovery failed".into());
     }
     app.shutdown()?;
-    println!(
-        "{}",
+    Ok(
         json!({"ok":true,"engine":"mock","profile":kind,"navigation":true,"tabs":true,
-        "safe_mode_recovered":true,"extension":"quarantined-approved-revoked","download":marking,"clean_shutdown":true})
-    );
-    Ok(())
+    "safe_mode_recovered":true,"extension":"quarantined-approved-revoked","download":marking,"clean_shutdown":true}),
+    )
 }
 
 const HELP: &str = "new [URL], go URL, select ID, close [ID], pin, back, forward, reload, stop, tabs, human, ephemeral, safe, resume, stage ID DIR, extensions, approve ID DIGEST, reject ID, revoke ID, downloads, open INDEX, reveal INDEX, clear, quit";

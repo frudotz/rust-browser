@@ -263,6 +263,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let changed = !events.is_empty();
         let mut persist = false;
         for (id, event) in events {
+            if let Event::QueueOverflow = &event {
+                self.notice = Some("CEF event queue overflow; browser state may be stale".into());
+                continue;
+            }
             let Some(tab) = self.session.shell_mut().tab_mut(id) else {
                 continue;
             };
@@ -272,6 +276,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             match event {
                 Event::Closed => self.remove(id)?,
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
+                Event::QueueOverflow => {
+                    self.notice =
+                        Some("CEF event queue overflow; browser state may be stale".into())
+                }
                 Event::Download { name, source, file } => self.download(&name, &source, file)?,
                 Event::Loading {
                     busy,

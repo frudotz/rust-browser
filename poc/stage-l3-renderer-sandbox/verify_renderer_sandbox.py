@@ -71,10 +71,11 @@ def powershell(script):
 
 def _linux_stat_identity(stat):
     end = stat.rfind(b")")
-    require(end >= 0, "invalid process snapshot")
+    if end < 0:
+        return None
     fields = stat[end + 1:].split()
-    require(len(fields) > 19 and fields[0] not in (b"X", b"x", b"Z"),
-            "process is no longer active")
+    if len(fields) <= 19 or fields[0] in (b"X", b"x", b"Z"):
+        return None
     return int(fields[1]), int(fields[19])
 
 
@@ -92,13 +93,15 @@ def _linux_processes():
                 stat_fd = os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
                 with os.fdopen(stat_fd, "rb") as stream:
                     before = _linux_stat_identity(stream.read())
+                if before is None:
+                    continue
                 cmd_fd = os.open("cmdline", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
                 with os.fdopen(cmd_fd, "rb") as stream:
                     raw_args = stream.read()
                 stat_fd = os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
                 with os.fdopen(stat_fd, "rb") as stream:
                     after = _linux_stat_identity(stream.read())
-                if before != after:
+                if after is None or before != after:
                     continue
                 args = [part.decode("utf-8", "surrogateescape")
                         for part in raw_args.rstrip(b"\0").split(b"\0") if part]
@@ -114,10 +117,14 @@ def _linux_processes():
 
 
 def _windows_filetime(value):
+    if isinstance(value, int):
+        return value
     if isinstance(value, datetime):
         created = value
     else:
-        text = str(value)
+        text = str(value).strip()
+        if re.fullmatch(r"\d+", text):
+            return int(text)
         if re.fullmatch(r"\d{14}\.\d{6}[+-]\d{3}", text):
             created = datetime.strptime(text[:14] + text[15:21], "%Y%m%d%H%M%S%f")
             offset = int(text[22:25]) * (1 if text[21] == "+" else -1)
@@ -137,14 +144,19 @@ def _windows_filetime(value):
 def _windows_processes():
     rows = json.loads(powershell(
         "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,"
-        "CreationDate,CommandLine) | ConvertTo-Json -Compress"))
+        "@{N='CreationFileTime';E={if($_.CreationDate){"
+        "$_.CreationDate.ToFileTimeUtc().ToString()}else{''}}},"
+        "CommandLine) | ConvertTo-Json -Compress"))
     if isinstance(rows, dict):
         rows = [rows]
     records = {}
     for row in rows:
+        raw_time = row.get("CreationFileTime") or row.get("CreationDate")
+        if not raw_time:
+            continue
         pid = int(row["ProcessId"])
         parent = int(row["ParentProcessId"])
-        start_time = _windows_filetime(row["CreationDate"])
+        start_time = _windows_filetime(raw_time)
         args = str(row.get("CommandLine") or "").split()
         records[pid] = (parent, start_time, args)
     return records
@@ -186,11 +198,14 @@ def process_tree(root):
         identities[pid] = start_time
         parents[pid] = parent
         pending.extend(children.get(pid, []))
-    if HOST == "macos":
-        for pid, start_time in identities.items():
+    if HOST in ("macos", "windows"):
+        for pid, start_time in list(identities.items()):
             kernel_start_time = process_identity(pid)
-            require(kernel_start_time // 1_000_000 == start_time,
-                    "process identity changed during discovery")
+            if HOST == "macos":
+                matches = kernel_start_time // 1_000_000 == start_time
+            else:
+                matches = abs(kernel_start_time - start_time) < 10_000
+            require(matches, "process identity changed during discovery")
             identities[pid] = kernel_start_time
         after = _process_snapshot()
         require(all(after.get(pid) == records[pid] for pid in tree),
@@ -202,13 +217,21 @@ def validate_parent_chain(pid, root, parents, identities):
     require(pid != root, "renderer is not a browser descendant")
     seen = set()
     child = pid
+    strict_older = HOST in ("windows", "macos")
     while child != root:
         require(child not in seen and child in parents and child in identities,
                 "incomplete renderer ancestry")
         seen.add(child)
         parent = parents[child]
-        require(parent in identities and identities[parent] <= identities[child],
-                "parent process identity is newer than child")
+        require(
+            parent in identities
+            and (
+                identities[parent] < identities[child]
+                if strict_older
+                else identities[parent] <= identities[child]
+            ),
+            "parent process identity is newer than child",
+        )
         child = parent
 
 

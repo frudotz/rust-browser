@@ -110,10 +110,35 @@ class NegativeControlTests(unittest.TestCase):
                 probe.inspect_tree(SimpleNamespace(pid=1), Path("cefclient"), False)
 
     def test_windows_creation_date_is_normalized_to_filetime(self):
-        self.assertEqual(
-            probe._windows_filetime("20260102030405.000000+180"),
-            probe._windows_filetime("2026-01-02T00:04:05+00:00"),
-        )
+        expected = probe._windows_filetime("2026-01-02T00:04:05+00:00")
+        self.assertEqual(probe._windows_filetime("20260102030405.000000+180"), expected)
+        self.assertEqual(probe._windows_filetime(str(expected + 7)), expected + 7)
+
+    def test_windows_discovery_preserves_native_filetime_and_rejects_ambiguous_parent_order(self):
+        base = 134117858450000000
+        snapshot = {
+            1: (0, base, ["cefclient.exe"]),
+            2: (1, base, ["cefclient.exe", "--type=renderer"]),
+        }
+        with patch.object(probe, "HOST", "windows"), \
+             patch.object(probe, "_process_snapshot", side_effect=[snapshot, snapshot]), \
+             patch.object(probe, "process_identity", side_effect=lambda pid: base + (3 if pid == 1 else 7)):
+            _, identities, parents = probe.process_tree(1)
+            self.assertEqual(identities[1], base + 3)
+            self.assertEqual(identities[2], base + 7)
+            probe.validate_parent_chain(2, 1, parents, identities)
+            with self.assertRaisesRegex(probe.ProbeError, "newer than child"):
+                probe.validate_parent_chain(2, 1, parents, {1: base + 7, 2: base + 7})
+
+    def test_unrelated_linux_zombie_does_not_abort_discovery(self):
+        zombie_stat = b"999 (zombie) Z 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0"
+        live_stat = b"10 (cefclient) S 1 10 10 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 54321 0"
+        self.assertIsNone(probe._linux_stat_identity(zombie_stat))
+        self.assertEqual(probe._linux_stat_identity(live_stat), (1, 54321))
+        with patch.object(probe, "HOST", "linux"), \
+             patch.object(probe, "_process_snapshot", return_value={1: (0, 10, ["cefclient"])}):
+            with self.assertRaisesRegex(probe.ProbeError, "incomplete process tree"):
+                probe.process_tree(999)
 
     def test_linux_kernel_control_requires_an_observed_denial(self):
         data = {"scope": "KernelHarnessOnly", "sandbox_verified": True,

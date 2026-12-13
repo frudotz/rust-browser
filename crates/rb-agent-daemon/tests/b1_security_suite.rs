@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -36,6 +38,8 @@ use rb_governor::{SignalState, TabLiveProbe};
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -57,6 +61,8 @@ use serde_json::json;
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
@@ -75,6 +81,8 @@ fn worker_binary_path() -> PathBuf {
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
@@ -95,6 +103,8 @@ fn b1_unsupported_platform_parser_sandbox_fails_closed() {
     target_os = "macos",
     all(
         target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]

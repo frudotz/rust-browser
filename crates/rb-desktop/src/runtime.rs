@@ -331,12 +331,11 @@ impl DesktopBrowserRuntime {
     pub fn shutdown_cleanly(self) -> Result<(), DesktopRuntimeError> {
         let persist_res = self.persist_open_tabs();
         let cleanup_res = self.prepared_launch.cleanup();
-        // Preserve any persistence failure (leaving the unclean-exit marker intact on drop)
-        // after cleanup has already been attempted!
+        // Check BOTH persistence and cleanup BEFORE marking clean shutdown so either failure
+        // preserves dirty-exit crash semantics while always attempting extension cleanup (M6).
         persist_res?;
-        let shutdown_res = self.prepared_launch.mark_clean_shutdown(&self.profile);
         cleanup_res?;
-        shutdown_res?;
+        self.prepared_launch.mark_clean_shutdown(&self.profile)?;
         Ok(())
     }
 }

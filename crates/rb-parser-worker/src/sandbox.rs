@@ -114,12 +114,27 @@ pub const fn active_os_sandbox_name() -> Option<&'static str> {
     }
 }
 
-/// Mark every inherited file descriptor `>= 3` close-on-exec without closing Rust's internal
-/// `O_CLOEXEC` exec-error pipe prior to `execve`.
+/// Set `FD_CLOEXEC` on a single descriptor `>= 3`, failing closed on any error other than `EBADF`.
+#[cfg(unix)]
+unsafe fn set_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    if fd < 3 {
+        return Ok(());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EBADF) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Mark EVERY inherited file descriptor `>= 3` close-on-exec without closing Rust's internal
+/// `O_CLOEXEC` exec-error pipe prior to `execve`, failing closed if complete enumeration fails (M2).
 ///
-/// SAFETY: Intended to be invoked inside `CommandExt::pre_exec`. Uses only direct kernel syscalls
-/// (`close_range` on Linux 5.11+, falling back to `getrlimit` + `fcntl(F_SETFD, FD_CLOEXEC)`)
-/// with zero heap allocation and zero locks.
+/// SAFETY: Intended to be invoked inside `CommandExt::pre_exec`. Uses only direct OS syscalls
+/// (`close_range` or raw `/proc/self/fd` `getdents64` on Linux; `proc_pidinfo(PROC_PIDLISTFDS)`
+/// on macOS) + `fcntl(F_SETFD, FD_CLOEXEC)` with zero heap allocation and zero locks.
 #[cfg(unix)]
 unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
     #[cfg(all(
@@ -129,7 +144,7 @@ unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        // Generic Linux UAPI `SYS_close_range = 436` (x86_64 & aarch64), `CLOSE_RANGE_CLOEXEC = 1 << 2`.
+        // Primary path (Linux 5.11+): atomically marks ALL FDs 3..=u32::MAX as FD_CLOEXEC.
         const SYS_CLOSE_RANGE: libc::c_long = 436;
         const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
         let rc = unsafe {
@@ -148,26 +163,142 @@ unsafe fn mark_non_stdio_fds_cloexec() -> std::io::Result<()> {
         if raw != libc::ENOSYS && raw != libc::EINVAL {
             return Err(err);
         }
+
+        // Complete fallback path (older Linux < 5.11): enumerate `/proc/self/fd` via raw
+        // `open` + `SYS_getdents64` (zero heap allocation, covers arbitrary FD numbers).
+        let dir_fd = unsafe {
+            libc::open(
+                c"/proc/self/fd".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 8192];
+        let mut res = Ok(());
+        loop {
+            let nread = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd as libc::c_int,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            if nread < 0 {
+                res = Err(std::io::Error::last_os_error());
+                break;
+            }
+            if nread == 0 {
+                break;
+            }
+            let total = nread as usize;
+            let mut offset = 0usize;
+            while offset + 19 <= total {
+                // Linux `struct linux_dirent64`: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name[...]
+                let reclen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
+                if reclen < 19 || offset + reclen > total {
+                    res = Err(std::io::Error::other("corrupt getdents64 record"));
+                    break;
+                }
+                let name_slice = &buf[offset + 19..offset + reclen];
+                let name_end = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                let name = &name_slice[..name_end];
+                if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
+                    let mut parsed: i64 = 0;
+                    for &b in name {
+                        parsed = parsed.saturating_mul(10).saturating_add((b - b'0') as i64);
+                    }
+                    if parsed >= 3
+                        && parsed <= i32::MAX as i64
+                        && parsed as libc::c_int != dir_fd
+                        && let Err(e) = unsafe { set_fd_cloexec(parsed as libc::c_int) }
+                    {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                offset += reclen;
+            }
+            if res.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            libc::close(dir_fd);
+        }
+        res
     }
 
-    let mut rl = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let max_fd: libc::c_int = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
-        let cap: libc::rlim_t = 65536;
-        if rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur > cap {
-            cap as libc::c_int
-        } else {
-            rl.rlim_cur as libc::c_int
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_PIDLISTFDS: libc::c_int = 1;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ProcFdInfo {
+            proc_fd: i32,
+            proc_fdtype: u32,
         }
-    } else {
-        4096
-    };
-    for fd in 3..max_fd {
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        unsafe extern "C" {
+            fn proc_pidinfo(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                arg: u64,
+                buffer: *mut libc::c_void,
+                buffersize: libc::c_int,
+            ) -> libc::c_int;
+        }
+
+        let pid = unsafe { libc::getpid() };
+        let mut buf = [ProcFdInfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        }; 4096];
+        let buf_bytes = std::mem::size_of_val(&buf);
+        let actual = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDLISTFDS,
+                0,
+                buf.as_mut_ptr().cast(),
+                buf_bytes as libc::c_int,
+            )
+        };
+        if actual < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let actual_usize = actual as usize;
+        // Fail closed if the open FD list filled the buffer (truncation could miss FDs).
+        if actual_usize >= buf_bytes {
+            return Err(std::io::Error::other(
+                "open descriptor count exceeded pre_exec enumeration buffer",
+            ));
+        }
+        let count = actual_usize / std::mem::size_of::<ProcFdInfo>();
+        for entry in &buf[..count] {
+            unsafe { set_fd_cloexec(entry.proc_fd)? };
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    {
+        Err(std::io::Error::other(
+            "complete descriptor isolation unsupported on this target",
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -191,7 +322,7 @@ pub fn build_sandboxed_command(
         .arg(MACOS_SEATBELT_PROFILE)
         .arg(&canonical)
         .args(extra_args);
-    // SAFETY: `mark_non_stdio_fds_cloexec` uses only `getrlimit` + `fcntl(F_SETFD, FD_CLOEXEC)`.
+    // SAFETY: `mark_non_stdio_fds_cloexec` uses direct `proc_pidinfo(PROC_PIDLISTFDS)` + `fcntl(F_SETFD, FD_CLOEXEC)`.
     unsafe {
         cmd.pre_exec(|| mark_non_stdio_fds_cloexec());
     }
@@ -580,14 +711,34 @@ mod linux_sandbox {
     }
 }
 
-/// Shared bounded subprocess runner with spawn-only mutex scope, wall-clock deadline,
+/// Shared bounded subprocess runner with spawn-only mutex scope, unified wall-clock deadline
+/// governing BOTH child execution AND pipe I/O completion (zero unbounded thread joins),
 /// capped stdout collection, and kill-and-reap `ChildGuard` on every exit path (M3).
+#[cfg(unix)]
 pub fn run_sandboxed_command_bounded(
     mut cmd: Command,
     stdin_payload: Option<Vec<u8>>,
     timeout: Duration,
     max_stdout_bytes: u64,
 ) -> Result<Vec<u8>, SandboxError> {
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+
+    let set_nonblocking = |fd: libc::c_int| -> Result<(), SandboxError> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(SandboxError::Launch(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(SandboxError::Launch(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(())
+    };
+
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -605,21 +756,214 @@ pub fn run_sandboxed_command_bounded(
     };
     let mut guard = ChildGuard::new(child);
 
-    let writer = stdin_payload.map(|payload| {
+    let mut stdin_state = match stdin_payload {
+        Some(payload) => {
+            let stdin = guard.as_mut().stdin.take().expect("piped stdin");
+            set_nonblocking(stdin.as_raw_fd())?;
+            if payload.is_empty() {
+                drop(stdin);
+                None
+            } else {
+                Some((stdin, payload, 0usize))
+            }
+        }
+        None => None,
+    };
+    let mut stdout_opt = Some(guard.as_mut().stdout.take().expect("piped stdout"));
+    set_nonblocking(stdout_opt.as_ref().unwrap().as_raw_fd())?;
+
+    let deadline = Instant::now() + timeout;
+    let mut stdout_bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut exit_status = None;
+
+    while stdout_opt.is_some() || stdin_state.is_some() || exit_status.is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            drop(stdin_state);
+            drop(stdout_opt);
+            drop(guard);
+            return Err(SandboxError::Timeout(timeout));
+        }
+
+        if exit_status.is_none() {
+            match guard.as_mut().try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    // Once the child has exited, never keep feeding stdin.
+                    stdin_state = None;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(SandboxError::Launch(e.to_string())),
+            }
+        }
+
+        let mut pollfds = [
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut nfds: libc::nfds_t = 0;
+        let stdout_idx = if let Some(ref out) = stdout_opt {
+            let idx = nfds as usize;
+            pollfds[idx] = libc::pollfd {
+                fd: out.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let stdin_idx = if let Some((ref inp, _, _)) = stdin_state {
+            let idx = nfds as usize;
+            pollfds[idx] = libc::pollfd {
+                fd: inp.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(20) as libc::c_int;
+
+        if nfds > 0 {
+            let prc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, remaining_ms.max(1)) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(SandboxError::Launch(err.to_string()));
+                }
+            }
+
+            if let (Some(idx), Some((mut inp, payload, mut written))) =
+                (stdin_idx, stdin_state.take())
+            {
+                let rev = pollfds[idx].revents;
+                if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    // Child closed stdin early; drop pipe cleanly.
+                } else if (rev & libc::POLLOUT) != 0 {
+                    match inp.write(&payload[written..]) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            written += n;
+                            if written < payload.len() {
+                                stdin_state = Some((inp, payload, written));
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            stdin_state = Some((inp, payload, written));
+                        }
+                        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(SandboxError::Launch(e.to_string())),
+                    }
+                } else {
+                    stdin_state = Some((inp, payload, written));
+                }
+            }
+
+            if let (Some(idx), Some(ref mut out)) = (stdout_idx, stdout_opt.as_mut()) {
+                let rev = pollfds[idx].revents;
+                if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    loop {
+                        match out.read(&mut chunk) {
+                            Ok(0) => {
+                                stdout_opt = None;
+                                break;
+                            }
+                            Ok(n) => {
+                                stdout_bytes.extend_from_slice(&chunk[..n]);
+                                if (stdout_bytes.len() as u64) > max_stdout_bytes {
+                                    drop(stdin_state);
+                                    drop(stdout_opt);
+                                    drop(guard);
+                                    return Err(SandboxError::OutputLimitExceeded);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(SandboxError::Launch(e.to_string())),
+                        }
+                    }
+                }
+            }
+        } else if exit_status.is_none() {
+            thread::sleep(Duration::from_millis(remaining_ms.clamp(1, 10) as u64));
+        }
+    }
+
+    // Child was already reaped by `try_wait`; disarm guard with `wait()` to satisfy lint.
+    let _ = guard.take().wait();
+    let status = exit_status.expect("loop exits only once exit_status is Some");
+    if !status.success() {
+        return Err(SandboxError::WorkerFailed {
+            code: status.code(),
+        });
+    }
+    Ok(stdout_bytes)
+}
+
+/// Non-Unix fallback bounded subprocess runner (unreachable via fail-closed `build_sandboxed_command`,
+/// kept bounded by the same single wall-clock deadline via `mpsc::recv_timeout`).
+#[cfg(not(unix))]
+pub fn run_sandboxed_command_bounded(
+    mut cmd: Command,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+) -> Result<Vec<u8>, SandboxError> {
+    use std::sync::mpsc;
+
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+
+    let child = {
+        let _spawn_guard = rb_core::acquire_spawn_fd_lock();
+        cmd.spawn()
+            .map_err(|e| SandboxError::Launch(e.to_string()))?
+    };
+    let mut guard = ChildGuard::new(child);
+
+    if let Some(payload) = stdin_payload {
         let mut stdin = guard.as_mut().stdin.take().expect("piped stdin");
         thread::spawn(move || {
             let _ = stdin.write_all(&payload);
             let _ = stdin.flush();
-        })
-    });
+        });
+    }
     let mut stdout = guard.as_mut().stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout
             .by_ref()
             .take(max_stdout_bytes + 1)
-            .read_to_end(&mut buf);
-        res.map(|_| buf)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = tx.send(res);
     });
 
     let deadline = Instant::now() + timeout;
@@ -628,12 +972,7 @@ pub fn run_sandboxed_command_bounded(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    // Drop kills and reaps child cleanly.
                     drop(guard);
-                    if let Some(w) = writer {
-                        let _ = w.join();
-                    }
-                    let _ = reader.join();
                     return Err(SandboxError::Timeout(timeout));
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -642,14 +981,11 @@ pub fn run_sandboxed_command_bounded(
         }
     };
     let _ = guard.take().wait();
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    let stdout_bytes = reader
-        .join()
-        .map_err(|_| SandboxError::Launch("reader thread panicked".into()))?
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = rx
+        .recv_timeout(remaining)
+        .map_err(|_| SandboxError::Timeout(timeout))?
         .map_err(|e| SandboxError::Launch(e.to_string()))?;
-
     if (stdout_bytes.len() as u64) > max_stdout_bytes {
         return Err(SandboxError::OutputLimitExceeded);
     }
@@ -690,4 +1026,25 @@ pub fn run_sandboxed_parse(
     let stdout_bytes =
         run_sandboxed_command_bounded(cmd, Some(payload), DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES)?;
     serde_json::from_slice(&stdout_bytes).map_err(|e| SandboxError::InvalidOutput(e.to_string()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_runner_enforces_wall_clock_deadline_when_descendant_holds_stdout_open() {
+        // Parent exits immediately while a background descendant keeps stdout open for 5s;
+        // bounded runner MUST return Timeout well under 1s instead of hanging on pipe EOF (M3)!
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("(sleep 5) & exit 0");
+        let start = Instant::now();
+        let res = run_sandboxed_command_bounded(cmd, None, Duration::from_millis(150), 1024);
+        let elapsed = start.elapsed();
+        assert!(matches!(res, Err(SandboxError::Timeout(_))));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded runner took too long ({elapsed:?}); pipe EOF hung past deadline"
+        );
+    }
 }

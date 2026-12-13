@@ -346,6 +346,7 @@ mod tests {
     use rb_core::profile::ProfileManager;
     use rb_extensions::ExtensionRuntimeMode;
     use rb_extensions::manifest::ManifestPolicy;
+    use rb_extensions::registry::InstallState;
     use rb_storage::vault::{EphemeralMemoryKeyProvider, OriginKey, StoredSecret};
     use std::fs;
 
@@ -401,8 +402,16 @@ mod tests {
                 r#"{"manifest_version":3,"name":"RtExt","version":"1.0.0","permissions":["declarativeNetRequest"]}"#,
             )
             .unwrap();
-            rt1.extensions_mut()
+            let staged = rt1
+                .extensions_mut()
                 .install("rt-ext", &ext_src, &ManifestPolicy::default())
+                .unwrap();
+            let digest = match staged.state {
+                InstallState::QuarantinedPendingHumanApproval(q) => q.staged_digest.clone(),
+                other => panic!("expected initial install quarantine, got {other:?}"),
+            };
+            rt1.extensions_mut()
+                .approve_quarantined_update("rt-ext", &digest)
                 .unwrap();
         }
         #[cfg(not(unix))]

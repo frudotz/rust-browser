@@ -3,8 +3,11 @@
 #include "../../poc/stage-d-chrome-style/gpui_cef_common.h"
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include <vector>
+#include <cstdio>
 
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
 extern "C" int rb_allowed(const char* url);
@@ -19,6 +22,7 @@ struct Tab {
   cef_browser_t* browser = nullptr;
 };
 std::map<uint64_t, Tab> tabs;
+std::map<int, cef_browser_t*> unassigned_browsers;
 uint64_t creating = 0;
 cef_client_t client;
 cef_display_handler_t display;
@@ -47,7 +51,16 @@ void defer_terminate(id self, SEL selector, id sender) {
 }
 std::string staging, username, password;
 int proxy_port;
-std::map<unsigned, std::string> filenames;
+struct ActiveDownload {
+  uint64_t tab = 0;
+  std::string name, path, source;
+  cef_download_item_callback_t* callback = nullptr;
+  int64_t received = 0;
+};
+std::map<unsigned, ActiveDownload> active_downloads;
+int64_t staged_bytes = 0;
+constexpr int64_t kDownloadLimit = 64LL * 1024 * 1024;
+constexpr int64_t kSessionStagingLimit = 256LL * 1024 * 1024;
 
 template<class T> void release(T* obj) {
   if (obj) {
@@ -67,6 +80,23 @@ std::string take(cef_string_userfree_t str) {
   auto copy = utf8(str);
   if (str) cef_string_userfree_free(str);
   return copy;
+}
+void cancel_tab_downloads(uint64_t tab) {
+  std::vector<unsigned> ids;
+  for (const auto& [id, download] : active_downloads)
+    if (download.tab == tab) ids.push_back(id);
+  for (auto id : ids) {
+    auto it = active_downloads.find(id);
+    if (it == active_downloads.end()) continue;
+    auto download = it->second;
+    active_downloads.erase(it);
+    staged_bytes -= download.received;
+    std::remove(download.path.c_str());
+    if (download.callback) {
+      download.callback->cancel(download.callback);
+      release(download.callback);
+    }
+  }
 }
 struct Text {
   cef_string_t value{};
@@ -88,18 +118,32 @@ void init_handlers() {
   // each ref-counted callback argument. Retain the creation refs until close.
   init_base(&life.base, sizeof(life));
   life.on_after_created = [](auto*, cef_browser_t* b) {
-    if (creating && !tabs.at(creating).browser) tabs.at(creating).browser = b;
-    else release(b);
+    auto tab = tabs.find(creating);
+    if (creating && tab != tabs.end() && !tab->second.browser) {
+      tab->second.browser = b;
+    } else {
+      int browser_id = b->get_identifier(b);
+      unassigned_browsers[browser_id] = b;
+      auto* host = b->get_host(b);
+      if (host) { host->close_browser(host, 1); release(host); }
+    }
   };
   life.on_before_close = [](auto*, cef_browser_t* b) {
     auto id = lookup(b);
     if (id) {
+      cancel_tab_downloads(id);
       auto t = tabs.at(id);
       tabs.erase(id);
       release(t.browser);
       release(t.window);
       release(t.view);
       rb_event(id, 3, "", 0);
+    } else {
+      auto it = unassigned_browsers.find(b->get_identifier(b));
+      if (it != unassigned_browsers.end()) {
+        release(it->second);
+        unassigned_browsers.erase(it);
+      }
     }
     release(b);
   };
@@ -110,7 +154,16 @@ void init_handlers() {
   };
   init_base(&display.base, sizeof(display));
   display.on_address_change = [](auto*, cef_browser_t* b, cef_frame_t* f, const cef_string_t* url) {
-    if (f && f->is_main(f)) rb_event(lookup(b), 0, utf8(url).c_str(), 0);
+    if (f && f->is_main(f)) {
+      auto address = utf8(url);
+      if (!rb_allowed(address.c_str())) {
+        rb_event(lookup(b), 5, "", 0);
+        Text blank("about:blank");
+        f->load_url(f, &blank.value);
+      } else {
+        rb_event(lookup(b), 0, address.c_str(), 0);
+      }
+    }
     release(f); release(b);
   };
   display.on_title_change = [](auto*, cef_browser_t* b, const cef_string_t* title) {
@@ -144,11 +197,15 @@ void init_handlers() {
   };
   downloads.on_before_download = [](auto*, cef_browser_t* b, cef_download_item_t* item,
       const cef_string_t* name, cef_before_download_callback_t* cb) {
-    auto id = item->get_id(item);
-    if (lookup(b) && rb_allowed(take(item->get_url(item)).c_str())) {
-      filenames[id] = utf8(name);
-      Text path(staging + "/" + std::to_string(id));
-      cb->cont(cb, &path.value, 0);
+    auto download_id = item->get_id(item);
+    auto owner_tab = lookup(b);
+    auto source = take(item->get_url(item));
+    if (owner_tab && rb_allowed(source.c_str())) {
+      auto path = staging + "/" + std::to_string(download_id);
+      active_downloads[download_id] =
+          ActiveDownload{owner_tab, utf8(name), path, source, nullptr, 0};
+      Text target(path);
+      cb->cont(cb, &target.value, 0);
     }
     release(cb); release(item); release(b);
     return 1;
@@ -156,11 +213,36 @@ void init_handlers() {
   downloads.on_download_updated = [](auto*, cef_browser_t* b, cef_download_item_t* item,
       cef_download_item_callback_t* cb) {
     auto id = item->get_id(item);
-    if (item->get_received_bytes(item) > 64 * 1024 * 1024) cb->cancel(cb);
-    if (item->is_complete(item) && filenames.count(id)) {
-      rb_download(lookup(b), id, filenames.at(id).c_str(), take(item->get_url(item)).c_str());
+    auto it = active_downloads.find(id);
+    if (it != active_downloads.end()) {
+      auto& download = it->second;
+      auto received = std::max<int64_t>(0, item->get_received_bytes(item));
+      auto next_total = staged_bytes - download.received + received;
+      if (received > kDownloadLimit || next_total > kSessionStagingLimit) {
+        auto cancelled = download;
+        active_downloads.erase(it);
+        staged_bytes -= cancelled.received;
+        std::remove(cancelled.path.c_str());
+        cb->cancel(cb);
+        if (cancelled.callback) release(cancelled.callback);
+      } else {
+        if (!download.callback) {
+          cb->base.add_ref(&cb->base);
+          download.callback = cb;
+        }
+        staged_bytes = next_total;
+        download.received = received;
+        if (item->is_complete(item)) {
+          rb_download(download.tab, id, download.name.c_str(), download.source.c_str());
+        }
+        if (!item->is_in_progress(item)) {
+          if (!item->is_complete(item)) std::remove(download.path.c_str());
+          staged_bytes -= download.received;
+          if (download.callback) release(download.callback);
+          active_downloads.erase(it);
+        }
+      }
     }
-    if (!item->is_in_progress(item)) filenames.erase(id);
     release(cb); release(item); release(b);
   };
   init_base(&client.base, sizeof(client));
@@ -171,7 +253,7 @@ void init_handlers() {
   client.get_download_handler = [](auto*) { return &downloads; };
   init_base(&views.base.base, sizeof(views));
   views.get_browser_runtime_style = [](auto*) { return CEF_RUNTIME_STYLE_CHROME; };
-  views.get_chrome_toolbar_type = [](auto*, cef_browser_view_t* view) { release(view); return CEF_CTT_NORMAL; };
+  views.get_chrome_toolbar_type = [](auto*, cef_browser_view_t* view) { release(view); return CEF_CTT_NONE; };
   init_base(&windows.base.base.base, sizeof(windows));
   windows.get_window_runtime_style = [](auto*) { return CEF_RUNTIME_STYLE_CHROME; };
   windows.get_initial_bounds = [](auto*, cef_window_t* w) {
@@ -228,10 +310,26 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     creating = id;
     auto& t = tabs[id];
     t.view = cef_browser_view_create(&client, &address.value, &settings, nullptr, nullptr, &views);
-    if (t.view) release(cef_window_create_top_level(&windows));
-    creating = 0;
-    if (!t.window || !t.browser || t.view->get_runtime_style(t.view) != CEF_RUNTIME_STYLE_CHROME)
+    if (!t.view) {
+      tabs.erase(id);
+      creating = 0;
       return 0;
+    }
+    auto* created_window = cef_window_create_top_level(&windows);
+    release(created_window);
+    creating = 0;
+    if (!t.window || !t.browser || t.view->get_runtime_style(t.view) != CEF_RUNTIME_STYLE_CHROME) {
+      if (t.window) t.window->close(t.window);
+      if (t.browser) {
+        auto* host = t.browser->get_host(t.browser);
+        if (host) { host->close_browser(host, 1); release(host); }
+      }
+      release(t.browser);
+      release(t.window);
+      release(t.view);
+      tabs.erase(id);
+      return 0;
+    }
     op = 2;
   }
   if (!tabs.count(id)) return 0;
@@ -268,6 +366,10 @@ extern "C" int rb_shutdown() {
   timer = nil;
   std::vector<uint64_t> ids;
   for (auto& [id,t] : tabs) ids.push_back(id);
+  for (auto& [browser_id,browser] : unassigned_browsers) {
+    auto* host = browser->get_host(browser);
+    if (host) { host->close_browser(host, 1); release(host); }
+  }
   for (auto id : ids) {
     auto* b = tabs.at(id).browser;
     if (!b) return 0;
@@ -275,11 +377,11 @@ extern "C" int rb_shutdown() {
     host->close_browser(host, 1);
     release(host);
   }
-  for (int i = 0; !tabs.empty() && i < 200; ++i) {
+  for (int i = 0; (!tabs.empty() || !unassigned_browsers.empty()) && i < 200; ++i) {
     cef_do_message_loop_work();
     usleep(1000);
   }
-  if (!tabs.empty()) return 0;
+  if (!tabs.empty() || !unassigned_browsers.empty()) return 0;
   cef_shutdown();
   stopped = true;
   return 1;

@@ -15,6 +15,22 @@ use std::{
 
 type Shell = Controller<MockEngineAdapter>;
 
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeSmokeCompletion {
+    LoopbackFixture,
+    CleanShutdown,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub(crate) fn native_smoke_after_tab_close(kind: ProfileKind) -> NativeSmokeCompletion {
+    if kind == ProfileKind::Ephemeral {
+        NativeSmokeCompletion::CleanShutdown
+    } else {
+        NativeSmokeCompletion::LoopbackFixture
+    }
+}
+
 pub fn smoke(root: &Path, kind: ProfileKind, safe: bool) -> Result<()> {
     // Never approve test content or simulate crashes in an existing user's profile.
     std::fs::create_dir_all(root)?;
@@ -178,4 +194,15 @@ pub fn repl(root: &Path, mut kind: ProfileKind, safe: bool) -> Result<()> {
         status(&app);
     }
     app.shutdown()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_native_smoke_transitions_from_tab_close_to_clean_shutdown() {
+        let stage = native_smoke_after_tab_close(ProfileKind::Ephemeral);
+        assert_eq!(stage, NativeSmokeCompletion::CleanShutdown);
+    }
 }

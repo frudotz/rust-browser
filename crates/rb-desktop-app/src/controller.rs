@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::cef_host::{BrowserEngineAdapter, Command, Event};
 use crate::downloads::DownloadManager;
+use crate::ephemeral::EphemeralSessionDir;
 use crate::ui_state::{BLANK, ExtensionRow, normalize_address};
 use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_desktop::launch::{
@@ -19,7 +20,7 @@ enum Session {
     Ephemeral {
         launch: Box<PreparedCefLaunch>,
         shell: Box<CompanionShellState>,
-        dir: tempfile::TempDir,
+        dir: EphemeralSessionDir,
     },
 }
 
@@ -67,7 +68,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 )?))
             }
             ProfileKind::Ephemeral => {
-                let dir = tempfile::Builder::new().prefix("rb-private-").tempdir()?;
+                let dir = EphemeralSessionDir::create(root)?;
                 let profile = ProfileManager::new(dir.path())?.open_or_create(kind, "desktop")?;
                 let proxy = BoundEnforcementProxy::from_live_proxy(Arc::new(
                     LocalEnforcementProxy::start(ProxyConfig::default(), ContentFilter::empty())?,
@@ -276,6 +277,16 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             match event {
                 Event::Closed => self.remove(id)?,
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
+                Event::InvalidNavigation => {
+                    tab.url = BLANK.into();
+                    tab.title.clear();
+                    tab.is_loading = false;
+                    tab.can_go_back = false;
+                    tab.can_go_forward = false;
+                    self.notice = Some(crate::ui_state::BLOCKED.into());
+                    self.engine.send(id, Command::Navigate(BLANK))?;
+                    persist = true;
+                }
                 Event::QueueOverflow => {
                     self.notice =
                         Some("CEF event queue overflow; browser state may be stale".into())
@@ -300,8 +311,14 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 }
                 Event::Address(url) => {
                     let Ok(address) = normalize_address(&url) else {
-                        self.engine.send(id, Command::Stop)?;
+                        tab.url = BLANK.into();
+                        tab.title.clear();
+                        tab.is_loading = false;
+                        tab.can_go_back = false;
+                        tab.can_go_forward = false;
                         self.notice = Some(crate::ui_state::BLOCKED.into());
+                        self.engine.send(id, Command::Navigate(BLANK))?;
+                        persist = true;
                         continue;
                     };
                     tab.url = address.clone();
@@ -382,5 +399,59 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cef_host::{Command, Event};
+    use std::{collections::VecDeque, io};
+
+    #[derive(Default)]
+    struct ScriptedEngine(VecDeque<(u64, Event)>);
+
+    impl BrowserEngineAdapter for ScriptedEngine {
+        fn start(&mut self, _: &PreparedCefLaunch) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
+            if let Command::Open(url) | Command::Navigate(url) = command {
+                self.0.push_back((tab, Event::Address(url.into())));
+            }
+            Ok(())
+        }
+
+        fn drain(&mut self) -> Vec<(u64, Event)> {
+            self.0.drain(..).collect()
+        }
+
+        fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejected_committed_address_clears_displayed_url_and_resets_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        app.navigate("https://example.com/previous").unwrap();
+        let id = app.active().id;
+        app.engine
+            .0
+            .push_back((id, Event::Address("javascript:alert(1)".into())));
+
+        app.poll().unwrap();
+
+        assert_eq!(app.active().url, BLANK);
+        assert_eq!(app.notice.as_deref(), Some(crate::ui_state::BLOCKED));
+        app.shutdown().unwrap();
     }
 }

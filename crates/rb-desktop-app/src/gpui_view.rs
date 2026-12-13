@@ -4,6 +4,7 @@ use crate::{
     Result,
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
+    driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
     ui_state::BLANK,
 };
 use gpui::{
@@ -321,8 +322,10 @@ impl Render for Companion {
                     e.requested.host_permissions, e.requested.optional_host_permissions
                 ))
                 .child(format!(
-                    "Scripts {:?}  External {:?}",
-                    e.requested.content_scripts, e.requested.externally_connectable
+                    "Scripts {}  External {:?}",
+                    serde_json::to_string(&e.requested.content_scripts)
+                        .expect("content-script serialization is infallible"),
+                    e.requested.externally_connectable
                 ));
             if e.status == "quarantined" {
                 page = page
@@ -484,6 +487,13 @@ fn native_smoke(cx: &mut Context<Companion>) {
                         }
                         1 => app.close(app.active().id).unwrap(),
                         2 if app.shell().tabs().len() != 1 => return false,
+                        2 if native_smoke_after_tab_close(app.launch().plan.profile_kind)
+                            == NativeSmokeCompletion::CleanShutdown =>
+                        {
+                            println!("RB_NATIVE_TABS_OK");
+                            cx.quit();
+                            return true;
+                        }
                         2 if port.is_some()
                             && app.launch().plan.profile_kind == ProfileKind::Human =>
                         {

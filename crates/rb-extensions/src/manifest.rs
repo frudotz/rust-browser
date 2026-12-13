@@ -40,8 +40,27 @@ pub enum ManifestError {
     SpecialFileForbidden(String),
     #[error("invalid or non-UTF-8 entry name `{0}`")]
     InvalidEntryName(String),
+    #[error("unmodeled content_scripts field `{0}`")]
+    UnknownContentScriptField(String),
     #[error("extension directory exceeds safety limits ({0})")]
     QuotaExceeded(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContentScriptWorld {
+    #[default]
+    Isolated,
+    Main,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentScriptRunAt {
+    DocumentStart,
+    DocumentEnd,
+    #[default]
+    DocumentIdle,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +69,36 @@ pub struct ContentScriptEntry {
     pub matches: Vec<String>,
     #[serde(default)]
     pub exclude_matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_frames: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub match_about_blank: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub match_origin_as_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_isolated")]
+    pub world: ContentScriptWorld,
+    #[serde(default, skip_serializing_if = "is_document_idle")]
+    pub run_at: ContentScriptRunAt,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub js: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub css: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn is_isolated(value: &ContentScriptWorld) -> bool {
+    *value == ContentScriptWorld::Isolated
+}
+
+fn is_document_idle(value: &ContentScriptRunAt) -> bool {
+    *value == ContentScriptRunAt::DocumentIdle
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +138,13 @@ pub struct ExtensionManifest {
 pub struct NormalizedContentScript {
     pub matches: BTreeSet<String>,
     pub exclude_matches: BTreeSet<String>,
+    pub include_globs: BTreeSet<String>,
+    pub exclude_globs: BTreeSet<String>,
+    pub all_frames: bool,
+    pub match_about_blank: bool,
+    pub match_origin_as_fallback: bool,
+    pub world: ContentScriptWorld,
+    pub run_at: ContentScriptRunAt,
 }
 
 /// Independently normalized host/match-pattern & identity sets per MV3 category (C1, M6).
@@ -133,6 +189,13 @@ impl ExtensionManifest {
             content_scripts.push(NormalizedContentScript {
                 matches: m_set,
                 exclude_matches: ex_set,
+                include_globs: cs.include_globs.iter().cloned().collect(),
+                exclude_globs: cs.exclude_globs.iter().cloned().collect(),
+                all_frames: cs.all_frames,
+                match_about_blank: cs.match_about_blank,
+                match_origin_as_fallback: cs.match_origin_as_fallback,
+                world: cs.world,
+                run_at: cs.run_at,
             });
         }
         let mut externally_connectable_matches = BTreeSet::new();
@@ -251,7 +314,7 @@ pub fn is_sensitive_api_permission(perm: &str) -> bool {
 }
 
 /// Per-category permission expansion diff (C1, M6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDiff {
     pub added_permissions: BTreeSet<String>,
     pub added_optional_permissions: BTreeSet<String>,
@@ -263,6 +326,8 @@ pub struct PermissionDiff {
     pub added_externally_connectable_matches: BTreeSet<String>,
     #[serde(default)]
     pub added_externally_connectable_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub content_script_scope_changes: BTreeSet<String>,
 }
 
 impl PermissionDiff {
@@ -293,6 +358,7 @@ impl PermissionDiff {
         }
         let mut added_content_script_matches = BTreeSet::new();
         let mut removed_content_script_exclude_matches = BTreeSet::new();
+        let mut content_script_scope_changes = BTreeSet::new();
         for new_cs in &new_c.content_scripts {
             // Scoped per `new_cs` and storing only `old_idx` so auxiliary memory is strictly O(|old|).
             let mut reported_old_indices: BTreeSet<usize> = BTreeSet::new();
@@ -316,6 +382,52 @@ impl PermissionDiff {
                                 removed_content_script_exclude_matches.insert(dropped.clone());
                             }
                         }
+                    }
+                }
+                for &old_idx in old_indices {
+                    let old_scope = &old_c.content_scripts[old_idx];
+                    if old_scope.all_frames != new_cs.all_frames {
+                        content_script_scope_changes.insert(format!(
+                            "all_frames: {} -> {}",
+                            old_scope.all_frames, new_cs.all_frames
+                        ));
+                    }
+                    if old_scope.match_about_blank != new_cs.match_about_blank {
+                        content_script_scope_changes.insert(format!(
+                            "match_about_blank: {} -> {}",
+                            old_scope.match_about_blank, new_cs.match_about_blank
+                        ));
+                    }
+                    if old_scope.match_origin_as_fallback != new_cs.match_origin_as_fallback {
+                        content_script_scope_changes.insert(format!(
+                            "match_origin_as_fallback: {} -> {}",
+                            old_scope.match_origin_as_fallback, new_cs.match_origin_as_fallback
+                        ));
+                    }
+                    if old_scope.world != new_cs.world {
+                        content_script_scope_changes.insert(format!(
+                            "world: {} -> {}",
+                            world_label(old_scope.world),
+                            world_label(new_cs.world)
+                        ));
+                    }
+                    if old_scope.run_at != new_cs.run_at {
+                        content_script_scope_changes.insert(format!(
+                            "run_at: {:?} -> {:?}",
+                            old_scope.run_at, new_cs.run_at
+                        ));
+                    }
+                    if old_scope.include_globs != new_cs.include_globs {
+                        content_script_scope_changes.insert(format!(
+                            "include_globs: {:?} -> {:?}",
+                            old_scope.include_globs, new_cs.include_globs
+                        ));
+                    }
+                    if old_scope.exclude_globs != new_cs.exclude_globs {
+                        content_script_scope_changes.insert(format!(
+                            "exclude_globs: {:?} -> {:?}",
+                            old_scope.exclude_globs, new_cs.exclude_globs
+                        ));
                     }
                 }
             }
@@ -366,6 +478,7 @@ impl PermissionDiff {
                 .cloned()
                 .collect(),
             added_externally_connectable_ids,
+            content_script_scope_changes,
         })
     }
 
@@ -377,6 +490,7 @@ impl PermissionDiff {
             || !self.added_optional_host_permissions.is_empty()
             || !self.added_content_script_matches.is_empty()
             || !self.removed_content_script_exclude_matches.is_empty()
+            || !self.content_script_scope_changes.is_empty()
             || !self.added_externally_connectable_matches.is_empty()
             || !self.added_externally_connectable_ids.is_empty()
             || self
@@ -387,6 +501,13 @@ impl PermissionDiff {
                 .added_optional_permissions
                 .iter()
                 .any(|p| is_sensitive_api_permission(p))
+    }
+}
+
+fn world_label(world: ContentScriptWorld) -> &'static str {
+    match world {
+        ContentScriptWorld::Isolated => "ISOLATED",
+        ContentScriptWorld::Main => "MAIN",
     }
 }
 
@@ -855,9 +976,45 @@ pub fn parse_and_validate_manifest(
             "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes"
         )));
     }
+    reject_unknown_content_script_fields(&buf)?;
     let manifest: ExtensionManifest = serde_json::from_slice(&buf)?;
     validate_manifest(&manifest, policy)?;
     Ok(manifest)
+}
+
+fn reject_unknown_content_script_fields(bytes: &[u8]) -> Result<(), ManifestError> {
+    const MODELED_FIELDS: &[&str] = &[
+        "matches",
+        "exclude_matches",
+        "include_globs",
+        "exclude_globs",
+        "all_frames",
+        "match_about_blank",
+        "match_origin_as_fallback",
+        "world",
+        "run_at",
+        "js",
+        "css",
+    ];
+    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
+    let Some(entries) = manifest
+        .get("content_scripts")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(fields) = entry.as_object() else {
+            continue;
+        };
+        if let Some(field) = fields
+            .keys()
+            .find(|field| !MODELED_FIELDS.contains(&field.as_str()))
+        {
+            return Err(ManifestError::UnknownContentScriptField(field.clone()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1352,6 +1509,7 @@ mod tests {
             content_scripts: vec![ContentScriptEntry {
                 matches: vec!["https://example.com/*".into()],
                 exclude_matches: vec!["https://example.com/admin/*".into()],
+                ..Default::default()
             }],
             externally_connectable: Some(ExternallyConnectable {
                 matches: vec![],
@@ -1375,10 +1533,12 @@ mod tests {
                 ContentScriptEntry {
                     matches: vec!["https://example.com/*".into()],
                     exclude_matches: vec!["https://example.com/admin/*".into()],
+                    ..Default::default()
                 },
                 ContentScriptEntry {
                     matches: vec!["https://other.example/*".into()],
                     exclude_matches: vec!["https://example.com/admin/*".into()],
+                    ..Default::default()
                 },
             ],
             ..added_cs.clone()
@@ -1389,10 +1549,12 @@ mod tests {
                 ContentScriptEntry {
                     matches: vec!["https://example.com/*".into()],
                     exclude_matches: vec![],
+                    ..Default::default()
                 },
                 ContentScriptEntry {
                     matches: vec!["https://other.example/*".into()],
                     exclude_matches: vec!["https://example.com/admin/*".into()],
+                    ..Default::default()
                 },
             ],
             ..two_scripts.clone()
@@ -1442,6 +1604,62 @@ mod tests {
                 .unwrap()
                 .requires_human_reapproval()
         );
+    }
+
+    #[test]
+    fn content_script_scope_escalations_are_reported_and_unknown_fields_rejected() {
+        let old = ExtensionManifest {
+            manifest_version: 3,
+            name: "Ext".into(),
+            version: "1".into(),
+            key: None,
+            permissions: vec![],
+            optional_permissions: vec![],
+            host_permissions: vec![],
+            optional_host_permissions: vec![],
+            content_scripts: vec![ContentScriptEntry {
+                matches: vec!["https://example.com/*".into()],
+                exclude_globs: vec!["*admin*".into()],
+                ..Default::default()
+            }],
+            externally_connectable: Some(ExternallyConnectable::default()),
+        };
+        let escalated = ExtensionManifest {
+            version: "2".into(),
+            content_scripts: vec![ContentScriptEntry {
+                matches: vec!["https://example.com/*".into()],
+                all_frames: true,
+                world: ContentScriptWorld::Main,
+                exclude_globs: vec![],
+                ..Default::default()
+            }],
+            ..old.clone()
+        };
+        let diff = PermissionDiff::between(&old, &escalated).unwrap();
+        assert!(diff.requires_human_reapproval());
+        assert!(
+            diff.content_script_scope_changes
+                .contains("all_frames: false -> true")
+        );
+        assert!(
+            diff.content_script_scope_changes
+                .contains("world: ISOLATED -> MAIN")
+        );
+        assert!(
+            diff.content_script_scope_changes
+                .contains("exclude_globs: {\"*admin*\"} -> {}")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ext","version":"1","content_scripts":[{"matches":["https://example.com/*"],"future_scope_flag":true}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_and_validate_manifest(tmp.path(), &ManifestPolicy::default()),
+            Err(ManifestError::UnknownContentScriptField(field)) if field == "future_scope_flag"
+        ));
     }
 
     #[cfg(unix)]

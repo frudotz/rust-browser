@@ -25,6 +25,7 @@ rb-extensions.workspace = true
 rb-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"], optional = true }

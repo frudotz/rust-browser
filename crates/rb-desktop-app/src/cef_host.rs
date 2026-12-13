@@ -25,6 +25,7 @@ pub enum Event {
     },
     Closed,
     Blocked,
+    InvalidNavigation,
     QueueOverflow,
     Download {
         name: String,
@@ -47,11 +48,44 @@ const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
 fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
-    if events.len() >= MAX_PENDING_EVENTS - 1 {
-        return false;
+    let update_kind = |event: &Event| match event {
+        Event::Address(_) => Some(0),
+        Event::Title(_) => Some(1),
+        Event::Loading { .. } => Some(2),
+        _ => None,
+    };
+    let mut overflowed = false;
+    if let Some(kind) = update_kind(&event) {
+        if let Some(index) = events
+            .iter()
+            .position(|(id, queued)| *id == tab && update_kind(queued) == Some(kind))
+        {
+            events.remove(index);
+            overflowed = true;
+        }
+        if events.len() >= MAX_PENDING_EVENTS - 1 {
+            if let Some(index) = events
+                .iter()
+                .position(|(_, queued)| update_kind(queued).is_some())
+            {
+                events.remove(index);
+                overflowed = true;
+            } else {
+                return false;
+            }
+        }
+    } else if events.len() >= MAX_PENDING_EVENTS - 1
+        && let Some(index) = events
+            .iter()
+            .position(|(_, queued)| update_kind(queued).is_some())
+    {
+        events.remove(index);
+        overflowed = true;
+    } else if update_kind(&event).is_none() && events.len() >= MAX_PENDING_EVENTS - 1 {
+        overflowed = true;
     }
     events.push((tab, event));
-    true
+    !overflowed
 }
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
@@ -68,16 +102,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_event_queue_is_bounded_and_reports_overflow() {
+    fn native_event_queue_preserves_closed_behind_update_overflow() {
         let mut events = Vec::new();
         let mut overflowed = false;
-        for _ in 0..MAX_PENDING_EVENTS * 2 {
-            overflowed |= !enqueue_event(&mut events, 1, Event::Closed);
+        for index in 0..MAX_PENDING_EVENTS * 2 {
+            overflowed |= !enqueue_event(
+                &mut events,
+                index as u64 + 1,
+                Event::Title(index.to_string()),
+            );
+            overflowed |= !enqueue_event(
+                &mut events,
+                index as u64 + 1,
+                Event::Address(index.to_string()),
+            );
+            overflowed |= !enqueue_event(
+                &mut events,
+                index as u64 + 1,
+                Event::Loading {
+                    busy: index % 2 == 0,
+                    back: false,
+                    forward: false,
+                },
+            );
         }
-
-        assert_eq!(events.len(), MAX_PENDING_EVENTS - 1);
+        overflowed |= !enqueue_event(&mut events, 1, Event::Closed);
         let drained = drain_events(&mut events, overflowed);
-        assert_eq!(drained.len(), MAX_PENDING_EVENTS);
+        assert!(
+            drained
+                .iter()
+                .any(|(id, event)| *id == 1 && matches!(event, Event::Closed))
+        );
         assert!(matches!(drained.last(), Some((0, Event::QueueOverflow))));
         assert!(events.is_empty());
     }
@@ -207,6 +262,8 @@ pub(crate) mod native {
                 forward: flags & 4 != 0,
             },
             3 => Event::Closed,
+            4 => Event::Blocked,
+            5 => Event::InvalidNavigation,
             _ => Event::Blocked,
         };
         push_event(tab, event);
@@ -230,14 +287,14 @@ pub(crate) mod native {
     }
 
     pub(crate) struct CefRuntimeAdapter {
-        staging: tempfile::TempDir,
+        staging: Option<tempfile::TempDir>,
         smoke: bool,
         _main_thread: std::marker::PhantomData<Rc<()>>,
     }
     impl CefRuntimeAdapter {
         pub(crate) fn new(smoke: bool) -> io::Result<Self> {
             Ok(Self {
-                staging: tempfile::tempdir()?,
+                staging: None,
                 smoke,
                 _main_thread: Default::default(),
             })
@@ -279,8 +336,22 @@ pub(crate) mod native {
             let mut ptrs: Vec<_> = args.iter_mut().map(|s| s.as_ptr().cast_mut()).collect();
             ptrs.push(std::ptr::null_mut());
             let cache = CString::new(plan.user_data_dir.as_os_str().as_encoded_bytes())?;
-            let temp = CString::new(self.staging.path().as_os_str().as_encoded_bytes())?;
-            STAGING.set(Some(self.staging.path().into()));
+            let staging = if plan.profile_kind == rb_core::profile::ProfileKind::Ephemeral {
+                let path = plan
+                    .user_data_dir
+                    .parent()
+                    .ok_or_else(|| io::Error::other("ephemeral profile has no session parent"))?
+                    .join("downloads");
+                crate::ephemeral::verify_private_directory(&path)?;
+                path
+            } else {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().to_path_buf();
+                self.staging = Some(dir);
+                path
+            };
+            let temp = CString::new(staging.as_os_str().as_encoded_bytes())?;
+            STAGING.set(Some(staging));
             let (port, user, pass) = launch
                 .bound_proxy()
                 .map(|proxy| {
@@ -327,6 +398,7 @@ pub(crate) mod native {
         fn shutdown(&mut self) -> io::Result<()> {
             success(unsafe { rb_shutdown() })?;
             STAGING.set(None);
+            self.staging.take();
             EVENTS.take();
             EVENT_OVERFLOW.set(false);
             Ok(())

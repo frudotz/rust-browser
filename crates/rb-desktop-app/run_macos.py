@@ -35,5 +35,15 @@ with tempfile.TemporaryDirectory(prefix="rb-bundle-") as tmp:
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             env = dict(os.environ, RB_FIXTURE_PORT=str(server.server_port))
-            sys.exit(subprocess.call(command, env=env, timeout=45))
+            result = subprocess.run(
+                command, env=env, timeout=45, capture_output=True, text=True
+            )
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if result.returncode:
+                sys.exit(result.returncode)
+            if "RB_CLEAN_SHUTDOWN" not in result.stdout:
+                print("Native smoke exited without RB_CLEAN_SHUTDOWN", file=sys.stderr)
+                sys.exit(1)
+            sys.exit(0)
     sys.exit(subprocess.call(command))

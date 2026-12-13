@@ -4176,6 +4176,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "libc",
  "rb-core",
  "rb-desktop",
  "rb-extensions",

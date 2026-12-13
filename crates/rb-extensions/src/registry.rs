@@ -9,7 +9,7 @@ use crate::crx3::extract_verified_crx3_zip_with_key_binding;
 use crate::crx3::{Crx3Error, Crx3VerifyPolicy, VerifiedCrx3, verify_crx3_file};
 use crate::manifest::{
     ContentScriptEntry, ExtensionManifest, ExternallyConnectable, ManifestError, ManifestPolicy,
-    PermissionDiff, open_regular_nofollow,
+    PermissionDiff, open_regular_nofollow, parse_and_validate_manifest,
 };
 #[cfg(not(unix))]
 use crate::manifest::{compute_extension_digest, stage_and_verify_copy_non_unix};
@@ -65,6 +65,8 @@ pub enum RegistryError {
     ApprovalDigestMismatch(String),
     #[error("extension `{0}` has no pending quarantined update to approve")]
     NoPendingQuarantinedUpdate(String),
+    #[error("extension `{0}` is not approved for its active digest")]
+    MissingDigestBoundApproval(String),
     #[error(
         "extension `{0}` was installed from a signed CRX3 and cannot be updated via unsigned unpacked path"
     )]
@@ -114,6 +116,8 @@ pub struct InstalledExtension {
     pub provenance: InstallProvenance,
     pub dir: PathBuf,
     pub sha256_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_digest: Option<String>,
     pub manifest: ExtensionManifest,
     pub state: InstallState,
 }
@@ -185,6 +189,7 @@ impl From<PermissionDiffV1> for PermissionDiff {
             removed_content_script_exclude_matches: std::collections::BTreeSet::new(),
             added_externally_connectable_matches: v1.added_externally_connectable_matches,
             added_externally_connectable_ids: std::collections::BTreeSet::new(),
+            content_script_scope_changes: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -232,10 +237,45 @@ impl From<InstalledExtensionV1> for InstalledExtension {
             provenance: InstallProvenance::UnpackedLocal,
             dir: v1.dir,
             sha256_digest: v1.sha256_digest,
+            approved_digest: None,
             manifest: v1.manifest.into(),
             state,
         }
     }
+}
+
+fn empty_baseline(manifest: &ExtensionManifest) -> ExtensionManifest {
+    ExtensionManifest {
+        manifest_version: 3,
+        name: manifest.name.clone(),
+        version: "uninstalled".into(),
+        key: None,
+        permissions: vec![],
+        optional_permissions: vec![],
+        host_permissions: vec![],
+        optional_host_permissions: vec![],
+        content_scripts: vec![],
+        externally_connectable: Some(ExternallyConnectable::default()),
+    }
+}
+
+fn quarantine_unapproved_active(entries: &mut BTreeMap<String, InstalledExtension>) -> bool {
+    let mut migrated = false;
+    for extension in entries.values_mut() {
+        if matches!(extension.state, InstallState::Active)
+            && extension.approved_digest.as_deref() != Some(extension.sha256_digest.as_str())
+        {
+            extension.state =
+                InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                    staged_digest: extension.sha256_digest.clone(),
+                    staged_manifest: extension.manifest.clone(),
+                    staged_dir: extension.dir.clone(),
+                    diff: PermissionDiff::default(),
+                }));
+            migrated = true;
+        }
+    }
+    migrated
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,16 +589,20 @@ impl ExtensionRegistry {
         let lockfile_path = profile.data_dir().join("extensions.lock.json");
         let store_root = profile.data_dir().join("extensions_store");
         let store_root_id = ensure_non_symlink_store_root(&store_root)?;
-        let entries = Self::load_entries_locked(&profile, &lockfile_path, &mac_key)?;
-
-        Ok(Self {
+        let mut entries = Self::load_entries_locked(&profile, &lockfile_path, &mac_key)?;
+        let migrated = quarantine_unapproved_active(&mut entries);
+        let registry = Self {
             profile,
             lockfile_path,
             store_root,
             store_root_id,
             mac_key,
             entries,
-        })
+        };
+        if migrated {
+            registry.persist_entries_locked(&registry.entries)?;
+        }
+        Ok(registry)
     }
 
     pub fn profile(&self) -> &ProfileHandle {
@@ -931,6 +975,7 @@ impl ExtensionRegistry {
                 provenance: InstallProvenance::UnpackedLocal,
                 dir: dir.clone(),
                 sha256_digest: digest.clone(),
+                approved_digest: None,
                 manifest: baseline.clone(),
                 state: InstallState::Blocked,
             });
@@ -996,14 +1041,22 @@ impl ExtensionRegistry {
         }
         let (stored_dir, manifest, digest) =
             self.stage_into_profile_store_locked(id, src_ext_dir, policy)?;
+        let baseline = empty_baseline(&manifest);
+        let diff = PermissionDiff::between(&baseline, &manifest)?;
         let rec = InstalledExtension {
             id: id.to_string(),
             runtime_mode: ExtensionRuntimeMode::CefChromeStyleNative,
             provenance: InstallProvenance::UnpackedLocal,
-            dir: stored_dir,
-            sha256_digest: digest,
-            manifest,
-            state: InstallState::Active,
+            dir: stored_dir.clone(),
+            sha256_digest: digest.clone(),
+            approved_digest: None,
+            manifest: baseline,
+            state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                staged_dir: stored_dir,
+                staged_manifest: manifest,
+                staged_digest: digest,
+                diff,
+            })),
         };
         latest.insert(id.to_string(), rec.clone());
         self.persist_entries_locked(&latest)?;
@@ -1034,26 +1087,14 @@ impl ExtensionRegistry {
             self.stage_into_profile_store_locked(id, new_src_dir, policy)?;
         let diff = PermissionDiff::between(&existing.manifest, &new_manifest)?;
 
-        let updated = if !matches!(existing.state, InstallState::Active)
-            || diff.requires_human_reapproval()
-        {
-            InstalledExtension {
-                state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
-                    staged_digest: new_digest,
-                    staged_manifest: new_manifest,
-                    staged_dir,
-                    diff,
-                })),
-                ..existing
-            }
-        } else {
-            InstalledExtension {
-                dir: staged_dir,
-                sha256_digest: new_digest,
-                manifest: new_manifest,
-                state: InstallState::Active,
-                ..existing
-            }
+        let updated = InstalledExtension {
+            state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                staged_digest: new_digest,
+                staged_manifest: new_manifest,
+                staged_dir,
+                diff,
+            })),
+            ..existing
         };
 
         latest.insert(id.to_string(), updated.clone());
@@ -1095,14 +1136,22 @@ impl ExtensionRegistry {
                 .map(hex::encode)
                 .collect(),
         };
+        let baseline = empty_baseline(&manifest);
+        let diff = PermissionDiff::between(&baseline, &manifest)?;
         let rec = InstalledExtension {
             id: id.clone(),
             runtime_mode: ExtensionRuntimeMode::CefChromeStyleNative,
             provenance,
-            dir: stored_dir,
-            sha256_digest: digest,
-            manifest,
-            state: InstallState::Active,
+            dir: stored_dir.clone(),
+            sha256_digest: digest.clone(),
+            approved_digest: None,
+            manifest: baseline,
+            state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                staged_dir: stored_dir,
+                staged_manifest: manifest,
+                staged_digest: digest,
+                diff,
+            })),
         };
         latest.insert(id, rec.clone());
         self.persist_entries_locked(&latest)?;
@@ -1200,28 +1249,15 @@ impl ExtensionRegistry {
             required_publisher_key_hashes_hex: persisted_publisher_hashes_hex,
         };
 
-        let updated = if !matches!(existing.state, InstallState::Active)
-            || diff.requires_human_reapproval()
-        {
-            InstalledExtension {
-                state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
-                    staged_digest: new_digest,
-                    staged_manifest: new_manifest,
-                    staged_dir,
-                    diff,
-                })),
-                provenance: new_provenance,
-                ..existing
-            }
-        } else {
-            InstalledExtension {
-                dir: staged_dir,
-                sha256_digest: new_digest,
-                manifest: new_manifest,
-                provenance: new_provenance,
-                state: InstallState::Active,
-                ..existing
-            }
+        let updated = InstalledExtension {
+            state: InstallState::QuarantinedPendingHumanApproval(Box::new(QuarantinedUpdate {
+                staged_digest: new_digest,
+                staged_manifest: new_manifest,
+                staged_dir,
+                diff,
+            })),
+            provenance: new_provenance,
+            ..existing
         };
 
         latest.insert(id.to_string(), updated.clone());
@@ -1265,10 +1301,23 @@ impl ExtensionRegistry {
                 live_digest,
             ));
         }
+        let reviewed_manifest = parse_and_validate_manifest(
+            &staged_dir,
+            &ManifestPolicy {
+                allow_native_messaging: true,
+                allow_broad_host_permissions: true,
+                allow_debugger: true,
+                allow_privileged_network_or_scripts: true,
+            },
+        )?;
+        if reviewed_manifest != staged_manifest {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
 
         let activated = InstalledExtension {
             dir: staged_dir,
-            sha256_digest: staged_digest,
+            sha256_digest: staged_digest.clone(),
+            approved_digest: Some(staged_digest),
             manifest: staged_manifest,
             state: InstallState::Active,
             ..existing
@@ -1291,6 +1340,9 @@ impl ExtensionRegistry {
         let mut out = Vec::new();
         for ext in latest.values() {
             if matches!(ext.state, InstallState::Active) {
+                if ext.approved_digest.as_deref() != Some(ext.sha256_digest.as_str()) {
+                    return Err(RegistryError::MissingDigestBoundApproval(ext.id.clone()));
+                }
                 let live = self.verify_and_digest_child_locked(&ext.dir)?;
                 if !ct_eq(live.as_bytes(), ext.sha256_digest.as_bytes()) {
                     return Err(RegistryError::DirectoryTampered(
@@ -1327,6 +1379,12 @@ impl ExtensionRegistry {
             .values()
             .filter(|e| matches!(e.state, InstallState::Active))
             .collect();
+        if let Some(ext) = active
+            .iter()
+            .find(|e| e.approved_digest.as_deref() != Some(e.sha256_digest.as_str()))
+        {
+            return Err(RegistryError::MissingDigestBoundApproval(ext.id.clone()));
+        }
         if active.is_empty() {
             return Ok((None, Vec::new()));
         }
@@ -1456,7 +1514,12 @@ mod tests {
         let installed = reg1
             .install("test-ext", &ext_v1, &ManifestPolicy::default())
             .unwrap();
-        assert_eq!(installed.state, InstallState::Active);
+        let approval_digest = match &installed.state {
+            InstallState::QuarantinedPendingHumanApproval(q) => q.staged_digest.clone(),
+            other => panic!("expected initial install quarantine, got {other:?}"),
+        };
+        reg1.approve_quarantined_update("test-ext", &approval_digest)
+            .unwrap();
 
         // 3. Second independently opened registry MUST see the persisted install and reject duplicate (C3)!
         assert!(matches!(
@@ -1487,11 +1550,19 @@ mod tests {
             other => panic!("expected quarantine, got {other:?}"),
         };
         assert!(reg2.verified_active_dirs().unwrap().is_empty());
+        assert!(matches!(
+            reg2.approve_quarantined_update("test-ext", "not-the-staged-digest"),
+            Err(RegistryError::ApprovalDigestMismatch(_))
+        ));
 
         let approved = reg2
             .approve_quarantined_update("test-ext", &staged_digest)
             .unwrap();
         assert_eq!(approved.state, InstallState::Active);
+        assert_eq!(
+            approved.approved_digest.as_deref(),
+            Some(approved.sha256_digest.as_str())
+        );
         assert_eq!(
             reg1.verified_active_dirs().unwrap(),
             vec![approved.dir.clone()]
@@ -1573,6 +1644,7 @@ mod tests {
                 zw.write_all(manifest.as_bytes()).unwrap();
                 zw.finish().unwrap();
             }
+
             buf.into_inner()
         };
 
@@ -1593,17 +1665,46 @@ mod tests {
             .unwrap();
         assert_eq!(verified.extension_id, expected_id);
         assert_eq!(installed.id, expected_id);
-        assert_eq!(installed.state, InstallState::Active);
+        let install_digest = match &installed.state {
+            InstallState::QuarantinedPendingHumanApproval(q) => q.staged_digest.clone(),
+            other => panic!("expected CRX3 install quarantine, got {other:?}"),
+        };
+        assert!(reg.verified_active_dirs().unwrap().is_empty());
+        let approved = reg
+            .approve_quarantined_update(&expected_id, &install_digest)
+            .unwrap();
         assert_eq!(
-            installed.manifest.key.as_deref(),
+            approved.approved_digest.as_deref(),
+            Some(install_digest.as_str())
+        );
+        assert_eq!(
+            approved.manifest.key.as_deref(),
             Some(verified.developer_public_key_spki_base64.as_str())
         );
 
-        // Stale approval on already-Active extension MUST fail closed (MINOR #5)!
+        // Stale approval on an already-approved extension MUST fail closed!
         assert!(matches!(
-            reg.approve_quarantined_update(&expected_id, &installed.sha256_digest),
+            reg.approve_quarantined_update(&expected_id, &install_digest),
             Err(RegistryError::NoPendingQuarantinedUpdate(_))
         ));
+
+        let (_, same_permissions_update) = reg
+            .stage_update_crx3(
+                &expected_id,
+                &crx_v1_path,
+                &crx_policy,
+                &ManifestPolicy::default(),
+            )
+            .unwrap();
+        let same_update_digest = match &same_permissions_update.state {
+            InstallState::QuarantinedPendingHumanApproval(q) => {
+                assert!(!q.diff.requires_human_reapproval());
+                q.staged_digest.clone()
+            }
+            other => panic!("expected unchanged-permission update quarantine, got {other:?}"),
+        };
+        reg.approve_quarantined_update(&expected_id, &same_update_digest)
+            .unwrap();
 
         // Unsigned unpacked `stage_update` MUST fail closed on a SignedCrx3 extension (M2)!
         let unsigned_dir = tmp.path().join("unsigned-v2");
@@ -1715,6 +1816,43 @@ mod tests {
     }
 
     #[test]
+    fn active_extension_without_matching_approval_cannot_materialize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let human = mgr
+            .open_or_create(ProfileKind::Human, "approval-mismatch")
+            .unwrap();
+        let key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
+        let mut reg = ExtensionRegistry::open(human, key).unwrap();
+        let source = tmp.path().join("extension");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Approved","version":"1"}"#,
+        )
+        .unwrap();
+        let staged = reg
+            .install("approved-ext", &source, &ManifestPolicy::default())
+            .unwrap();
+        let digest = match staged.state {
+            InstallState::QuarantinedPendingHumanApproval(q) => q.staged_digest.clone(),
+            other => panic!("expected quarantine, got {other:?}"),
+        };
+        reg.approve_quarantined_update("approved-ext", &digest)
+            .unwrap();
+        reg.entries.get_mut("approved-ext").unwrap().approved_digest = Some("00".repeat(32));
+        reg.persist_entries_locked(&reg.entries).unwrap();
+        assert!(matches!(
+            reg.verified_active_dirs(),
+            Err(RegistryError::MissingDigestBoundApproval(id)) if id == "approved-ext"
+        ));
+        assert!(matches!(
+            reg.materialize_verified_runtime_extensions(),
+            Err(RegistryError::MissingDigestBoundApproval(id)) if id == "approved-ext"
+        ));
+    }
+
+    #[test]
     fn migrates_authenticated_v1_lockfile_without_rejecting_existing_registries() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = ProfileManager::new(tmp.path()).unwrap();
@@ -1772,6 +1910,13 @@ mod tests {
             reg.entries()["legacy-ext"].provenance,
             InstallProvenance::UnpackedLocal
         );
-        assert_eq!(reg.verified_active_dirs().unwrap(), vec![ext_dir]);
+        assert!(matches!(
+            reg.entries()["legacy-ext"].state,
+            InstallState::QuarantinedPendingHumanApproval(_)
+        ));
+        assert!(reg.verified_active_dirs().unwrap().is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+        assert_eq!(persisted["version"], LOCKFILE_VERSION);
     }
 }

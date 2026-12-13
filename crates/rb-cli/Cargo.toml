@@ -3,11 +3,10 @@ name = "rb-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI and Rust SDK entry point for rust-browser Agent Daemon, Tier 0 parser, and Resource Governor"
+description = "CLI and Rust SDK entry point for rust-browser Agent Daemon, Tier 0 parser, Resource Governor, Storage, and Signed Updater"
 
 [dependencies]
 hex.workspace = true
-rb-agent-daemon.workspace = true
 rb-core.workspace = true
 rb-desktop.workspace = true
 rb-extensions.workspace = true
@@ -15,4 +14,9 @@ rb-governor.workspace = true
 rb-mcp-server.workspace = true
 rb-parser-worker.workspace = true
 rb-storage.workspace = true
+rb-updater.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rb-agent-daemon.workspace = true

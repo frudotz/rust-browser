@@ -6,10 +6,13 @@
 //!   external OS/TPM monotonic counter and are explicitly documented as limitations.)
 //! - [`state`]: `HMAC-SHA256`-authenticated, `File::lock()`-serialized bookmarks & sanitized
 //!   history with instant origin/all privacy wipe (`BrowsingOrigin` supporting both HTTP and HTTPS).
+//! - [`session`]: `ProfileKind::Human`-only authenticated crash-recovery session store with a
+//!   3-crash safe-mode circuit breaker (`SafeModeLazyRestore`).
 //! - [`downloads`]: RTLO/bidi/traversal/Windows-reserved-name filename sanitizer, private staged
 //!   streaming with SHA-256 digest computation, OS quarantine / provenance marking applied prior to
 //!   atomic no-replace publication.
 
 pub mod downloads;
+pub mod session;
 pub mod state;
 pub mod vault;

@@ -3,6 +3,7 @@
 
 use rb_extensions::registry::{ExtensionRegistry, InstallState, InstalledExtension, RegistryError};
 use rb_storage::downloads::{OsDownloadMarking, SavedDownload};
+use rb_storage::session::{RecoveryMode, SessionStartupDecision, SessionStore};
 use rb_storage::state::BrowsingStateStore;
 use rb_storage::vault::VaultError;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,46 @@ impl DownloadNotice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeModeNotice {
+    pub consecutive_unclean_exits: u32,
+    pub extensions_disabled: bool,
+    pub lazy_tabs_restored: usize,
+    pub title: String,
+    pub body: String,
+}
+
+impl SafeModeNotice {
+    pub fn from_startup(decision: &SessionStartupDecision, locale: Locale) -> Option<Self> {
+        if decision.recovery_mode != RecoveryMode::SafeModeLazyRestore {
+            return None;
+        }
+        let n = decision.consecutive_unclean_exits;
+        let tabs = decision.tabs.len();
+        let (title, body) = match locale {
+            Locale::En => (
+                "Safe Mode active after repeated crashes".to_string(),
+                format!(
+                    "Detected {n} consecutive unclean exits. Extensions are disabled for this session and {tabs} restored tab(s) remain suspended until selected."
+                ),
+            ),
+            Locale::Tr => (
+                "Tekrarlanan çökmeler sonrası Güvenli Mod etkin".to_string(),
+                format!(
+                    "Art arda {n} beklenmedik kapanma algılandı. Bu oturumda uzantılar devre dışı bırakıldı ve geri yüklenen {tabs} sekme seçilene kadar askıda tutuluyor."
+                ),
+            ),
+        };
+        Some(Self {
+            consecutive_unclean_exits: n,
+            extensions_disabled: true,
+            lazy_tabs_restored: tabs,
+            title,
+            body,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionShellState {
     locale: Locale,
@@ -187,6 +228,7 @@ pub struct CompanionShellState {
     bookmarks: Vec<BookmarkEntry>,
     history: VecDeque<HistoryEntry>,
     quarantine_prompts: Vec<QuarantinePrompt>,
+    safe_mode_notice: Option<SafeModeNotice>,
 }
 
 impl CompanionShellState {
@@ -199,6 +241,7 @@ impl CompanionShellState {
             bookmarks: Vec::new(),
             history: VecDeque::new(),
             quarantine_prompts: Vec::new(),
+            safe_mode_notice: None,
         }
     }
 
@@ -325,6 +368,56 @@ impl CompanionShellState {
         Ok(())
     }
 
+    /// Restore open tabs from an authenticated `SessionStartupDecision`. In `SafeModeLazyRestore`,
+    /// restored tabs remain suspended (`is_loading = false`) and a localized TR/EN `SafeModeNotice`
+    /// is populated so crashing tabs/extensions do not loop automatically.
+    pub fn restore_from_session_startup(&mut self, decision: &SessionStartupDecision) {
+        self.tabs.clear();
+        self.active_tab_id = None;
+        let lazy = decision.recovery_mode == RecoveryMode::SafeModeLazyRestore;
+        for (idx, persisted) in decision.tabs.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.tabs.push(TabSummary {
+                id,
+                title: persisted.title.clone(),
+                url: persisted.url.clone(),
+                is_loading: !lazy,
+                can_go_back: false,
+                can_go_forward: false,
+                is_pinned: persisted.is_pinned,
+                is_dirty_protected: false,
+            });
+            if decision.active_tab_index == Some(idx) {
+                self.active_tab_id = Some(id);
+            }
+        }
+        if self.active_tab_id.is_none() {
+            self.active_tab_id = self.tabs.first().map(|t| t.id);
+        }
+        self.safe_mode_notice = SafeModeNotice::from_startup(decision, self.locale);
+    }
+
+    pub fn safe_mode_notice(&self) -> Option<&SafeModeNotice> {
+        self.safe_mode_notice.as_ref()
+    }
+
+    /// Persist open HTTP/HTTPS tabs into an authenticated Human-profile `SessionStore`.
+    pub fn save_to_session_store(&self, store: &SessionStore) -> Result<usize, VaultError> {
+        let mut persistable: Vec<(&str, &str, bool)> = Vec::new();
+        let mut active_idx: Option<usize> = None;
+        for tab in &self.tabs {
+            if tab.url == "about:blank" {
+                continue;
+            }
+            if self.active_tab_id == Some(tab.id) {
+                active_idx = Some(persistable.len());
+            }
+            persistable.push((tab.url.as_str(), tab.title.as_str(), tab.is_pinned));
+        }
+        store.save_tabs(&persistable, active_idx)
+    }
+
     /// Synchronize quarantined extension update prompts from a Human profile's `ExtensionRegistry`.
     pub fn sync_quarantine_prompts(&mut self, registry: &ExtensionRegistry) {
         self.quarantine_prompts = registry
@@ -433,6 +526,27 @@ mod tests {
         let notice = DownloadNotice::from_saved(&dl, Locale::Tr);
         assert_eq!(notice.filename, "guide.pdf");
         assert!(notice.localized_status.contains("guide.pdf"));
+
+        // Exercise crash-loop safe mode & TR localized SafeModeNotice via `SessionStore`
+        let human3 = mgr.open_or_create(ProfileKind::Human, "shell").unwrap();
+        let sstore =
+            SessionStore::open(human3, &rb_storage::vault::ProfileKeyFileProvider).unwrap();
+        let _ = sstore.begin_session().unwrap();
+        shell.save_to_session_store(&sstore).unwrap();
+        let _ = sstore.begin_session().unwrap(); // crash 1
+        let _ = sstore.begin_session().unwrap(); // crash 2
+        let safe_startup = sstore.begin_session().unwrap(); // crash 3 -> SafeModeLazyRestore
+        assert_eq!(
+            safe_startup.recovery_mode,
+            RecoveryMode::SafeModeLazyRestore
+        );
+        shell.restore_from_session_startup(&safe_startup);
+        let sm = shell
+            .safe_mode_notice()
+            .expect("expected TR safe mode notice");
+        assert!(sm.extensions_disabled);
+        assert!(sm.title.contains("Güvenli Mod"));
+        assert!(!shell.tabs()[0].is_loading);
     }
 
     #[test]

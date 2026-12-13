@@ -5,6 +5,7 @@ members = [
     "crates/rb-core",
     "crates/rb-extensions",
     "crates/rb-storage",
+    "crates/rb-updater",
     "crates/rb-desktop",
     "crates/rb-governor",
     "crates/rb-net-proxy",
@@ -24,6 +25,7 @@ license = "MIT OR Apache-2.0"
 rb-core = { path = "crates/rb-core" }
 rb-extensions = { path = "crates/rb-extensions" }
 rb-storage = { path = "crates/rb-storage" }
+rb-updater = { path = "crates/rb-updater" }
 rb-desktop = { path = "crates/rb-desktop" }
 rb-governor = { path = "crates/rb-governor" }
 rb-net-proxy = { path = "crates/rb-net-proxy" }

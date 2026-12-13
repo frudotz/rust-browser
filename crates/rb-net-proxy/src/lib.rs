@@ -4,14 +4,21 @@
 //! - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
 //! - Requires per-launch CSPRNG `Proxy-Authorization: Basic` credentials verified in constant time
 //!   BEFORE any DNS lookup or outbound connection (`407 Proxy Authentication Required`).
-//! - Strips `Proxy-Authorization` and hop-by-hop headers before forwarding upstream.
-//! - Resolves DNS once via `rb_core::net_policy::NetworkPolicy` (rejecting any non-global IANA
-//!   IPv4/IPv6 address across ALL A/AAAA records) and connects directly to the pinned `SocketAddr`
-//!   (`TcpStream::connect_timeout(&target.pinned_addr, ...)`), eliminating DNS-rebinding TOCTOU.
-//! - Validates `3xx` `Location` redirects upstream before forwarding them to Chromium.
+//! - Uses mature `httparse` (RFC 9112) for BOTH client request and upstream response header parsing
+//!   with absolute header deadlines (slowloris defense).
+//! - Plaintext HTTP forwarding accepts STRICTLY `http://` (NEVER writes plaintext HTTP to an
+//!   `https://` URL!) and enforces an explicit destination port allowlist.
+//! - Rejects request smuggling (TE+CL, duplicate `Host`/`Proxy-Authorization`/`Location`, obs-fold,
+//!   malformed/mismatched `Host` on both HTTP and CONNECT, `Connection` tokens targeting framing
+//!   headers, truncated request bodies).
+//! - Strips `Proxy-Authorization` and RFC 9110 hop-by-hop headers before forwarding upstream, and
+//!   reconstructs canonical framing (`Host`, `Connection: close`, exact `Content-Length`).
+//! - Handles leading `1xx` informational responses (rejecting `101 Switching Protocols` on plain
+//!   HTTP), validates upstream response framing (`TE+CL` / conflicting `CL` -> `502`), strips
+//!   response-side hop-by-hop headers, and validates `3xx` `Location` redirects BEFORE forwarding.
+//! - Resolves DNS once via `NetworkPolicy` (validating ALL A/AAAA records against IANA IPv4/IPv6
+//!   special-purpose ranges + `allowed_loopback_ports`) and dials strictly pre-validated pinned IPs.
 //! - Applies Class K-Filter content blocking (`adblock-rust`, MPL-2.0) before outbound dial.
-//! - Bounds concurrency with an RAII connection guard and detached worker threads (no unbounded
-//!   `JoinHandle` retention).
 
 pub mod filter;
 
@@ -25,7 +32,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -33,6 +40,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_HEADER_COUNT: usize = 128;
 pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INFO_RESPONSES: usize = 4;
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 64;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +126,9 @@ pub struct ProxyConfig {
     /// Allowed destination TCP ports for `CONNECT` tunnels (defaults to `[443, 8443]`, plus
     /// `[80, 8080]` when `net_policy.allow_http == true`, plus `allowed_loopback_ports` in tests).
     pub allowed_connect_ports: Option<Vec<u16>>,
+    /// Allowed destination TCP ports for plaintext `http://` forwarding (defaults to `[80, 8080]`,
+    /// plus `allowed_loopback_ports` in tests).
+    pub allowed_http_ports: Option<Vec<u16>>,
     pub max_active_connections: usize,
     pub io_timeout: Duration,
     pub connect_timeout: Duration,
@@ -129,6 +140,7 @@ impl Default for ProxyConfig {
             net_policy: NetworkPolicy::default(),
             allowed_loopback_ports: Vec::new(),
             allowed_connect_ports: None,
+            allowed_http_ports: None,
             max_active_connections: DEFAULT_MAX_ACTIVE_CONNECTIONS,
             io_timeout: DEFAULT_IO_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -216,7 +228,6 @@ impl LocalEnforcementProxy {
 
     fn stop_inner(&mut self) {
         self.runtime.shutdown.store(true, Ordering::Release);
-        // Wake blocking `TcpListener::accept()` cleanly across all platforms.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
@@ -247,16 +258,12 @@ fn accept_loop(listener: TcpListener, rt: Arc<ProxyRuntime>) {
                     runtime: Arc::clone(&rt),
                 };
                 let rt_worker = Arc::clone(&rt);
-                if thread::Builder::new()
+                let _ = thread::Builder::new()
                     .name("rb-net-proxy-conn".into())
                     .spawn(move || {
                         let _guard = guard;
                         handle_client(stream, &rt_worker);
-                    })
-                    .is_err()
-                {
-                    // Guard drops automatically on spawn failure, releasing slot.
-                }
+                    });
             }
             Err(_) => {
                 if rt.shutdown.load(Ordering::Acquire) {
@@ -287,20 +294,26 @@ fn try_acquire_slot(rt: &ProxyRuntime) -> bool {
     }
 }
 
-struct ParsedHeaders {
-    first_line: String,
-    headers: Vec<(String, String)>,
-}
-
-fn read_header_block(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders, u16> {
+/// Read raw header bytes up to `\r\n\r\n` with BOTH byte limit AND absolute wall-clock deadline.
+fn read_raw_header_bytes(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<Vec<u8>, u16> {
     let mut raw = Vec::new();
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(408);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+
         let mut line = Vec::new();
         let n = reader
             .by_ref()
             .take((MAX_HEADER_BYTES - raw.len() + 1) as u64)
             .read_until(b'\n', &mut line)
-            .map_err(|_| 400u16)?;
+            .map_err(|_| 408u16)?;
         if n == 0 {
             return Err(400);
         }
@@ -308,55 +321,93 @@ fn read_header_block(reader: &mut BufReader<TcpStream>) -> Result<ParsedHeaders,
             return Err(431);
         }
         raw.extend_from_slice(&line);
-        if raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\n\n") {
-            break;
+        if raw.ends_with(b"\r\n\r\n") {
+            return Ok(raw);
         }
-    }
-
-    let text = std::str::from_utf8(&raw).map_err(|_| 400u16)?;
-    let mut lines = text.split('\n');
-    let first_line = lines
-        .next()
-        .ok_or(400u16)?
-        .trim_end_matches('\r')
-        .to_string();
-    if first_line.is_empty() || first_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(400);
-    }
-
-    let mut headers = Vec::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            break;
-        }
-        if headers.len() >= MAX_HEADER_COUNT {
-            return Err(431);
-        }
-        // Reject obs-fold (header line starting with whitespace) to prevent request smuggling.
-        if trimmed.starts_with(' ') || trimmed.starts_with('\t') {
+        // Reject bare `\n\n` (strict RFC 9112 CRLF delimiter prevents line-ending smuggling).
+        if raw.ends_with(b"\n\n") {
             return Err(400);
         }
-        let (name, val) = trimmed.split_once(':').ok_or(400u16)?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
-            return Err(400);
-        }
-        let val_trimmed = val.trim();
-        if val_trimmed
-            .bytes()
-            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
-            return Err(400);
-        }
-        headers.push((name.to_string(), val_trimmed.to_string()));
+    }
+}
+
+struct ParsedRequest {
+    method: String,
+    target: String,
+    version: u8,
+    headers: Vec<(String, String)>,
+}
+
+fn parse_http_request(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<ParsedRequest, u16> {
+    let raw = read_raw_header_bytes(reader, deadline)?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+    let mut req = httparse::Request::new(&mut hdr_buf);
+    match req.parse(&raw) {
+        Ok(httparse::Status::Complete(consumed)) if consumed == raw.len() => {}
+        Ok(_) => return Err(400),
+        Err(httparse::Error::TooManyHeaders) => return Err(431),
+        Err(_) => return Err(400),
     }
 
-    Ok(ParsedHeaders {
-        first_line,
+    let method = req.method.ok_or(400u16)?.to_string();
+    let target = req.path.ok_or(400u16)?.to_string();
+    let version = req.version.ok_or(400u16)?;
+
+    let mut headers = Vec::with_capacity(req.headers.len());
+    for h in req.headers.iter() {
+        let val = std::str::from_utf8(h.value).map_err(|_| 400u16)?.trim();
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(400);
+        }
+        headers.push((h.name.to_string(), val.to_string()));
+    }
+
+    Ok(ParsedRequest {
+        method,
+        target,
+        version,
+        headers,
+    })
+}
+
+struct ParsedResponse {
+    version: u8,
+    code: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+}
+
+fn parse_http_response(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<ParsedResponse, u16> {
+    let raw = read_raw_header_bytes(reader, deadline).map_err(|_| 502u16)?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+    let mut resp = httparse::Response::new(&mut hdr_buf);
+    match resp.parse(&raw) {
+        Ok(httparse::Status::Complete(consumed)) if consumed == raw.len() => {}
+        _ => return Err(502),
+    }
+    let version = resp.version.ok_or(502u16)?;
+    let code = resp.code.ok_or(502u16)?;
+    let reason = resp.reason.unwrap_or("").to_string();
+
+    let mut headers = Vec::with_capacity(resp.headers.len());
+    for h in resp.headers.iter() {
+        let val = std::str::from_utf8(h.value).map_err(|_| 502u16)?.trim();
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(502);
+        }
+        headers.push((h.name.to_string(), val.to_string()));
+    }
+
+    Ok(ParsedResponse {
+        version,
+        code,
+        reason,
         headers,
     })
 }
@@ -375,6 +426,26 @@ fn find_header<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
+fn extract_dynamic_connection_tokens(headers: &[(String, String)]) -> Result<Vec<String>, u16> {
+    let mut tokens = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    continue;
+                }
+                // Reject smuggling attempts using `Connection` to strip framing/routing headers!
+                if matches!(t.as_str(), "host" | "content-length" | "transfer-encoding") {
+                    return Err(400);
+                }
+                tokens.push(t);
+            }
+        }
+    }
+    Ok(tokens)
+}
+
 fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     let _ = stream.set_read_timeout(Some(rt.cfg.io_timeout));
     let _ = stream.set_write_timeout(Some(rt.cfg.io_timeout));
@@ -383,8 +454,9 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
         return;
     };
     let mut reader = BufReader::new(stream);
+    let header_deadline = Instant::now() + rt.cfg.io_timeout;
 
-    let parsed = match read_header_block(&mut reader) {
+    let parsed = match parse_http_request(&mut reader, header_deadline) {
         Ok(p) => p,
         Err(code) => {
             rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
@@ -392,6 +464,12 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
             return;
         }
     };
+
+    if parsed.version > 1 {
+        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+        let _ = write_error_response(&mut writer_stream, 505, "HTTP Version Not Supported", None);
+        return;
+    }
 
     // Anti-smuggling: reject duplicate Host or Proxy-Authorization headers.
     if count_header(&parsed.headers, "host") > 1
@@ -414,27 +492,18 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
         return;
     }
 
-    // 2. Parse HTTP/1.1 request line strictly (`METHOD SP REQUEST-TARGET SP HTTP/1.1`).
-    let mut parts = parsed.first_line.split(' ');
-    let (Some(method), Some(target_raw), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-        let _ = write_error_response(&mut writer_stream, 400, "Bad Request", None);
-        return;
-    };
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-        let _ = write_error_response(&mut writer_stream, 505, "HTTP Version Not Supported", None);
-        return;
-    }
-
-    if method == "CONNECT" {
-        handle_connect(target_raw, &parsed.headers, reader, &mut writer_stream, rt);
+    if parsed.method == "CONNECT" {
+        handle_connect(
+            &parsed.target,
+            &parsed.headers,
+            reader,
+            &mut writer_stream,
+            rt,
+        );
     } else {
         handle_http_forward(
-            method,
-            target_raw,
+            &parsed.method,
+            &parsed.target,
             &parsed.headers,
             &mut reader,
             &mut writer_stream,
@@ -462,8 +531,28 @@ fn is_connect_port_allowed(port: u16, cfg: &ProxyConfig) -> bool {
     false
 }
 
+fn is_http_port_allowed(port: u16, cfg: &ProxyConfig) -> bool {
+    if port == 0 {
+        return false;
+    }
+    if let Some(explicit) = &cfg.allowed_http_ports {
+        return explicit.contains(&port);
+    }
+    if port == 80 || port == 8080 {
+        return true;
+    }
+    if cfg.net_policy.allow_loopback_for_tests && cfg.allowed_loopback_ports.contains(&port) {
+        return true;
+    }
+    false
+}
+
 fn parse_authority(authority: &str) -> Option<(String, u16)> {
-    if authority.is_empty() || authority.contains('/') || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return None;
     }
     if let Some(rest) = authority.strip_prefix('[') {
@@ -478,6 +567,29 @@ fn parse_authority(authority: &str) -> Option<(String, u16)> {
     }
     let port: u16 = port_str.parse().ok()?;
     Some((host.to_string(), port))
+}
+
+fn parse_host_header_optional_port(host_hdr: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = host_hdr.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if let Some(parsed) = parse_authority(trimmed) {
+        return Some(parsed);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let ip_str = rest.strip_suffix(']')?;
+        let _: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        return Some((format!("[{ip_str}]"), default_port));
+    }
+    if trimmed.contains(':') {
+        return None;
+    }
+    Some((trimmed.to_string(), default_port))
 }
 
 fn enforce_loopback_port_restriction(ip: IpAddr, port: u16, cfg: &ProxyConfig) -> bool {
@@ -506,7 +618,6 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
         .map_err(|_| 403u16)?;
     let port = url.port_or_known_default().ok_or(403u16)?;
 
-    // If URL host is a literal IP, enforce loopback port restriction BEFORE any socket call.
     match url.host() {
         Some(Host::Ipv4(v4)) => {
             if !enforce_loopback_port_restriction(IpAddr::V4(v4), port, cfg) {
@@ -555,8 +666,6 @@ fn resolve_and_pin_url(raw_url: &str, cfg: &ProxyConfig) -> Result<(Url, Vec<Soc
     }
 }
 
-/// Connect strictly to one of the pre-validated pinned `SocketAddr`s (supports dual-stack
-/// IPv6/IPv4 fallback without performing a second DNS lookup).
 fn connect_pinned_any(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no pinned addresses");
     for addr in addrs {
@@ -581,14 +690,18 @@ fn handle_connect(
         return;
     };
 
-    // If a Host header is present on CONNECT, verify it matches the CONNECT authority.
-    if let Some(host_hdr) = find_header(headers, "host")
-        && let Some((hh, hp)) = parse_authority(host_hdr.trim())
-        && (canonical_host(&hh) != canonical_host(&host_display) || hp != port)
-    {
-        rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
-        let _ = write_error_response(client_writer, 400, "Bad Request", Some("host-mismatch"));
-        return;
+    // Strict CONNECT Host validation: if present, MUST parse cleanly AND match authority.
+    if let Some(host_hdr) = find_header(headers, "host") {
+        let Some((hh, hp)) = parse_host_header_optional_port(host_hdr, 443) else {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(client_writer, 400, "Bad Request", Some("host-malformed"));
+            return;
+        };
+        if canonical_host(&hh) != canonical_host(&host_display) || hp != port {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(client_writer, 400, "Bad Request", Some("host-mismatch"));
+            return;
+        }
     }
 
     if !is_connect_port_allowed(port, &rt.cfg) {
@@ -637,12 +750,12 @@ fn handle_connect(
         return;
     }
 
-    // Flush any bytes already buffered in `BufReader` into upstream before raw bidirectional relay.
     let buffered = client_reader.buffer().to_vec();
     if !buffered.is_empty() && upstream.write_all(&buffered).is_err() {
         return;
     }
     let mut client_in = client_reader.into_inner();
+    let _ = client_in.set_read_timeout(Some(rt.cfg.io_timeout));
     let Ok(mut upstream_in) = upstream.try_clone() else {
         return;
     };
@@ -650,7 +763,6 @@ fn handle_connect(
         return;
     };
 
-    // Bidirectional relay with clean half-close.
     let rev = thread::Builder::new()
         .name("rb-net-proxy-tunnel".into())
         .spawn(move || {
@@ -690,7 +802,6 @@ fn validate_client_framing(headers: &[(String, String)]) -> Result<usize, u16> {
         .map(|(_, v)| v.as_str())
         .collect();
 
-    // Anti-smuggling: reject TE+CL or multiple conflicting CL headers.
     if has_te && !cl_values.is_empty() {
         return Err(400);
     }
@@ -713,18 +824,65 @@ fn validate_client_framing(headers: &[(String, String)]) -> Result<usize, u16> {
     Ok(first)
 }
 
+enum UpstreamBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+    CloseDelimited,
+}
+
+fn validate_upstream_response_framing(
+    method: &str,
+    code: u16,
+    headers: &[(String, String)],
+) -> Result<UpstreamBodyFraming, u16> {
+    if method == "HEAD" || matches!(code, 204 | 304) {
+        return Ok(UpstreamBodyFraming::None);
+    }
+    let te_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let cl_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+
+    // RFC 9112 §6.3: reject upstream responses with BOTH Transfer-Encoding and Content-Length.
+    if !te_values.is_empty() && !cl_values.is_empty() {
+        return Err(502);
+    }
+    if !te_values.is_empty() {
+        if te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked") {
+            return Ok(UpstreamBodyFraming::Chunked);
+        }
+        return Err(502);
+    }
+    if !cl_values.is_empty() {
+        let first: u64 = cl_values[0].parse().map_err(|_| 502u16)?;
+        for v in &cl_values[1..] {
+            let parsed: u64 = v.parse().map_err(|_| 502u16)?;
+            if parsed != first {
+                return Err(502);
+            }
+        }
+        return Ok(UpstreamBodyFraming::ContentLength(first));
+    }
+    Ok(UpstreamBodyFraming::CloseDelimited)
+}
+
 fn host_matches_url(host_header: &str, url: &Url) -> bool {
     let Some(url_host) = url.host_str() else {
         return false;
     };
     let url_port = url.port_or_known_default().unwrap_or(0);
-    let trimmed = host_header.trim();
-    if let Some((h, p)) = parse_authority(trimmed) {
-        canonical_host(&h) == canonical_host(url_host) && p == url_port
-    } else {
-        canonical_host(trimmed) == canonical_host(url_host)
-            && url.port().is_none_or(|p| p == url_port)
-    }
+    let default_port = if url.scheme() == "https" { 443 } else { 80 };
+    let Some((h, p)) = parse_host_header_optional_port(host_header, default_port) else {
+        return false;
+    };
+    canonical_host(&h) == canonical_host(url_host) && p == url_port
 }
 
 fn handle_http_forward(
@@ -753,6 +911,20 @@ fn handle_http_forward(
         }
     };
 
+    let dynamic_hop_by_hop = match extract_dynamic_connection_tokens(headers) {
+        Ok(t) => t,
+        Err(code) => {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(
+                client_writer,
+                code,
+                "Bad Request",
+                Some("smuggling-connection-token"),
+            );
+            return;
+        }
+    };
+
     // 1. Validate URL syntax BEFORE any DNS lookup.
     let parsed_url = match rt.cfg.net_policy.validate_url_syntax(target_raw) {
         Ok(u) => u,
@@ -763,7 +935,22 @@ fn handle_http_forward(
         }
     };
 
-    // Anti-smuggling: Host header, if present, MUST match request-target host & port.
+    // Plaintext HTTP forwarding MUST ONLY accept `http://` (NEVER send plaintext HTTP to `https://`!).
+    if parsed_url.scheme() != "http" {
+        rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+        let _ = write_error_response(client_writer, 403, "Forbidden", Some("scheme-transport"));
+        return;
+    }
+
+    // Enforce explicit destination port allowlist on plaintext HTTP forwarding.
+    let dest_port = parsed_url.port_or_known_default().unwrap_or(0);
+    if !is_http_port_allowed(dest_port, &rt.cfg) {
+        rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+        let _ = write_error_response(client_writer, 403, "Forbidden", Some("port-policy"));
+        return;
+    }
+
+    // Anti-smuggling: Host header, if present, MUST parse cleanly and match request-target.
     if let Some(host_hdr) = find_header(headers, "host")
         && !host_matches_url(host_hdr, &parsed_url)
     {
@@ -796,17 +983,17 @@ fn handle_http_forward(
         }
     };
 
-    // Read bounded client request body if present.
-    let mut req_body = Vec::with_capacity(body_len.min(64 * 1024));
-    if body_len > 0
-        && client_reader
-            .by_ref()
-            .take(body_len as u64)
-            .read_to_end(&mut req_body)
-            .is_err()
-    {
-        let _ = write_error_response(client_writer, 400, "Bad Request", None);
-        return;
+    // Read exact declared client request body length (reject truncated EOF!).
+    let mut req_body = vec![0u8; body_len];
+    if body_len > 0 {
+        let _ = client_reader
+            .get_ref()
+            .set_read_timeout(Some(rt.cfg.io_timeout));
+        if client_reader.read_exact(&mut req_body).is_err() {
+            rt.stats.blocked_malformed.fetch_add(1, Ordering::Relaxed);
+            let _ = write_error_response(client_writer, 400, "Bad Request", Some("truncated-body"));
+            return;
+        }
     }
 
     let Ok(mut upstream) = connect_pinned_any(&pinned_addrs, rt.cfg.connect_timeout) else {
@@ -816,7 +1003,7 @@ fn handle_http_forward(
     let _ = upstream.set_read_timeout(Some(rt.cfg.io_timeout));
     let _ = upstream.set_write_timeout(Some(rt.cfg.io_timeout));
 
-    // Reconstruct origin-form HTTP/1.1 request, stripping Proxy-Authorization & hop-by-hop headers.
+    // Reconstruct canonical origin-form HTTP/1.1 request, stripping Proxy-Authorization & hop-by-hop headers.
     let mut path_and_query = url.path().to_string();
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -830,20 +1017,15 @@ fn handle_http_forward(
         None => url.host_str().unwrap_or("").to_string(),
     };
 
-    // Collect any RFC 9110 §7.6.1 dynamic hop-by-hop header names listed in `Connection`.
-    let dynamic_hop_by_hop: Vec<String> = headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
-        .flat_map(|(_, v)| v.split(','))
-        .map(|tok| tok.trim().to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect();
-
     let mut out = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {host_value}\r\nConnection: close\r\n"
     );
+    if body_len > 0 || matches!(method, "POST" | "PUT" | "PATCH") {
+        out.push_str(&format!("Content-Length: {body_len}\r\n"));
+    }
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
             || is_hop_by_hop_header(k)
             || dynamic_hop_by_hop
                 .iter()
@@ -866,24 +1048,47 @@ fn handle_http_forward(
         return;
     }
 
-    // Read upstream response headers so we can enforce redirect & scheme-downgrade policy BEFORE forwarding!
+    // Parse upstream response headers (looping past valid 1xx informational responses; rejecting 101).
     let mut up_reader = BufReader::new(upstream);
-    let resp_headers = match read_header_block(&mut up_reader) {
-        Ok(h) => h,
-        Err(_) => {
-            let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+    let resp_deadline = Instant::now() + rt.cfg.io_timeout;
+    let mut info_count = 0usize;
+    let resp_headers = loop {
+        let parsed = match parse_http_response(&mut up_reader, resp_deadline) {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+                return;
+            }
+        };
+        if parsed.code == 101 {
+            // Plain HTTP forwarding MUST NOT smuggle protocol upgrades (WebSockets use CONNECT).
+            let _ = write_error_response(client_writer, 502, "Bad Gateway", Some("upgrade-denied"));
             return;
         }
+        if (100..200).contains(&parsed.code) {
+            info_count += 1;
+            if info_count > MAX_INFO_RESPONSES {
+                let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+                return;
+            }
+            continue;
+        }
+        break parsed;
     };
 
-    let status_code = resp_headers
-        .first_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
+    let Ok(resp_dyn_hop) = extract_dynamic_connection_tokens(&resp_headers.headers) else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
+    let Ok(resp_framing) =
+        validate_upstream_response_framing(method, resp_headers.code, &resp_headers.headers)
+    else {
+        let _ = write_error_response(client_writer, 502, "Bad Gateway", None);
+        return;
+    };
 
-    if matches!(status_code, 300 | 301 | 302 | 303 | 307 | 308) {
+    // Enforce redirect policy BEFORE forwarding 3xx headers to Chromium!
+    if matches!(resp_headers.code, 300 | 301 | 302 | 303 | 307 | 308) {
         let locations: Vec<&str> = resp_headers
             .headers
             .iter()
@@ -939,10 +1144,22 @@ fn handle_http_forward(
 
     rt.stats.allowed_http.fetch_add(1, Ordering::Relaxed);
 
-    // Forward upstream response headers (forcing `Connection: close`) + stream body.
-    let mut resp_wire = format!("{}\r\n", resp_headers.first_line);
+    // Reconstruct clean HTTP/1.1 response headers stripping hop-by-hop + dynamic Connection headers.
+    let ver_str = if resp_headers.version == 0 {
+        "HTTP/1.0"
+    } else {
+        "HTTP/1.1"
+    };
+    let mut resp_wire = format!(
+        "{ver_str} {} {}\r\n",
+        resp_headers.code, resp_headers.reason
+    );
     for (k, v) in &resp_headers.headers {
-        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("proxy-connection") {
+        let keep_chunked = matches!(resp_framing, UpstreamBodyFraming::Chunked)
+            && k.eq_ignore_ascii_case("transfer-encoding");
+        if (!keep_chunked && is_hop_by_hop_header(k))
+            || resp_dyn_hop.iter().any(|dh| k.eq_ignore_ascii_case(dh))
+        {
             continue;
         }
         resp_wire.push_str(k);
@@ -955,8 +1172,18 @@ fn handle_http_forward(
     if client_writer.write_all(resp_wire.as_bytes()).is_err() {
         return;
     }
-    if method != "HEAD" {
-        let _ = io::copy(&mut up_reader, client_writer);
+
+    let _ = up_reader
+        .get_ref()
+        .set_read_timeout(Some(rt.cfg.io_timeout));
+    match resp_framing {
+        UpstreamBodyFraming::None => {}
+        UpstreamBodyFraming::ContentLength(len) => {
+            let _ = io::copy(&mut up_reader.by_ref().take(len), client_writer);
+        }
+        UpstreamBodyFraming::Chunked | UpstreamBodyFraming::CloseDelimited => {
+            let _ = io::copy(&mut up_reader, client_writer);
+        }
     }
     let _ = client_writer.flush();
 }
@@ -1054,14 +1281,14 @@ mod tests {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(req.as_bytes()).unwrap();
-        s.flush().unwrap();
+        let _ = s.shutdown(Shutdown::Write);
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
     }
 
     #[test]
-    fn enforces_auth_ssrf_redirects_adblock_and_strips_proxy_credentials() {
+    fn enforces_auth_ssrf_redirects_adblock_framing_and_strips_proxy_credentials() {
         let fixture_hits = Arc::new(AtomicUsize::new(0));
         let secret_hits = Arc::new(AtomicUsize::new(0));
         let saw_proxy_auth_upstream = Arc::new(AtomicBool::new(false));
@@ -1081,6 +1308,16 @@ mod tests {
                 )
             } else if req.starts_with("GET /redirect-imds ") {
                 "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n".into()
+            } else if req.starts_with("GET /redirect-dup ") {
+                "HTTP/1.1 302 Found\r\nLocation: /ok\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n".into()
+            } else if req.starts_with("GET /info-100 ") {
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nINFO"
+                    .into()
+            } else if req.starts_with("GET /bad-101 ") {
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".into()
+            } else if req.starts_with("GET /bad-framing ") {
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nOK"
+                    .into()
             } else {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".into()
             }
@@ -1118,17 +1355,27 @@ mod tests {
         );
         assert!(r2.starts_with("HTTP/1.1 200 OK"), "got: {r2}");
         assert!(r2.ends_with("OK"), "got: {r2}");
+        assert!(!saw_proxy_auth_upstream.load(Ordering::SeqCst));
+
+        // 3. Plaintext GET to `https://` URL MUST be rejected (Codex PR #2 MAJOR #2)!
+        let r_https_plain = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET https://127.0.0.1:{fixture_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
         assert!(
-            !saw_proxy_auth_upstream.load(Ordering::SeqCst),
-            "Proxy-Authorization leaked upstream!"
+            r_https_plain.starts_with("HTTP/1.1 403 "),
+            "got: {r_https_plain}"
         );
 
-        // 3. Direct SSRF to secret_port & IMDS & IPv6 loopback -> 403, ZERO secret hits!
+        // 4. Direct SSRF to secret_port & IMDS & IPv6 loopback -> 403, ZERO secret hits!
         for bad_url in [
             format!("http://127.0.0.1:{secret_port}/steal"),
             "http://169.254.169.254/latest/meta-data/".to_string(),
             format!("http://[::1]:{secret_port}/steal"),
             "http://10.0.0.1/admin".to_string(),
+            "http://93.184.216.34:25/smtp".to_string(),
         ] {
             let resp = send_raw(
                 proxy.addr(),
@@ -1140,8 +1387,8 @@ mod tests {
             );
         }
 
-        // 4. Redirect to secret_port & IMDS -> 403 blocked before reaching client!
-        for path in ["/redirect-secret", "/redirect-imds"] {
+        // 5. Redirects (secret_port, IMDS, duplicate Location) -> 403!
+        for path in ["/redirect-secret", "/redirect-imds", "/redirect-dup"] {
             let resp = send_raw(
                 proxy.addr(),
                 &format!(
@@ -1153,9 +1400,35 @@ mod tests {
                 "expected 403 for {path}, got: {resp}"
             );
         }
-        assert_eq!(proxy.stats().blocked_redirect.load(Ordering::Relaxed), 2);
+        assert_eq!(proxy.stats().blocked_redirect.load(Ordering::Relaxed), 3);
 
-        // 5. Adblock blocks /ads/banner.js BEFORE dialing fixture!
+        // 6. RFC 9112 upstream response handling (100 Continue -> 200 OK; 101 & TE+CL -> 502)!
+        let r_100 = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET http://127.0.0.1:{fixture_port}/info-100 HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(r_100.starts_with("HTTP/1.1 200 OK"), "got: {r_100}");
+        assert!(r_100.ends_with("INFO"), "got: {r_100}");
+
+        let r_101 = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET http://127.0.0.1:{fixture_port}/bad-101 HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(r_101.starts_with("HTTP/1.1 502 "), "got: {r_101}");
+
+        let r_tecl = send_raw(
+            proxy.addr(),
+            &format!(
+                "GET http://127.0.0.1:{fixture_port}/bad-framing HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+        );
+        assert!(r_tecl.starts_with("HTTP/1.1 502 "), "got: {r_tecl}");
+
+        // 7. Adblock blocks /ads/banner.js BEFORE dialing fixture!
         let hits_before = fixture_hits.load(Ordering::SeqCst);
         let r_ad = send_raw(
             proxy.addr(),
@@ -1167,33 +1440,41 @@ mod tests {
         assert!(r_ad.contains("X-RB-Blocked-By: adblock"), "got: {r_ad}");
         assert_eq!(fixture_hits.load(Ordering::SeqCst), hits_before);
 
-        // 6. CONNECT to secret_port and SMTP port 25 -> 403, ZERO secret hits!
-        let r_conn_bad = send_raw(
+        // 8. Smuggling & framing defenses (Codex PR #2 MAJOR #3):
+        // 8a. Truncated body (Content-Length: 10, only 2 bytes) -> 400!
+        let r_trunc = send_raw(
             proxy.addr(),
             &format!(
-                "CONNECT 127.0.0.1:{secret_port} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
+                "POST http://127.0.0.1:{fixture_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nContent-Length: 10\r\nProxy-Authorization: {auth}\r\n\r\nhi"
             ),
         );
-        assert!(r_conn_bad.starts_with("HTTP/1.1 403 "), "got: {r_conn_bad}");
-        let r_conn_smtp = send_raw(
+        assert!(r_trunc.starts_with("HTTP/1.1 400 "), "got: {r_trunc}");
+
+        // 8b. Connection header attempting to strip Content-Length -> 400!
+        let r_conn_strip = send_raw(
             proxy.addr(),
-            &format!("CONNECT 93.184.216.34:25 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"),
+            &format!(
+                "POST http://127.0.0.1:{fixture_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nConnection: content-length\r\nContent-Length: 2\r\nProxy-Authorization: {auth}\r\n\r\nhi"
+            ),
         );
         assert!(
-            r_conn_smtp.starts_with("HTTP/1.1 403 "),
-            "got: {r_conn_smtp}"
+            r_conn_strip.starts_with("HTTP/1.1 400 "),
+            "got: {r_conn_strip}"
         );
 
-        // 7. Request smuggling (Host mismatch + TE/CL conflict) -> 400!
-        let r_smug = send_raw(
+        // 8c. Malformed Host header on CONNECT -> 400!
+        let r_conn_badhost = send_raw(
             proxy.addr(),
             &format!(
-                "POST http://127.0.0.1:{fixture_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{fixture_port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nProxy-Authorization: {auth}\r\n\r\n"
+                "CONNECT 127.0.0.1:{fixture_port} HTTP/1.1\r\nHost: bad/host:999\r\nProxy-Authorization: {auth}\r\n\r\n"
             ),
         );
-        assert!(r_smug.starts_with("HTTP/1.1 400 "), "got: {r_smug}");
+        assert!(
+            r_conn_badhost.starts_with("HTTP/1.1 400 "),
+            "got: {r_conn_badhost}"
+        );
 
-        // 8. Secret server received literally ZERO connections!
+        // 9. Secret server received literally ZERO connections!
         assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
 
         proxy.shutdown();

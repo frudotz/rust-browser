@@ -5,20 +5,31 @@
 //! - Refuses `ProfileKind::Human` and verifies exact directory inode identity before spawn.
 //! - Uses `OwnedFd` + atomic `pipe2(O_CLOEXEC)` (Linux) or workspace-wide `acquire_spawn_fd_lock`
 //!   (non-Linux Unix) so pipe descriptors NEVER leak across concurrent spawns.
-//! - Spawns a mandatory local `rb-net-proxy` (`127.0.0.1:0`) with per-launch CSPRNG Basic auth,
-//!   pinned-IP DNS enforcement, redirect validation, and Class K-Filter `adblock-rust` filtering,
-//!   and launches Chromium with `--proxy-server`, `--proxy-bypass-list=<-loopback>`,
-//!   `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, `--disable-quic`,
-//!   `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, and disabled AsyncDns/DoH (B1 #2).
-//! - Supplies proxy credentials over CDP `Fetch.authRequired` ONLY when `source == "Proxy"`,
-//!   `realm == "rb-net-proxy"`, and `origin` strictly matches `127.0.0.1:<proxy_port>`.
-//! - Closes B1 #5 with browser-owned `Target.setAutoAttach` (`waitForDebuggerOnStart: true`) and a
-//!   per-session CSPRNG-keyed non-configurable preload probe across main frame, same-origin
-//!   subframes, and cross-origin OOPIFs (observing media, Web Audio, WebSocket, WebRTC,
-//!   notifications, and dirty forms), failing closed to `SignalState::Unknown` whenever any frame
-//!   or OOPIF cannot be verified.
+//! - Dual-layer B1 #2 network lockdown:
+//!   1. Mandatory local `rb-net-proxy` (`127.0.0.1:0`, CSPRNG Basic auth, pinned-IP DNS/SSRF/
+//!      redirect/CONNECT/HTTP-port enforcement, `adblock-rust` filtering) + escape-proof Chromium
+//!      flags (`--proxy-server`, `--proxy-bypass-list=<-loopback>`, `--host-resolver-rules`,
+//!      `--disable-quic`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`,
+//!      `--disable-features=AsyncDns,DnsOverHttps`).
+//!   2. Browser-side `Fetch.requestPaused` enforcement on EVERY decrypted HTTP/HTTPS/subresource/
+//!      redirect request (including redirects inside HTTPS CONNECT tunnels): enforces URL policy,
+//!      `allowed_loopback_ports`, `ExternalAuthPolicy`, redirect hop cap, HTTPS->HTTP downgrade
+//!      prohibition, and full-URL `adblock-rust` filtering, failing blocked requests with
+//!      `BlockedByClient`.
+//! - Supplies proxy credentials over `Fetch.authRequired` STRICTLY when `source == "Proxy"`,
+//!   `scheme == "basic"`, `realm == "rb-net-proxy"`, and `origin` canonically matches
+//!   `127.0.0.1:<proxy_port>`; zeroizes temporary wire buffers immediately after write.
+//! - Browser-owned B1 #5 cross-frame / OOPIF eviction instrumentation (zero main-world JS hooks!):
+//!   - WebSockets observed via browser-owned CDP `Network.webSocketCreated` / `webSocketClosed`.
+//!   - Web Audio observed via browser-owned CDP `WebAudio.contextCreated` / `contextChanged` /
+//!     `contextWillBeDestroyed`.
+//!   - Media, PiP, Notifications, and dirty forms (zero password `.value` reads) inspected inside
+//!     pristine V8 isolated worlds (`Page.createIsolatedWorld` per `frameId`) across main frame,
+//!     same-origin subframes, and every auto-attached OOPIF target, reconciled against `Target.getTargets`
+//!     and explicit domain enablement acknowledgments, failing closed to `SignalState::Unknown`
+//!     whenever any frame, target, or acknowledgment is missing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -32,22 +43,20 @@ use std::process::Child;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(unix)]
-use rb_core::crypto::SecretToken;
 use rb_core::net_policy::{NetPolicyError, NetworkPolicy, canonical_host};
 use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use rb_governor::{SignalState, TabLiveProbe};
 #[cfg(unix)]
 use rb_net_proxy::ProxyConfig;
-#[cfg(unix)]
 use rb_net_proxy::filter::ContentFilter;
 use rb_net_proxy::{LocalEnforcementProxy, ProxyError, ProxyStats};
 use serde_json::{Value, json};
 use thiserror::Error;
-use url::{Host, Url};
+use url::Host;
+use zeroize::Zeroize;
 
 pub const MAX_CDP_MSG_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
@@ -102,6 +111,39 @@ impl Default for CdpLaunchConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DomainAck {
+    Fetch,
+    Page,
+    Network,
+    WebAudio,
+}
+
+#[derive(Debug, Default)]
+struct SessionState {
+    target_id: String,
+    is_oopif: bool,
+    fetch_ack: bool,
+    page_ack: bool,
+    network_ack: bool,
+    webaudio_ack: bool,
+    /// Active WebSockets tracked strictly by browser-owned `Network.webSocketCreated`/`Closed`.
+    open_websockets: HashSet<String>,
+    /// Running AudioContexts tracked strictly by browser-owned `WebAudio.contextCreated`/`Changed`.
+    running_audio_contexts: HashSet<String>,
+}
+
+impl SessionState {
+    fn is_fully_instrumented(&self) -> bool {
+        self.fetch_ack && self.page_ack && self.network_ack && self.webaudio_ack
+    }
+}
+
+struct RedirectTrack {
+    hops: usize,
+    scheme: String,
+}
+
 pub struct CdpPipeClient {
     child: Child,
     tx: File,
@@ -111,11 +153,16 @@ pub struct CdpPipeClient {
     net_policy: NetworkPolicy,
     auth_policy: ExternalAuthPolicy,
     allowed_loopback_ports: Vec<u16>,
+    content_filter: ContentFilter,
     proxy: LocalEnforcementProxy,
-    probe_key: String,
-    preload_script: String,
-    /// Attached child OOPIF (`iframe`) target sessions: `session_id -> target_id`.
-    child_iframe_sessions: HashMap<String, String>,
+    /// Browser-owned per-session instrumentation state (main page + every OOPIF).
+    sessions: HashMap<String, SessionState>,
+    /// Tracks pending CDP command IDs for explicit child-session domain enablement ACKs.
+    pending_acks: HashMap<u64, (String, DomainAck)>,
+    /// Redirect chain tracking for `Fetch.requestPaused` (enforces max_redirects + HTTPS downgrade).
+    redirect_tracks: HashMap<String, RedirectTrack>,
+    /// Count of browser-side requests blocked by `Fetch.requestPaused` policy/adblock/downgrade.
+    cdp_blocked_requests: AtomicUsize,
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -160,205 +207,80 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
     Ok((r, w))
 }
 
-#[cfg(unix)]
-/// Build the per-launch non-writable, non-configurable browser-owned eviction probe preload script.
-/// Installed via `Page.addScriptToEvaluateOnNewDocument` on the main page AND every auto-attached
-/// OOPIF target BEFORE any page script runs.
-fn build_eviction_preload_script(probe_key: &str) -> String {
-    format!(
-        r#"(() => {{
-const KEY = "{probe_key}";
-if (Object.prototype.hasOwnProperty.call(globalThis, KEY)) return;
+/// Strictly match canonical local proxy origin (`http://127.0.0.1:<port>` or `127.0.0.1:<port>`).
+fn is_our_proxy_origin(origin: &str, proxy_port: u16) -> bool {
+    origin == format!("http://127.0.0.1:{proxy_port}")
+        || origin == format!("127.0.0.1:{proxy_port}")
+}
 
-const liveSockets = new Set();
-const liveAudioContexts = new Set();
-const livePeerConns = new Set();
-let editableDirty = false;
-
-try {{
-  const NativeWS = globalThis.WebSocket;
-  if (typeof NativeWS === 'function') {{
-    const WrappedWS = function WebSocket(url, protocols) {{
-      const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
-      liveSockets.add(ws);
-      const cleanup = () => liveSockets.delete(ws);
-      ws.addEventListener('close', cleanup);
-      ws.addEventListener('error', cleanup);
-      return ws;
-    }};
-    WrappedWS.prototype = NativeWS.prototype;
-    Object.defineProperties(WrappedWS, {{
-      CONNECTING: {{ value: NativeWS.CONNECTING }},
-      OPEN: {{ value: NativeWS.OPEN }},
-      CLOSING: {{ value: NativeWS.CLOSING }},
-      CLOSED: {{ value: NativeWS.CLOSED }},
-    }});
-    Object.defineProperty(globalThis, 'WebSocket', {{
-      value: WrappedWS,
-      writable: true,
-      configurable: true,
-    }});
-  }}
-}} catch (_) {{}}
-
-for (const name of ['AudioContext', 'webkitAudioContext']) {{
-  try {{
-    const NativeAC = globalThis[name];
-    if (typeof NativeAC === 'function') {{
-      const WrappedAC = function(...args) {{
-        const ctx = new NativeAC(...args);
-        liveAudioContexts.add(ctx);
-        return ctx;
-      }};
-      WrappedAC.prototype = NativeAC.prototype;
-      Object.defineProperty(globalThis, name, {{
-        value: WrappedAC,
-        writable: true,
-        configurable: true,
-      }});
-    }}
-  }} catch (_) {{}}
-}}
-
-for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {{
-  try {{
-    const NativePC = globalThis[name];
-    if (typeof NativePC === 'function') {{
-      const WrappedPC = function(...args) {{
-        const pc = new NativePC(...args);
-        livePeerConns.add(pc);
-        return pc;
-      }};
-      WrappedPC.prototype = NativePC.prototype;
-      Object.defineProperty(globalThis, name, {{
-        value: WrappedPC,
-        writable: true,
-        configurable: true,
-      }});
-    }}
-  }} catch (_) {{}}
-}}
-
-try {{
-  document.addEventListener('input', (ev) => {{
-    const t = ev.target;
-    if (t && t.isContentEditable) {{
-      editableDirty = true;
-    }}
-  }}, true);
-}} catch (_) {{}}
-
-const probeSelf = () => {{
- try {{
+/// Isolated-world DOM probe (runs inside `Page.createIsolatedWorld`, immune to page JS prototype
+/// tampering; NEVER reads `password.value`).
+const ISOLATED_DOM_PROBE_JS: &str = r#"(() => {
   const playing = (m) => !m.paused && !m.ended && !m.muted && m.volume > 0;
   const media = [...document.querySelectorAll('audio, video')].some(playing)
     || Boolean(document.pictureInPictureElement);
 
-  let webAudio = false;
-  for (const ctx of liveAudioContexts) {{
-    if (ctx && ctx.state === 'running') {{
-      webAudio = true;
-    }} else if (ctx && ctx.state === 'closed') {{
-      liveAudioContexts.delete(ctx);
-    }}
-  }}
-
-  let websocket = false;
-  for (const ws of liveSockets) {{
-    if (ws && (ws.readyState === 0 || ws.readyState === 1)) {{
-      websocket = true;
-    }} else {{
-      liveSockets.delete(ws);
-    }}
-  }}
-
-  let webrtc = false;
-  for (const pc of livePeerConns) {{
-    const cs = pc && pc.connectionState;
-    const is = pc && pc.iceConnectionState;
-    if (cs === 'connected' || cs === 'connecting' || is === 'connected' || is === 'checking') {{
-      webrtc = true;
-    }} else if (cs === 'closed') {{
-      livePeerConns.delete(pc);
-    }}
-  }}
-
-  const notifications = (typeof Notification !== 'undefined' && Notification.permission === 'granted');
-
-  // Boolean-only dirty form inspection: NEVER reads or returns input/password values!
-  const dirtyInput = [...document.querySelectorAll('textarea, input')].some((f) => {{
+  const dirtyInput = [...document.querySelectorAll('textarea, input')].some((f) => {
     if (f.type === 'hidden') return false;
     if (f.type === 'checkbox' || f.type === 'radio') return f.checked !== f.defaultChecked;
-    if (f.type === 'password') return f.value.length > 0 && f.value !== f.defaultValue;
+    // NEVER read password `.value`; check only autofill/focused/validity state.
+    if (f.type === 'password') {
+      try { return f.matches(':autofill') || document.activeElement === f; } catch (_) { return false; }
+    }
     return f.value !== f.defaultValue;
-  }});
+  });
   const dirtySelect = [...document.querySelectorAll('select')].some((s) =>
     [...s.options].some((o) => o.selected !== o.defaultSelected)
   );
-  const formDirty = dirtyInput || dirtySelect || editableDirty;
+  const activeEditable = Boolean(
+    document.activeElement && document.activeElement.isContentEditable
+  );
+  const notifications = (typeof Notification !== 'undefined' && Notification.permission === 'granted');
 
-  let sameOriginChildWork = false;
-  let unverifiedSameOriginChild = false;
-  let crossOriginChildCount = 0;
+  return {
+    media: Boolean(media),
+    formDirty: Boolean(dirtyInput || dirtySelect || activeEditable),
+    notifications: Boolean(notifications),
+  };
+})()"#;
 
-  for (let i = 0; i < window.frames.length; i++) {{
-    const child = window.frames[i];
-    try {{
-      const fn = child[KEY];
-      if (typeof fn === 'function') {{
-        const sub = fn();
-        if (!sub || !sub.verified) {{
-          unverifiedSameOriginChild = true;
-        }} else {{
-          if (sub.media || sub.webAudio || sub.websocket || sub.webrtc || sub.notifications || sub.formDirty || sub.sameOriginChildWork) {{
-            sameOriginChildWork = true;
-          }}
-          if (sub.unverifiedSameOriginChild) unverifiedSameOriginChild = true;
-          crossOriginChildCount += (sub.crossOriginChildCount || 0);
-        }}
-      }} else {{
-        unverifiedSameOriginChild = true;
-      }}
-    }} catch (_) {{
-      crossOriginChildCount += 1;
-    }}
-  }}
-
-  return {{
-    verified: true,
-    media,
-    webAudio,
-    websocket,
-    webrtc,
-    notifications,
-    formDirty,
-    sameOriginChildWork,
-    unverifiedSameOriginChild,
-    crossOriginChildCount,
-  }};
- }} catch (_) {{
-  return null;
- }}
-}};
-
-Object.defineProperty(globalThis, KEY, {{
-  value: Object.freeze(probeSelf),
-  writable: false,
-  configurable: false,
-  enumerable: false,
-}});
-}})();"#
-    )
+fn collect_frame_ids(node: &Value, out: &mut Vec<String>) {
+    if let Some(id) = node
+        .get("frame")
+        .and_then(|f| f.get("id"))
+        .and_then(Value::as_str)
+    {
+        out.push(id.to_string());
+    }
+    if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+        for c in children {
+            collect_frame_ids(c, out);
+        }
+    }
 }
 
-fn is_our_proxy_origin(origin: &str, proxy_port: u16) -> bool {
-    if origin == format!("127.0.0.1:{proxy_port}") {
-        return true;
+fn check_loopback_port_policy(
+    parsed: &url::Url,
+    allowed_loopback_ports: &[u16],
+) -> Result<(), CdpError> {
+    let host_raw = parsed.host_str().unwrap_or("");
+    let host = canonical_host(host_raw);
+    let port = parsed.port_or_known_default().unwrap_or(0);
+    let is_loopback_target = match parsed.host() {
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Some(Host::Domain(_)) => host == "localhost" || host.ends_with(".localhost"),
+        None => false,
+    };
+    if is_loopback_target
+        && !allowed_loopback_ports.is_empty()
+        && !allowed_loopback_ports.contains(&port)
+    {
+        return Err(CdpError::LoopbackPortDenied(port));
     }
-    if let Ok(u) = Url::parse(origin) {
-        return u.host_str() == Some("127.0.0.1") && u.port_or_known_default() == Some(proxy_port);
-    }
-    false
+    Ok(())
 }
 
 impl CdpPipeClient {
@@ -377,21 +299,15 @@ impl CdpPipeClient {
             )));
         }
 
-        // Start mandatory local pinned-IP enforcement proxy before launching Chromium.
         let proxy_cfg = ProxyConfig {
             net_policy: cfg.net_policy.clone(),
             allowed_loopback_ports: cfg.allowed_loopback_ports.clone(),
             ..Default::default()
         };
-        let filter = ContentFilter::from_rules(&cfg.adblock_rules);
-        let proxy = LocalEnforcementProxy::start(proxy_cfg, filter)?;
+        let proxy_filter = ContentFilter::from_rules(&cfg.adblock_rules);
+        let cdp_filter = ContentFilter::from_rules(&cfg.adblock_rules);
+        let proxy = LocalEnforcementProxy::start(proxy_cfg, proxy_filter)?;
 
-        let probe_tok = SecretToken::generate().map_err(|e| CdpError::Launch(e.to_string()))?;
-        let probe_key = format!("__rb_evict_probe_{}", &probe_tok.as_str()[..24]);
-        let preload_script = build_eviction_preload_script(&probe_key);
-
-        // Serialize pipe creation + CLOEXEC + spawn across ALL workspace crates on Unix
-        // (including `rb-parser-worker`) to eliminate descriptor inheritance races.
         let _spawn_guard = rb_core::acquire_spawn_fd_lock();
         let (p2c_r, p2c_w) = make_cloexec_pipe()?;
         let (c2p_r, c2p_w) = make_cloexec_pipe()?;
@@ -472,10 +388,12 @@ impl CdpPipeClient {
             net_policy: cfg.net_policy,
             auth_policy: cfg.auth_policy,
             allowed_loopback_ports: cfg.allowed_loopback_ports,
+            content_filter: cdp_filter,
             proxy,
-            probe_key,
-            preload_script,
-            child_iframe_sessions: HashMap::new(),
+            sessions: HashMap::new(),
+            pending_acks: HashMap::new(),
+            redirect_tracks: HashMap::new(),
+            cdp_blocked_requests: AtomicUsize::new(0),
         })
     }
 
@@ -502,11 +420,15 @@ impl CdpPipeClient {
         self.proxy.stats()
     }
 
-    pub fn attached_oopif_count(&self) -> usize {
-        self.child_iframe_sessions.len()
+    pub fn cdp_blocked_requests(&self) -> usize {
+        self.cdp_blocked_requests.load(Ordering::Relaxed)
     }
 
-    /// Fire-and-forget CDP message (used inside event handlers to avoid re-entrant blocking).
+    pub fn attached_oopif_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.is_oopif).count()
+    }
+
+    /// Fire-and-forget CDP message with guaranteed wire-buffer zeroization after write.
     fn send_no_wait(
         &mut self,
         method: &str,
@@ -520,12 +442,122 @@ impl CdpPipeClient {
         }
         let mut wire = serde_json::to_vec(&msg).map_err(|e| CdpError::Protocol(e.to_string()))?;
         wire.push(0u8);
-        self.tx.write_all(&wire)?;
-        self.tx.flush()?;
+        let write_res = self.tx.write_all(&wire).and_then(|_| self.tx.flush());
+        wire.zeroize();
+        write_res?;
         Ok(id)
     }
 
-    /// Handle asynchronous CDP events (`Fetch.authRequired`, `Target.attachedToTarget`, etc.).
+    /// Evaluate browser-side B1 #2 policy for a `Fetch.requestPaused` request (covers subresources,
+    /// redirects inside HTTPS CONNECT tunnels, HTTPS->HTTP downgrade, and full-URL adblock).
+    fn check_paused_request_allowed(&mut self, params: &Value) -> bool {
+        let Some(url_str) = params["request"].get("url").and_then(Value::as_str) else {
+            return false;
+        };
+        let req_id = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let redirected_from = params.get("redirectedRequestId").and_then(Value::as_str);
+        let resource_type = params
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .unwrap_or("Other");
+        let method = params["request"]
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET");
+        let referer = params["request"]["headers"]
+            .get("Referer")
+            .or_else(|| params["request"]["headers"].get("referer"))
+            .and_then(Value::as_str)
+            .unwrap_or(url_str);
+
+        // 1. Validate URL syntax + scheme + userinfo + blocked hosts/IPs + loopback ports.
+        let Ok(parsed) = self.net_policy.validate_url_syntax(url_str) else {
+            return false;
+        };
+        if check_loopback_port_policy(&parsed, &self.allowed_loopback_ports).is_err() {
+            return false;
+        }
+
+        // 2. Track redirect hop count & forbid HTTPS -> HTTP downgrade even inside HTTPS tunnels!
+        let new_hops = if let Some(prev_id) = redirected_from {
+            if let Some(prev) = self.redirect_tracks.get(prev_id) {
+                if prev.scheme == "https" && parsed.scheme() == "http" {
+                    return false;
+                }
+                let next_hops = prev.hops + 1;
+                if next_hops > self.net_policy.max_redirects {
+                    return false;
+                }
+                next_hops
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        if self.redirect_tracks.len() > 1024 {
+            self.redirect_tracks.clear();
+        }
+        if !req_id.is_empty() {
+            self.redirect_tracks.insert(
+                req_id.to_string(),
+                RedirectTrack {
+                    hops: new_hops,
+                    scheme: parsed.scheme().to_string(),
+                },
+            );
+        }
+
+        // 3. Enforce ExternalAuthPolicy on browser-originated requests!
+        let host = canonical_host(parsed.host_str().unwrap_or(""));
+        match self.auth_policy.evaluate(&AgentAction::NavigateAgentTab {
+            host,
+            profile_kind: self.profile.kind(),
+        }) {
+            PolicyVerdict::Allow => {}
+            PolicyVerdict::Deny { .. } | PolicyVerdict::RequireExplicitHumanApproval { .. } => {
+                return false;
+            }
+        }
+
+        // 4. Full-URL adblock-rust check (filters subresource paths even inside HTTPS tunnels!).
+        let adblock_type = match resource_type.to_ascii_lowercase().as_str() {
+            "document" | "subdocument" => "document",
+            "script" => "script",
+            "image" => "image",
+            "stylesheet" => "stylesheet",
+            "font" => "font",
+            "media" => "media",
+            "xhr" | "fetch" => "xmlhttprequest",
+            "websocket" => "websocket",
+            _ => "other",
+        };
+        !self
+            .content_filter
+            .is_blocked(parsed.as_str(), referer, adblock_type, method)
+    }
+
+    fn process_response_ack(&mut self, msg: &Value) {
+        let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        if let Some((sid, kind)) = self.pending_acks.remove(&id)
+            && msg.get("error").is_none()
+            && let Some(st) = self.sessions.get_mut(&sid)
+        {
+            match kind {
+                DomainAck::Fetch => st.fetch_ack = true,
+                DomainAck::Page => st.page_ack = true,
+                DomainAck::Network => st.network_ack = true,
+                DomainAck::WebAudio => st.webaudio_ack = true,
+            }
+        }
+    }
+
+    /// Handle asynchronous CDP events (`Fetch.*`, `Network.webSocket*`, `WebAudio.*`, `Target.*`).
     fn handle_event(&mut self, msg: &Value) -> Result<(), CdpError> {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return Ok(());
@@ -545,10 +577,15 @@ impl CdpPipeClient {
                         .get("origin")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let scheme = challenge
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let realm = challenge.get("realm").and_then(Value::as_str).unwrap_or("");
 
-                    // Supply proxy credentials STRICTLY to our own local proxy — NEVER to an origin server!
+                    // Supply credentials STRICTLY to our own local Basic proxy — NEVER to origins!
                     let auth_resp = if source == "Proxy"
+                        && scheme.eq_ignore_ascii_case("basic")
                         && realm == "rb-net-proxy"
                         && is_our_proxy_origin(origin, self.proxy.addr().port())
                     {
@@ -569,11 +606,70 @@ impl CdpPipeClient {
             }
             "Fetch.requestPaused" => {
                 if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
-                    let _ = self.send_no_wait(
-                        "Fetch.continueRequest",
-                        json!({ "requestId": req_id }),
-                        session_id,
-                    );
+                    if self.check_paused_request_allowed(params) {
+                        let _ = self.send_no_wait(
+                            "Fetch.continueRequest",
+                            json!({ "requestId": req_id }),
+                            session_id,
+                        );
+                    } else {
+                        self.cdp_blocked_requests.fetch_add(1, Ordering::Relaxed);
+                        let _ = self.send_no_wait(
+                            "Fetch.failRequest",
+                            json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
+                            session_id,
+                        );
+                    }
+                }
+            }
+            // Browser-owned WebSocket tracking (B1 #5 — immune to page JS tampering!):
+            "Network.webSocketCreated" => {
+                if let (Some(sid), Some(req_id)) =
+                    (session_id, params.get("requestId").and_then(Value::as_str))
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.open_websockets.insert(req_id.to_string());
+                }
+            }
+            "Network.webSocketClosed" => {
+                if let (Some(sid), Some(req_id)) =
+                    (session_id, params.get("requestId").and_then(Value::as_str))
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.open_websockets.remove(req_id);
+                }
+            }
+            // Browser-owned Web Audio tracking (B1 #5 — immune to page JS tampering!):
+            "WebAudio.contextCreated" | "WebAudio.contextChanged" => {
+                if let Some(sid) = session_id
+                    && let Some(ctx) = params.get("context")
+                    && let Some(ctx_id) = ctx.get("contextId").and_then(Value::as_str)
+                    && let Some(state) = ctx.get("contextState").and_then(Value::as_str)
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    if state == "running" {
+                        st.running_audio_contexts.insert(ctx_id.to_string());
+                    } else {
+                        st.running_audio_contexts.remove(ctx_id);
+                    }
+                }
+            }
+            "WebAudio.contextWillBeDestroyed" => {
+                if let (Some(sid), Some(ctx_id)) =
+                    (session_id, params.get("contextId").and_then(Value::as_str))
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.running_audio_contexts.remove(ctx_id);
+                }
+            }
+            // Reset per-session live sockets/audio when main frame navigates to a new document:
+            "Page.frameNavigated" => {
+                if let Some(sid) = session_id
+                    && params["frame"].get("parentId").is_none()
+                    && let Some(st) = self.sessions.get_mut(sid)
+                {
+                    st.open_websockets.clear();
+                    st.running_audio_contexts.clear();
                 }
             }
             "Target.attachedToTarget" => {
@@ -592,24 +688,38 @@ impl CdpPipeClient {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
 
-                    let _ = self.send_no_wait(
+                    let fetch_id = self.send_no_wait(
                         "Fetch.enable",
                         json!({
                             "patterns": [{ "urlPattern": "*" }],
                             "handleAuthRequests": true
                         }),
                         Some(child_sid),
-                    );
+                    )?;
+
                     if target_type == "iframe" {
-                        self.child_iframe_sessions
-                            .insert(child_sid.to_string(), target_id);
-                        let _ = self.send_no_wait("Page.enable", json!({}), Some(child_sid));
-                        let script = self.preload_script.clone();
-                        let _ = self.send_no_wait(
-                            "Page.addScriptToEvaluateOnNewDocument",
-                            json!({ "source": script }),
-                            Some(child_sid),
+                        self.sessions.insert(
+                            child_sid.to_string(),
+                            SessionState {
+                                target_id,
+                                is_oopif: true,
+                                ..Default::default()
+                            },
                         );
+                        self.pending_acks
+                            .insert(fetch_id, (child_sid.to_string(), DomainAck::Fetch));
+                        let page_id =
+                            self.send_no_wait("Page.enable", json!({}), Some(child_sid))?;
+                        self.pending_acks
+                            .insert(page_id, (child_sid.to_string(), DomainAck::Page));
+                        let net_id =
+                            self.send_no_wait("Network.enable", json!({}), Some(child_sid))?;
+                        self.pending_acks
+                            .insert(net_id, (child_sid.to_string(), DomainAck::Network));
+                        let wa_id =
+                            self.send_no_wait("WebAudio.enable", json!({}), Some(child_sid))?;
+                        self.pending_acks
+                            .insert(wa_id, (child_sid.to_string(), DomainAck::WebAudio));
                         let _ = self.send_no_wait(
                             "Target.setAutoAttach",
                             json!({
@@ -631,7 +741,7 @@ impl CdpPipeClient {
             }
             "Target.detachedFromTarget" => {
                 if let Some(detached_sid) = params.get("sessionId").and_then(Value::as_str) {
-                    self.child_iframe_sessions.remove(detached_sid);
+                    self.sessions.remove(detached_sid);
                 }
             }
             _ => {}
@@ -675,13 +785,15 @@ impl CdpPipeClient {
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
-            if val.get("method").is_some() {
+            if val.get("id").is_some() {
+                self.process_response_ack(&val);
+            } else if val.get("method").is_some() {
                 self.handle_event(&val)?;
             }
         }
     }
 
-    /// Attach to the initial page target and arm B1 #2 proxy auth + B1 #5 OOPIF eviction hooks.
+    /// Attach to the initial page target and arm acknowledged B1 #2 & B1 #5 browser-owned domains.
     pub fn attach_initial_page(&mut self) -> Result<String, CdpError> {
         let targets = self.call("Target.getTargets", json!({}), None)?;
         let page_id = targets["targetInfos"]
@@ -700,7 +812,7 @@ impl CdpPipeClient {
             .map(str::to_string)
             .ok_or_else(|| CdpError::Protocol("missing sessionId".into()))?;
 
-        // Arm Fetch proxy auth interception + Page preload instrumentation + OOPIF auto-attach!
+        // Synchronously acknowledge every browser-owned domain on the main session!
         self.call(
             "Fetch.enable",
             json!({
@@ -710,12 +822,8 @@ impl CdpPipeClient {
             Some(&sid),
         )?;
         self.call("Page.enable", json!({}), Some(&sid))?;
-        let script = self.preload_script.clone();
-        self.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": script }),
-            Some(&sid),
-        )?;
+        self.call("Network.enable", json!({}), Some(&sid))?;
+        self.call("WebAudio.enable", json!({}), Some(&sid))?;
         self.call(
             "Target.setAutoAttach",
             json!({
@@ -725,33 +833,29 @@ impl CdpPipeClient {
             }),
             Some(&sid),
         )?;
+
+        self.sessions.insert(
+            sid.clone(),
+            SessionState {
+                target_id: page_id,
+                is_oopif: false,
+                fetch_ack: true,
+                page_ack: true,
+                network_ack: true,
+                webaudio_ack: true,
+                open_websockets: HashSet::new(),
+                running_audio_contexts: HashSet::new(),
+            },
+        );
         Ok(sid)
     }
 
-    /// Policy-gated navigation routed mandatorily through `rb-net-proxy` (B1 #2).
-    /// Enforces syntax, scheme, userinfo, loopback port restriction, and `ExternalAuthPolicy`
-    /// BEFORE any DNS resolution or browser navigation.
+    /// Policy-gated navigation routed mandatorily through `Fetch.requestPaused` + `rb-net-proxy`.
     pub fn safe_navigate(&mut self, session_id: &str, raw_url: &str) -> Result<Value, CdpError> {
         let parsed = self.net_policy.validate_url_syntax(raw_url)?;
-        let host_raw = parsed.host_str().unwrap_or("");
-        let host = canonical_host(host_raw);
-        let port = parsed.port_or_known_default().unwrap_or(0);
+        check_loopback_port_policy(&parsed, &self.allowed_loopback_ports)?;
 
-        let is_loopback_target = match parsed.host() {
-            Some(Host::Ipv4(v4)) => v4.is_loopback(),
-            Some(Host::Ipv6(v6)) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-            Some(Host::Domain(_)) => host == "localhost" || host.ends_with(".localhost"),
-            None => false,
-        };
-        if is_loopback_target
-            && !self.allowed_loopback_ports.is_empty()
-            && !self.allowed_loopback_ports.contains(&port)
-        {
-            return Err(CdpError::LoopbackPortDenied(port));
-        }
-
+        let host = canonical_host(parsed.host_str().unwrap_or(""));
         match self.auth_policy.evaluate(&AgentAction::NavigateAgentTab {
             host,
             profile_kind: self.profile.kind(),
@@ -763,8 +867,6 @@ impl CdpPipeClient {
             }
         }
 
-        // Actual DNS pinning, redirect validation, subresource filtering, and adblock run inside
-        // the mandatory `rb-net-proxy` (Chromium cannot resolve DNS directly or bypass proxy).
         self.call(
             "Page.navigate",
             json!({ "url": parsed.as_str() }),
@@ -772,9 +874,8 @@ impl CdpPipeClient {
         )
     }
 
-    /// Wait until a JavaScript expression evaluates to boolean `true` while continuously pumping
-    /// CDP events (`Fetch.requestPaused`, `Fetch.authRequired`, `Target.attachedToTarget`).
-    pub fn wait_js_true(&mut self, session_id: &str, expr: &str, max_checks: usize) -> bool {
+    /// Private helper — NEVER `pub` so arbitrary JS cannot be evaluated outside policy boundaries.
+    fn wait_js_true_internal(&mut self, session_id: &str, expr: &str, max_checks: usize) -> bool {
         for _ in 0..max_checks {
             if let Ok(r) = self.call(
                 "Runtime.evaluate",
@@ -791,11 +892,10 @@ impl CdpPipeClient {
 
     /// Wait until `document.readyState === "complete"` (processing proxy auth & OOPIF events).
     pub fn wait_document_complete(&mut self, session_id: &str, max_checks: usize) -> bool {
-        self.wait_js_true(session_id, "document.readyState==='complete'", max_checks)
+        self.wait_js_true_internal(session_id, "document.readyState==='complete'", max_checks)
     }
 
-    /// Wait until the target URL has committed AND `document.readyState === "complete"`
-    /// (avoids reading `readyState === 'complete'` from the previous document).
+    /// Wait until the target URL has committed AND `document.readyState === "complete"`.
     pub fn wait_url_complete(
         &mut self,
         session_id: &str,
@@ -806,35 +906,63 @@ impl CdpPipeClient {
             return false;
         };
         let expr = format!("document.readyState==='complete' && location.href==={expected_json}");
-        self.wait_js_true(session_id, &expr, max_checks)
+        self.wait_js_true_internal(session_id, &expr, max_checks)
     }
 
-    /// Evaluate our frozen per-session eviction probe in a single target session.
-    fn eval_session_probe(&mut self, session_id: &str) -> Option<Value> {
-        let expr = format!(
-            "(() => {{ const fn = globalThis[\"{}\"]; return typeof fn === 'function' ? fn() : null; }})()",
-            self.probe_key
-        );
-        let res = self
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": expr, "returnByValue": true }),
-                Some(session_id),
-            )
-            .ok()?;
-        let val = res.get("result")?.get("value")?;
-        if val.is_object() && val.get("verified").and_then(Value::as_bool) == Some(true) {
-            Some(val.clone())
-        } else {
-            None
+    /// Pump pending CDP events (proxy auth, `Fetch.requestPaused`, `Network.webSocket*`,
+    /// `WebAudio.*`, `Target.attachedToTarget`) for `rounds` round-trips.
+    pub fn pump_events(&mut self, session_id: &str, rounds: usize) {
+        for _ in 0..rounds {
+            let _ = self.call("Page.getFrameTree", json!({}), Some(session_id));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
+    /// Probe a single frame inside a pristine V8 isolated world (`Page.createIsolatedWorld`),
+    /// immune to page JS prototype/global tampering. Returns `None` on ANY error or missing bool.
+    fn probe_frame_isolated(
+        &mut self,
+        session_id: &str,
+        frame_id: &str,
+    ) -> Option<(bool, bool, bool)> {
+        let world = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": "rb-evict-isolated",
+                    "grantUniveralAccess": false
+                }),
+                Some(session_id),
+            )
+            .ok()?;
+        let ctx_id = world.get("executionContextId")?.as_i64()?;
+        let res = self
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "contextId": ctx_id,
+                    "expression": ISOLATED_DOM_PROBE_JS,
+                    "returnByValue": true
+                }),
+                Some(session_id),
+            )
+            .ok()?;
+        let v = res.get("result")?.get("value")?;
+        let media = v.get("media")?.as_bool()?;
+        let form_dirty = v.get("formDirty")?.as_bool()?;
+        let notifications = v.get("notifications")?.as_bool()?;
+        Some((media, form_dirty, notifications))
+    }
+
     /// B1 #5 browser-owned cross-frame / OOPIF live tab state probe:
-    /// Probes main frame, all same-origin subframes, AND every auto-attached cross-origin OOPIF
-    /// target for media, Web Audio, WebSocket, WebRTC, notifications, and dirty forms.
-    /// Fails closed to `SignalState::Unknown` whenever any frame or OOPIF is unverified or
-    /// unattached so `ResourceGovernor` NEVER silently evicts an active tab!
+    /// - Reconciles ALL browser `iframe` targets (`Target.getTargets`) against attached sessions
+    ///   and verifies explicit CDP ACKs for `Fetch`/`Page`/`Network`/`WebAudio` on every session.
+    /// - Reads WebSocket & Web Audio live state strictly from browser-owned CDP events.
+    /// - Probes EVERY frame in EVERY session's `Page.getFrameTree` inside a pristine isolated V8
+    ///   world (`Page.createIsolatedWorld`), requiring complete typed boolean responses.
+    /// - Fails closed to `SignalState::Unknown` whenever ANY target, acknowledgment, or frame
+    ///   probe is missing or fails.
     pub fn probe_live_tab_state(
         &mut self,
         session_id: &str,
@@ -853,98 +981,154 @@ impl CdpPipeClient {
             SignalState::Inactive
         };
 
-        // Round-trip `Page.getFrameTree` to flush pending `Target.attachedToTarget` / `Target.detachedFromTarget` events.
-        if self
-            .call("Page.getFrameTree", json!({}), Some(session_id))
-            .is_err()
-        {
+        // 1. Flush pending CDP events and discover ALL live `iframe` targets from the browser.
+        let Ok(targets) = self.call("Target.getTargets", json!({}), None) else {
+            return probe;
+        };
+        let browser_iframe_target_ids: HashSet<String> = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "iframe")
+            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+            .collect();
+
+        // 2. Verify main session exists and has acknowledged browser-owned domain enablement.
+        let Some(main_state) = self.sessions.get(session_id) else {
+            return probe;
+        };
+        if !main_state.is_fully_instrumented() {
             return probe;
         }
 
-        let Some(main_val) = self.eval_session_probe(session_id) else {
-            // Main frame lacked verified preload hook -> stay fail-closed (`Unknown`).
-            return probe;
-        };
+        // 3. Reconcile EVERY browser `iframe` target against our attached, fully ACKed OOPIF sessions!
+        let mut attached_oopif_tids = HashSet::new();
+        let mut oopif_sids = Vec::new();
+        let mut any_oopif_unverified = false;
 
-        let mut media = main_val["media"].as_bool().unwrap_or(false)
-            || main_val["webrtc"].as_bool().unwrap_or(false);
-        let mut web_audio = main_val["webAudio"].as_bool().unwrap_or(false);
-        let mut websocket = main_val["websocket"].as_bool().unwrap_or(false);
-        let mut notifications = main_val["notifications"].as_bool().unwrap_or(false);
-        let mut form_dirty = main_val["formDirty"].as_bool().unwrap_or(false);
-        let mut child_work = main_val["sameOriginChildWork"].as_bool().unwrap_or(false);
-        let mut unverified_child = main_val["unverifiedSameOriginChild"]
-            .as_bool()
-            .unwrap_or(false);
-        let mut expected_oopifs = main_val["crossOriginChildCount"].as_u64().unwrap_or(0) as usize;
-
-        // Probe every auto-attached cross-origin OOPIF target!
-        let oopif_sids: Vec<String> = self.child_iframe_sessions.keys().cloned().collect();
-        let mut verified_oopifs = 0usize;
-        for oopif_sid in oopif_sids {
-            match self.eval_session_probe(&oopif_sid) {
-                Some(sub) => {
-                    verified_oopifs += 1;
-                    let sub_media = sub["media"].as_bool().unwrap_or(false)
-                        || sub["webrtc"].as_bool().unwrap_or(false);
-                    let sub_wa = sub["webAudio"].as_bool().unwrap_or(false);
-                    let sub_ws = sub["websocket"].as_bool().unwrap_or(false);
-                    let sub_notif = sub["notifications"].as_bool().unwrap_or(false);
-                    let sub_dirty = sub["formDirty"].as_bool().unwrap_or(false);
-                    let sub_child_work = sub["sameOriginChildWork"].as_bool().unwrap_or(false);
-
-                    if sub_media {
-                        media = true;
-                    }
-                    if sub_wa {
-                        web_audio = true;
-                    }
-                    if sub_ws {
-                        websocket = true;
-                    }
-                    if sub_notif {
-                        notifications = true;
-                    }
-                    if sub_dirty {
-                        form_dirty = true;
-                    }
-                    if sub_media || sub_wa || sub_ws || sub_notif || sub_dirty || sub_child_work {
-                        child_work = true;
-                    }
-                    if sub["unverifiedSameOriginChild"].as_bool().unwrap_or(false) {
-                        unverified_child = true;
-                    }
-                    expected_oopifs += sub["crossOriginChildCount"].as_u64().unwrap_or(0) as usize;
+        for (sid, st) in &self.sessions {
+            if st.is_oopif {
+                attached_oopif_tids.insert(st.target_id.clone());
+                if !st.is_fully_instrumented() {
+                    any_oopif_unverified = true;
                 }
-                None => {
-                    unverified_child = true;
+                oopif_sids.push(sid.clone());
+            }
+        }
+        for tid in &browser_iframe_target_ids {
+            if !attached_oopif_tids.contains(tid) {
+                // An OOPIF exists in Chromium that is NOT attached/instrumented -> FAIL CLOSED!
+                any_oopif_unverified = true;
+            }
+        }
+
+        // 4. Aggregate browser-owned WebSocket & Web Audio state across main + all OOPIF sessions.
+        let mut websocket_active = !main_state.open_websockets.is_empty();
+        let mut webaudio_active = !main_state.running_audio_contexts.is_empty();
+        let mut child_active = false;
+
+        for oopif_sid in &oopif_sids {
+            if let Some(st) = self.sessions.get(oopif_sid) {
+                if !st.open_websockets.is_empty() {
+                    websocket_active = true;
+                    child_active = true;
+                }
+                if !st.running_audio_contexts.is_empty() {
+                    webaudio_active = true;
+                    child_active = true;
                 }
             }
         }
 
-        let to_sig = |b: bool| {
-            if b {
+        // 5. Probe EVERY frame in the main target's frame tree inside isolated V8 worlds!
+        let Ok(main_tree) = self.call("Page.getFrameTree", json!({}), Some(session_id)) else {
+            return probe;
+        };
+        let mut main_frames = Vec::new();
+        collect_frame_ids(&main_tree["frameTree"], &mut main_frames);
+        if main_frames.is_empty() {
+            return probe;
+        }
+
+        let mut media_active = false;
+        let mut form_dirty = false;
+        let mut notif_active = false;
+        let mut any_frame_failed = false;
+
+        for (idx, fid) in main_frames.iter().enumerate() {
+            match self.probe_frame_isolated(session_id, fid) {
+                Some((m, d, n)) => {
+                    if m {
+                        media_active = true;
+                    }
+                    if d {
+                        form_dirty = true;
+                    }
+                    if n {
+                        notif_active = true;
+                    }
+                    if idx > 0 && (m || d || n) {
+                        child_active = true;
+                    }
+                }
+                None => {
+                    any_frame_failed = true;
+                }
+            }
+        }
+
+        // 6. Probe EVERY frame in EVERY attached OOPIF target's frame tree inside isolated V8 worlds!
+        for oopif_sid in &oopif_sids {
+            let Ok(sub_tree) = self.call("Page.getFrameTree", json!({}), Some(oopif_sid)) else {
+                any_oopif_unverified = true;
+                continue;
+            };
+            let mut sub_frames = Vec::new();
+            collect_frame_ids(&sub_tree["frameTree"], &mut sub_frames);
+            if sub_frames.is_empty() {
+                any_oopif_unverified = true;
+                continue;
+            }
+            for fid in sub_frames {
+                match self.probe_frame_isolated(oopif_sid, &fid) {
+                    Some((m, d, n)) => {
+                        if m {
+                            media_active = true;
+                            child_active = true;
+                        }
+                        if d {
+                            form_dirty = true;
+                            child_active = true;
+                        }
+                        if n {
+                            notif_active = true;
+                            child_active = true;
+                        }
+                    }
+                    None => {
+                        any_oopif_unverified = true;
+                    }
+                }
+            }
+        }
+
+        let to_sig = |active: bool, uncertain: bool| {
+            if active {
                 SignalState::Active
+            } else if uncertain {
+                SignalState::Unknown
             } else {
                 SignalState::Inactive
             }
         };
 
-        probe.media_playing = to_sig(media);
-        probe.web_audio_active = to_sig(web_audio);
-        probe.websocket_open = to_sig(websocket);
-        probe.notifications_allowed = to_sig(notifications);
-        probe.form_dirty = to_sig(form_dirty);
-
-        // Fail-closed: if ANY cross-origin iframe is unattached/unverified or any same-origin
-        // child lacked our preload probe, mark `cross_origin_frame_work = SignalState::Unknown`!
-        probe.cross_origin_frame_work = if child_work {
-            SignalState::Active
-        } else if unverified_child || verified_oopifs < expected_oopifs {
-            SignalState::Unknown
-        } else {
-            SignalState::Inactive
-        };
+        let dom_uncertain = any_frame_failed || any_oopif_unverified;
+        probe.media_playing = to_sig(media_active, dom_uncertain);
+        probe.form_dirty = to_sig(form_dirty, dom_uncertain);
+        probe.notifications_allowed = to_sig(notif_active, dom_uncertain);
+        probe.websocket_open = to_sig(websocket_active, any_oopif_unverified);
+        probe.web_audio_active = to_sig(webaudio_active, any_oopif_unverified);
+        probe.cross_origin_frame_work = to_sig(child_active, dom_uncertain);
 
         probe
     }
@@ -980,6 +1164,8 @@ mod tests {
     fn validates_strict_proxy_origin_matching() {
         assert!(is_our_proxy_origin("http://127.0.0.1:41234", 41234));
         assert!(is_our_proxy_origin("127.0.0.1:41234", 41234));
+        assert!(!is_our_proxy_origin("https://127.0.0.1:41234", 41234));
+        assert!(!is_our_proxy_origin("http://127.0.0.1:41234/path", 41234));
         assert!(!is_our_proxy_origin("http://127.0.0.1:41235", 41234));
         assert!(!is_our_proxy_origin("http://evil.example:41234", 41234));
         assert!(!is_our_proxy_origin(

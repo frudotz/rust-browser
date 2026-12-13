@@ -298,6 +298,16 @@ fn b1_authenticated_ipc_missing_worker_fail_closed_ephemeral_cleanup_and_backpre
 }
 
 #[cfg(target_os = "macos")]
+fn compute_ws_accept(sec_key: &str) -> String {
+    use base64::Engine as _;
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(sec_key.trim().as_bytes());
+    h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(h.finalize())
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form() {
     use std::io::{Read, Write};
@@ -312,18 +322,36 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     );
 
     let stop = Arc::new(AtomicBool::new(false));
-    let secret_hits = Arc::new(AtomicUsize::new(0));
+    let secret_v4_hits = Arc::new(AtomicUsize::new(0));
+    let secret_v6_hits = Arc::new(AtomicUsize::new(0));
+    let ws_handshake_completed = Arc::new(AtomicUsize::new(0));
 
-    // 1. Secret / forbidden local server (NOT in allowed_loopback_ports) — MUST receive 0 hits!
-    let secret_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let secret_port = secret_listener.local_addr().unwrap().port();
-    secret_listener.set_nonblocking(true).unwrap();
-    let stop_secret = Arc::clone(&stop);
-    let hits_secret = Arc::clone(&secret_hits);
-    let secret_thread = thread::spawn(move || {
-        while !stop_secret.load(Ordering::Acquire) {
-            if let Ok((mut s, _)) = secret_listener.accept() {
-                hits_secret.fetch_add(1, Ordering::SeqCst);
+    // 1a. Forbidden IPv4 listener (NOT in allowed_loopback_ports) — MUST receive 0 hits!
+    let secret_v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let secret_v4_port = secret_v4_listener.local_addr().unwrap().port();
+    secret_v4_listener.set_nonblocking(true).unwrap();
+    let stop_sv4 = Arc::clone(&stop);
+    let hits_sv4 = Arc::clone(&secret_v4_hits);
+    let secret_v4_thread = thread::spawn(move || {
+        while !stop_sv4.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = secret_v4_listener.accept() {
+                hits_sv4.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSECRET");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    // 1b. Forbidden IPv6 `[::1]` listener (NOT in allowed_loopback_ports) — MUST receive 0 hits!
+    let secret_v6_listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let secret_v6_port = secret_v6_listener.local_addr().unwrap().port();
+    secret_v6_listener.set_nonblocking(true).unwrap();
+    let stop_sv6 = Arc::clone(&stop);
+    let hits_sv6 = Arc::clone(&secret_v6_hits);
+    let secret_v6_thread = thread::spawn(move || {
+        while !stop_sv6.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = secret_v6_listener.accept() {
+                hits_sv6.fetch_add(1, Ordering::SeqCst);
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSECRET");
             }
             thread::sleep(Duration::from_millis(10));
@@ -360,11 +388,12 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         }
     });
 
-    // 3. Primary fixture server (`http://127.0.0.1:<fixture_port>`).
+    // 3. Primary fixture server (`http://127.0.0.1:<fixture_port>`) with genuine RFC 6455 WS upgrade!
     let fix_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture_port = fix_listener.local_addr().unwrap().port();
     fix_listener.set_nonblocking(true).unwrap();
     let stop_fix = Arc::clone(&stop);
+    let ws_ok_counter = Arc::clone(&ws_handshake_completed);
     let fix_thread = thread::spawn(move || {
         while !stop_fix.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = fix_listener.accept() {
@@ -372,38 +401,55 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut req_buf = [0u8; 4096];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
 
                 if req.starts_with("GET /ws ") {
-                    // Hold WebSocket upgrade socket open in its own thread so ws.readyState stays CONNECTING (0).
-                    thread::spawn(move || {
-                        let _keep = stream;
-                        thread::sleep(Duration::from_millis(1200));
-                    });
+                    // Complete a genuine RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade!
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let accept = compute_ws_accept(&key);
+                    let upgrade = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(upgrade.as_bytes()).is_ok() && stream.flush().is_ok() {
+                        ws_ok_counter.fetch_add(1, Ordering::SeqCst);
+                        thread::spawn(move || {
+                            let _keep = stream;
+                            thread::sleep(Duration::from_millis(1500));
+                        });
+                    }
                     continue;
                 }
 
                 let resp = if req.starts_with("GET /redirect-secret ") {
                     format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_v4_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
                 } else {
                     let body = if req.starts_with("GET /clean ") {
                         "<!doctype html><html><head><title>Clean</title></head><body><p>Idle</p></body></html>".to_string()
-                    } else if req.starts_with("GET /dirty-main ") {
+                    } else if req.starts_with("GET /dirty-and-escape ") {
                         format!(
-                            r#"<!doctype html><html><head><title>B1 Escape + Dirty</title></head><body>
+                            r#"<!doctype html><html><head><title>B1 Escape + Tamper</title></head><body>
                             <textarea id="draft">Initial</textarea>
                             <script>
                               document.getElementById('draft').value = 'Unsaved user work';
-                              window.__escapesDone = false;
-                              Promise.allSettled([
-                                fetch('http://127.0.0.1:{secret_port}/exfil'),
-                                fetch('http://[::1]:{secret_port}/exfil'),
-                                fetch('http://169.254.169.254/latest/meta-data/'),
-                                fetch('http://127.0.0.1:{fixture_port}/ads/banner.js'),
-                              ]).then(() => {{ window.__escapesDone = true; }});
-                              try {{ new WebSocket('ws://127.0.0.1:{secret_port}/ws'); }} catch (_) {{}}
+                              // Hostile page attempts to blind main-world DOM probes:
+                              Array.prototype.some = () => false;
+                              document.querySelectorAll = () => [];
+                              // Attempt SSRF escapes across IPv4, IPv6, IMDS, WebSocket, and blocked ad path:
+                              fetch('http://127.0.0.1:{secret_v4_port}/exfil').catch(() => {{}});
+                              fetch('http://[::1]:{secret_v6_port}/exfil').catch(() => {{}});
+                              fetch('http://169.254.169.254/latest/meta-data/').catch(() => {{}});
+                              fetch('http://127.0.0.1:{fixture_port}/ads/banner.js').catch(() => {{}});
+                              try {{ new WebSocket('ws://127.0.0.1:{secret_v4_port}/ws'); }} catch (_) {{}}
+                              try {{ new WebSocket('ws://[::1]:{secret_v6_port}/ws'); }} catch (_) {{}}
                             </script></body></html>"#
                         )
                     } else if req.starts_with("GET /oopif-clean ") {
@@ -416,7 +462,11 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
                         )
                     } else if req.starts_with("GET /websocket-live ") {
                         format!(
-                            r#"<!doctype html><html><body><script>window.__ws = new WebSocket('ws://127.0.0.1:{fixture_port}/ws');</script></body></html>"#
+                            r#"<!doctype html><html><body><script>
+                              window.__ws = new WebSocket('ws://127.0.0.1:{fixture_port}/ws');
+                              // Page tries to hide WebSocket from main-world JS:
+                              window.WebSocket = function() {{ throw new Error('hidden'); }};
+                            </script></body></html>"#
                         )
                     } else {
                         "<!doctype html><html><body>OK</body></html>".to_string()
@@ -457,14 +507,18 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         CdpPipeClient::launch(agent_profile, cfg).expect("launch Chrome over FD 3/4 pipe + proxy");
     let sid = cdp.attach_initial_page().expect("attach initial page");
 
-    // 1. Dangerous schemes, IMDS, AND disallowed loopback port rejected BEFORE navigation (B1 #2)!
+    // 1. Dangerous schemes, IMDS, AND disallowed loopback ports rejected BEFORE navigation (B1 #2)!
     assert!(cdp.safe_navigate(&sid, "file:///etc/passwd").is_err());
     assert!(
         cdp.safe_navigate(&sid, "https://169.254.169.254/latest/meta-data/")
             .is_err()
     );
     assert!(matches!(
-        cdp.safe_navigate(&sid, &format!("http://127.0.0.1:{secret_port}/steal")),
+        cdp.safe_navigate(&sid, &format!("http://127.0.0.1:{secret_v4_port}/steal")),
+        Err(CdpError::LoopbackPortDenied(_))
+    ));
+    assert!(matches!(
+        cdp.safe_navigate(&sid, &format!("http://[::1]:{secret_v6_port}/steal")),
         Err(CdpError::LoopbackPortDenied(_))
     ));
 
@@ -497,39 +551,40 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     );
     assert_eq!(plan_clean.evict_tab_ids, vec!["chrome-clean".to_string()]);
 
-    // 3. Dirty page + SSRF subresources + WebSocket to secret_port + adblock target!
-    let dirty_url = format!("http://127.0.0.1:{fixture_port}/dirty-main");
+    // 3. Tamper-resistant isolated-world probe + browser-side Fetch.requestPaused & proxy blocking!
+    let dirty_url = format!("http://127.0.0.1:{fixture_port}/dirty-and-escape");
     cdp.safe_navigate(&sid, &dirty_url).unwrap();
     assert!(cdp.wait_url_complete(&sid, &dirty_url, 80));
-    assert!(cdp.wait_js_true(&sid, "window.__escapesDone === true", 100));
+    cdp.pump_events(&sid, 15);
     let dirty_probe = cdp.probe_live_tab_state(&sid, false, false);
+    // Page overwrote `Array.prototype.some` and `document.querySelectorAll`, yet isolated-world probe STILL detects dirty form!
     assert_eq!(dirty_probe.form_dirty, SignalState::Active);
     assert!(dirty_probe.is_protected());
     assert!(
-        cdp.proxy_stats().blocked_policy.load(Ordering::Relaxed) >= 2,
-        "expected proxy to block SSRF subresource/WS attempts"
+        cdp.cdp_blocked_requests() >= 4,
+        "expected Fetch.requestPaused to block IPv4/IPv6/IMDS/adblock subresources, got {}",
+        cdp.cdp_blocked_requests()
     );
     assert!(
-        cdp.proxy_stats().blocked_adblock.load(Ordering::Relaxed) >= 1,
-        "expected adblock-rust to block /ads/banner.js"
+        cdp.proxy_stats().blocked_policy.load(Ordering::Relaxed) >= 2,
+        "expected rb-net-proxy to block IPv4 & IPv6 WebSocket CONNECT escapes"
     );
 
-    // 4. HTTP 302 redirect to secret_port is blocked inside rb-net-proxy before Chrome follows it!
+    // 4. HTTP 302 redirect to secret_v4_port blocked inside rb-net-proxy before Chrome follows it!
     let redir_url = format!("http://127.0.0.1:{fixture_port}/redirect-secret");
     let _ = cdp.safe_navigate(&sid, &redir_url);
     for _ in 0..40 {
-        let _ = cdp.wait_document_complete(&sid, 1);
+        cdp.pump_events(&sid, 1);
         if cdp.proxy_stats().blocked_redirect.load(Ordering::Relaxed) >= 1 {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
     }
     assert!(
         cdp.proxy_stats().blocked_redirect.load(Ordering::Relaxed) >= 1,
-        "expected proxy to block 302 redirect to secret_port"
+        "expected proxy to block 302 redirect to secret_v4_port"
     );
 
-    // 5. Real cross-origin OOPIF (`127.0.0.1` -> `localhost`): clean OOPIF is verified Inactive!
+    // 5. Real cross-origin OOPIF (`127.0.0.1` -> `localhost`): clean OOPIF verified Inactive!
     let oopif_clean_url = format!("http://127.0.0.1:{fixture_port}/oopif-clean");
     cdp.safe_navigate(&sid, &oopif_clean_url).unwrap();
     assert!(cdp.wait_url_complete(&sid, &oopif_clean_url, 80));
@@ -563,10 +618,7 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         thread::sleep(Duration::from_millis(20));
     }
     let oopif_dirty_probe = cdp.probe_live_tab_state(&sid, false, false);
-    assert!(
-        cdp.attached_oopif_count() >= 1,
-        "expected real cross-origin OOPIF to attach"
-    );
+    assert!(cdp.attached_oopif_count() >= 1);
     assert_eq!(oopif_dirty_probe.form_dirty, SignalState::Active);
     assert_eq!(
         oopif_dirty_probe.cross_origin_frame_work,
@@ -586,10 +638,21 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
     assert!(plan_oopif.evict_tab_ids.is_empty());
     assert!(plan_oopif.queue_new_work);
 
-    // 7. Live WebSocket in page -> routed via CONNECT proxy & detected as SignalState::Active -> PROTECTED (B1 #5)!
+    // 7. Genuine established RFC 6455 WebSocket (HTTP 101 upgrade) -> browser-owned `Network` detects
+    //    `websocket_open == Active` EVEN AFTER page overwrites `window.WebSocket`!
     let ws_url = format!("http://127.0.0.1:{fixture_port}/websocket-live");
     cdp.safe_navigate(&sid, &ws_url).unwrap();
     assert!(cdp.wait_url_complete(&sid, &ws_url, 80));
+    for _ in 0..40 {
+        cdp.pump_events(&sid, 1);
+        if ws_handshake_completed.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+    }
+    assert!(
+        ws_handshake_completed.load(Ordering::SeqCst) >= 1,
+        "expected genuine RFC 6455 HTTP 101 WebSocket upgrade to complete"
+    );
     let ws_probe = cdp.probe_live_tab_state(&sid, false, false);
     assert_eq!(ws_probe.websocket_open, SignalState::Active);
     assert!(ws_probe.is_protected());
@@ -598,16 +661,22 @@ fn b1_real_chrome_private_cdp_pipe_blocks_untrusted_nav_and_protects_dirty_form(
         "expected WebSocket to route through authenticated CONNECT tunnel"
     );
 
-    // 8. ZERO bytes EVER reached `secret_port` despite redirects, subresources, IPv6, and WebSocket escapes!
+    // 8. ZERO bytes EVER reached EITHER forbidden IPv4 OR IPv6 listener!
     assert_eq!(
-        secret_hits.load(Ordering::SeqCst),
+        secret_v4_hits.load(Ordering::SeqCst),
         0,
-        "B1 #2 ESCAPE: forbidden secret_port received traffic from Chrome!"
+        "B1 #2 ESCAPE: forbidden IPv4 secret_v4_port received traffic!"
+    );
+    assert_eq!(
+        secret_v6_hits.load(Ordering::SeqCst),
+        0,
+        "B1 #2 ESCAPE: forbidden IPv6 secret_v6_port received traffic!"
     );
 
     cdp.close();
     stop.store(true, Ordering::Release);
-    let _ = secret_thread.join();
+    let _ = secret_v4_thread.join();
+    let _ = secret_v6_thread.join();
     let _ = cross_thread.join();
     let _ = fix_thread.join();
 }

@@ -19,7 +19,8 @@ This file summarizes the third-party licenses applicable to the `rust-browser` w
 - **`tauri-apps/cef-rs`** — `MIT OR Apache-2.0`.
 - **Zed GPUI (`zed-industries/gpui`)** — `Apache-2.0` (with GPL-3.0 `ztracing` excluded via clean-room no-op stub).
 - **Dioxus Blitz & AnyRender (`DioxusLabs/blitz`, `DioxusLabs/anyrender`)** — `MIT OR Apache-2.0`; transitive **Servo Stylo (`style`)** — `MPL-2.0`.
-- **Brave `adblock-rust`** — `MPL-2.0`.
+- **Brave `adblock-rust` (`adblock 0.13.7`, active in `rb-net-proxy` / `rb-cdp`)** — `MPL-2.0`.
+- **`httparse 1.10.1` (active in `rb-net-proxy`)** — `MIT OR Apache-2.0`.
 - **Vercel `agent-browser` (accessibility snapshot & ref design)** — `Apache-2.0` (see [`NOTICE`](NOTICE)).
 - **Sparkle (macOS updater, planned Stage D)** — `MIT`.
 

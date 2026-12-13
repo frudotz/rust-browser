@@ -8,6 +8,7 @@ description = "Mandatory local pinned-IP SSRF/redirect/adblock enforcement proxy
 [dependencies]
 adblock.workspace = true
 base64.workspace = true
+httparse.workspace = true
 rb-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true

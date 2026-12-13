@@ -40,6 +40,7 @@ impl ContentFilter {
     }
 
     /// Returns `true` if the request matches a blocking filter without an overriding exception.
+    /// Fails closed (`true`) when rules are active and the URL cannot be parsed by `adblock`.
     pub fn is_blocked(
         &self,
         url: &str,
@@ -51,7 +52,7 @@ impl ContentFilter {
             return false;
         }
         let Ok(req) = Request::new(url, source_url, request_type, method) else {
-            return false;
+            return true;
         };
         self.engine.check_network_request(&req).should_block()
     }

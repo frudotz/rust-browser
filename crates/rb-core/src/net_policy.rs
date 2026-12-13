@@ -93,8 +93,9 @@ fn is_blocked_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
         || v4.is_documentation()
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 Relay Anycast (deprecated)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
-        || o[0] >= 240 // 240.0.0.0/4 reserved
+        || o[0] >= 240 // 240.0.0.0/4 reserved & 255.255.255.255/32
 }
 
 fn is_blocked_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
@@ -109,6 +110,10 @@ fn is_blocked_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
     if segs[0..6] == [0, 0, 0, 0, 0, 0] {
         return true;
     }
+    // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return true;
+    }
     v6.is_unspecified()
         || v6.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
@@ -119,7 +124,9 @@ fn is_blocked_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
         || (segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000) // 2001::/23 IETF protocol / Teredo / benchmarking / ORCHID
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
         || segs[0] == 0x2002 // 2002::/16 6to4
-        || segs[0] == 0x3fff // 3fff::/20 documentation (RFC 9637)
+        || (segs[0] == 0x2620 && segs[1] == 0x004f && segs[2] == 0x8000) // 2620:4f:8000::/48 Direct Delegation AS112
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000) // 3fff::/20 documentation (RFC 9637)
+        || segs[0] == 0x5f00 // 5f00::/16 SRv6 SIDs (RFC 9602)
 }
 
 fn is_blocked_hostname(host: &str, allow_loopback: bool) -> bool {

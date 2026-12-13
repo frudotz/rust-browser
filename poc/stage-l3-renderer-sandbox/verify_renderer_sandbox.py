@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platform.system())
@@ -67,32 +69,147 @@ def powershell(script):
                    "[System.Text.UTF8Encoding]::new(); " + script])
 
 
-def process_tree(root):
-    children, commands = {}, {}
-    if HOST == "windows":
-        rows = json.loads(powershell(
-            "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,"
-            "CommandLine | ConvertTo-Json -Compress"))
-        for row in rows:
-            pid = row["ProcessId"]
-            commands[pid] = row["CommandLine"]
-            children.setdefault(row["ParentProcessId"], []).append(pid)
+def _linux_stat_identity(stat):
+    end = stat.rfind(b")")
+    require(end >= 0, "invalid process snapshot")
+    fields = stat[end + 1:].split()
+    require(len(fields) > 19 and fields[0] not in (b"X", b"x", b"Z"),
+            "process is no longer active")
+    return int(fields[1]), int(fields[19])
+
+
+def _linux_processes():
+    records = {}
+    root_fd = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for entry in os.scandir(root_fd):
+            if not entry.name.isdigit():
+                continue
+            proc_fd = None
+            try:
+                proc_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+                                  | os.O_NOFOLLOW, dir_fd=root_fd)
+                stat_fd = os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
+                with os.fdopen(stat_fd, "rb") as stream:
+                    before = _linux_stat_identity(stream.read())
+                cmd_fd = os.open("cmdline", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
+                with os.fdopen(cmd_fd, "rb") as stream:
+                    raw_args = stream.read()
+                stat_fd = os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)
+                with os.fdopen(stat_fd, "rb") as stream:
+                    after = _linux_stat_identity(stream.read())
+                if before != after:
+                    continue
+                args = [part.decode("utf-8", "surrogateescape")
+                        for part in raw_args.rstrip(b"\0").split(b"\0") if part]
+                records[int(entry.name)] = (before[0], before[1], args)
+            except (OSError, ValueError, IndexError):
+                continue
+            finally:
+                if proc_fd is not None:
+                    os.close(proc_fd)
+    finally:
+        os.close(root_fd)
+    return records
+
+
+def _windows_filetime(value):
+    if isinstance(value, datetime):
+        created = value
     else:
-        for line in output(["ps", "-axww", "-o", "pid=,ppid=,command="]).splitlines():
-            parts = line.split(None, 2)
-            if len(parts) >= 2:
-                pid = int(parts[0])
-                commands[pid] = parts[2] if len(parts) == 3 else None
-                children.setdefault(int(parts[1]), []).append(pid)
-    tree, identities, pending = {}, {}, [root]
+        text = str(value)
+        if re.fullmatch(r"\d{14}\.\d{6}[+-]\d{3}", text):
+            created = datetime.strptime(text[:14] + text[15:21], "%Y%m%d%H%M%S%f")
+            offset = int(text[22:25]) * (1 if text[21] == "+" else -1)
+            created = created.replace(tzinfo=timezone(timedelta(minutes=offset)))
+        elif text.startswith("/Date(") and text.endswith(")/"):
+            millis = int(text[6:-2])
+            created = datetime.fromtimestamp(millis / 1000, timezone.utc)
+        else:
+            created = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    delta = created.astimezone(timezone.utc) - datetime(1601, 1, 1, tzinfo=timezone.utc)
+    return ((delta.days * 86400 + delta.seconds) * 10_000_000
+            + delta.microseconds * 10)
+
+
+def _windows_processes():
+    rows = json.loads(powershell(
+        "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,"
+        "CreationDate,CommandLine) | ConvertTo-Json -Compress"))
+    if isinstance(rows, dict):
+        rows = [rows]
+    records = {}
+    for row in rows:
+        pid = int(row["ProcessId"])
+        parent = int(row["ParentProcessId"])
+        start_time = _windows_filetime(row["CreationDate"])
+        args = str(row.get("CommandLine") or "").split()
+        records[pid] = (parent, start_time, args)
+    return records
+
+
+def _macos_processes():
+    records = {}
+    for line in output(["ps", "-axww", "-o", "pid=,ppid=,lstart=,command="]).splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 7:
+            continue
+        pid, parent = int(parts[0]), int(parts[1])
+        started = datetime.strptime(" ".join(parts[2:7]), "%a %b %d %H:%M:%S %Y")
+        args = parts[7].split() if len(parts) == 8 else []
+        records[pid] = (parent, int(started.timestamp()), args)
+    return records
+
+
+def _process_snapshot():
+    if HOST == "linux":
+        return _linux_processes()
+    if HOST == "windows":
+        return _windows_processes()
+    return _macos_processes()
+
+
+def process_tree(root):
+    records = _process_snapshot()
+    children = {}
+    for pid, (parent, _, _) in records.items():
+        children.setdefault(parent, []).append(pid)
+    tree, identities, parents, pending = {}, {}, {}, [root]
     while pending:
         pid = pending.pop()
-        require(commands.get(pid) and pid not in tree, "incomplete process tree")
-        tree[pid] = commands[pid].split()
-        if pid == root or "--type=renderer" in tree[pid]:
-            identities[pid] = process_identity(pid)
+        require(pid in records and pid not in tree, "incomplete process tree")
+        parent, start_time, args = records[pid]
+        require(args, "incomplete process tree")
+        tree[pid] = args
+        identities[pid] = start_time
+        parents[pid] = parent
         pending.extend(children.get(pid, []))
-    return tree, identities
+    if HOST == "macos":
+        for pid, start_time in identities.items():
+            kernel_start_time = process_identity(pid)
+            require(kernel_start_time // 1_000_000 == start_time,
+                    "process identity changed during discovery")
+            identities[pid] = kernel_start_time
+        after = _process_snapshot()
+        require(all(after.get(pid) == records[pid] for pid in tree),
+                "process tree changed during discovery")
+    return tree, identities, parents
+
+
+def validate_parent_chain(pid, root, parents, identities):
+    require(pid != root, "renderer is not a browser descendant")
+    seen = set()
+    child = pid
+    while child != root:
+        require(child not in seen and child in parents and child in identities,
+                "incomplete renderer ancestry")
+        seen.add(child)
+        parent = parents[child]
+        require(parent in identities and identities[parent] <= identities[child],
+                "parent process identity is newer than child")
+        child = parent
 
 
 def cef_library(pid):
@@ -156,13 +273,15 @@ class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
 
 
 def inspect_tree(browser, binary, negative):
-    tree, identities = process_tree(browser.pid)
+    tree, identities, parents = process_tree(browser.pid)
     pids = sorted(pid for pid, args in tree.items()
                   if pid != browser.pid and "--type=renderer" in args)
     require(pids, "no live renderer descendants")
-    require(set(identities) == {browser.pid, *pids}
-            and process_tree(browser.pid) == (tree, identities),
+    require(set(identities) == set(tree)
+            and process_tree(browser.pid) == (tree, identities, parents),
             "process tree changed during discovery")
+    for pid in pids:
+        validate_parent_chain(pid, browser.pid, parents, identities)
     if not negative:
         require(not any(token.split("=")[0] in {"--no-sandbox", "--disable-gpu-sandbox"}
                         for args in tree.values() for token in args),
@@ -217,7 +336,8 @@ def inspect_tree(browser, binary, negative):
                 ns = obs["different_namespaces"]
                 require(ns["pid"] and ns["net"], "missing PID or network isolation")
             if HOST == "windows":
-                require(obs["integrity_rid"] <= 0x1000 and obs["integrity_restricted"] is True
+                require(obs["integrity_rid"] in (0x0000, 0x1000)
+                        and obs["integrity_restricted"] is True
                         and obs["token_restricted_or_app_container"] is True
                         and (obs["app_container"] or obs["restricted_token"]),
                         "missing Windows integrity or token restriction")
@@ -225,10 +345,11 @@ def inspect_tree(browser, binary, negative):
                 require(any(t.startswith("--seatbelt-client=") for t in tree[pid]),
                         "missing Seatbelt client")
         renderers.append(obs)
-    after, after_identities = process_tree(browser.pid)
+    after, after_identities, after_parents = process_tree(browser.pid)
     require(pids == sorted(pid for pid, args in after.items() if "--type=renderer" in args)
             and all(tree[pid] == after[pid] for pid in pids)
             and after_identities == identities
+            and after_parents == parents
             and browser.poll() is None,
             "renderer tree changed during sampling")
     return {"browser_pid": browser.pid, "browser_start_time": identities[browser.pid],

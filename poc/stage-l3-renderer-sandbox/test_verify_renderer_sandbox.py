@@ -28,7 +28,8 @@ class NegativeControlTests(unittest.TestCase):
             }
 
         with patch.object(probe, "HOST", "linux"), \
-             patch.object(probe, "process_tree", return_value=(tree, {1: 10, 2: 20})), \
+             patch.object(probe, "process_tree",
+                          return_value=(tree, {1: 10, 2: 20}, {1: 0, 2: 1})), \
              patch.object(probe, "cef_library", return_value=Path("libcef.so")), \
              patch.object(probe, "verify_version"), \
              patch.object(probe, "cli", side_effect=fake_cli):
@@ -55,8 +56,8 @@ class NegativeControlTests(unittest.TestCase):
 
     def test_identity_change_after_discovery_fails_closed(self):
         tree = {1: ["cefclient"], 2: ["--type=renderer"]}
-        discovered = (tree, {1: 10, 2: 20})
-        changed = (tree, {1: 10, 2: 21})
+        discovered = (tree, {1: 10, 2: 20}, {1: 0, 2: 1})
+        changed = (tree, {1: 10, 2: 21}, {1: 0, 2: 1})
         with patch.object(probe, "HOST", "linux"), \
              patch.object(probe, "process_tree", side_effect=[discovered, changed]):
             with self.assertRaisesRegex(probe.ProbeError, "process tree changed during discovery"):
@@ -74,7 +75,8 @@ class NegativeControlTests(unittest.TestCase):
                 return 10 if pid == 1 else next(renderer_starts)
 
             with self.subTest(reason=reason), patch.object(probe, "HOST", "linux"), \
-                 patch.object(probe, "process_tree", return_value=(tree, {1: 10, 2: 20})), \
+                 patch.object(probe, "process_tree",
+                              return_value=(tree, {1: 10, 2: 20}, {1: 0, 2: 1})), \
                  patch.object(probe, "process_identity", side_effect=identity), \
                  patch.object(probe, "cef_library", return_value=Path("libcef.so")), \
                  patch.object(probe, "verify_version"), \
@@ -85,6 +87,33 @@ class NegativeControlTests(unittest.TestCase):
                     probe.inspect_tree(SimpleNamespace(pid=1), Path("cefclient"), False)
                 if cli.called:
                     self.assertEqual(cli.call_args.args[-2:], ("--start-time", "20"))
+
+    def test_recycled_parent_pid_newer_than_renderer_is_rejected(self):
+        with self.assertRaisesRegex(probe.ProbeError, "newer than child"):
+            probe.validate_parent_chain(
+                2, 1, {1: 0, 2: 1}, {1: 21, 2: 20},
+            )
+
+    def test_kernel_inspection_must_match_discovery_identity(self):
+        tree = {1: ["cefclient"], 2: ["--type=renderer"]}
+        with patch.object(probe, "HOST", "linux"), \
+             patch.object(probe, "process_tree",
+                          return_value=(tree, {1: 10, 2: 20}, {1: 0, 2: 1})), \
+             patch.object(probe, "process_identity", side_effect=lambda pid: pid * 10), \
+             patch.object(probe, "cef_library", return_value=Path("libcef.so")), \
+             patch.object(probe, "verify_version"), \
+             patch.object(probe, "cli", return_value={
+                 "observation": {"pid": 2, "start_time": 21},
+                 "sandbox_verified": True,
+             }):
+            with self.assertRaisesRegex(probe.ProbeError, "process identity mismatch"):
+                probe.inspect_tree(SimpleNamespace(pid=1), Path("cefclient"), False)
+
+    def test_windows_creation_date_is_normalized_to_filetime(self):
+        self.assertEqual(
+            probe._windows_filetime("20260102030405.000000+180"),
+            probe._windows_filetime("2026-01-02T00:04:05+00:00"),
+        )
 
     def test_linux_kernel_control_requires_an_observed_denial(self):
         data = {"scope": "KernelHarnessOnly", "sandbox_verified": True,

@@ -107,7 +107,7 @@ fn changed_process_identity_fails_closed() {
 }
 
 #[test]
-fn cri_requires_live_linux_and_windows_pairs() {
+fn cri_requires_live_linux_and_windows_pairs_but_accepts_reviewed_macos() {
     let out = Command::new(env!("CARGO_BIN_EXE_rb-cli"))
         .arg("cri-report")
         .output()
@@ -115,9 +115,9 @@ fn cri_requires_live_linux_and_windows_pairs() {
     assert!(out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let matrix = &report["renderer_sandbox_matrix"];
-    assert_eq!(matrix["macos"]["scope"], "KernelHarnessOnly");
-    assert_eq!(matrix["macos"]["sandbox_verified"], false);
-    assert_eq!(matrix["macos"]["negative_control_detected"], false);
+    assert_eq!(matrix["macos"]["scope"], "LiveCefRenderer");
+    assert_eq!(matrix["macos"]["sandbox_verified"], true);
+    assert_eq!(matrix["macos"]["negative_control_detected"], true);
     for os in ["linux", "windows"] {
         assert_eq!(matrix[os]["scope"], "KernelHarnessOnly");
     }

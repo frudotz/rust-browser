@@ -3,79 +3,89 @@
   "platform": "macos",
   "cef_version": "158.0.7",
   "chromium_version": "158.0.8127.108",
-  "renderer_pid": 73971,
+  "renderer_pid": 95000,
   "sandbox_verified": true,
   "negative_control_detected": true,
   "positive": {
-    "browser_pid": 73964,
+    "browser_pid": 94974,
+    "browser_start_time": 1797198999473827,
     "no_sandbox": false,
     "renderers": [
       {
         "file_write_data_denied": true,
         "network_outbound_denied": true,
-        "pid": 73971,
+        "pid": 95000,
         "process_fork_denied": true,
-        "seatbelt_profile_applied": true
+        "seatbelt_profile_applied": true,
+        "start_time": 1797198999925068
       },
       {
         "file_write_data_denied": true,
         "network_outbound_denied": true,
-        "pid": 73972,
+        "pid": 95001,
         "process_fork_denied": true,
-        "seatbelt_profile_applied": true
+        "seatbelt_profile_applied": true,
+        "start_time": 1797199000060172
       },
       {
         "file_write_data_denied": true,
         "network_outbound_denied": true,
-        "pid": 73973,
+        "pid": 95002,
         "process_fork_denied": true,
-        "seatbelt_profile_applied": true
+        "seatbelt_profile_applied": true,
+        "start_time": 1797199000075580
       },
       {
         "file_write_data_denied": true,
         "network_outbound_denied": true,
-        "pid": 73974,
+        "pid": 95003,
         "process_fork_denied": true,
-        "seatbelt_profile_applied": true
+        "seatbelt_profile_applied": true,
+        "start_time": 1797199000075803
       }
     ],
     "cef_module_verified": true,
     "fixture_js_executed": true
   },
   "negative": {
-    "browser_pid": 73992,
+    "browser_pid": 95064,
+    "browser_start_time": 1797199001126934,
     "no_sandbox": true,
     "renderers": [
       {
         "file_write_data_denied": false,
         "network_outbound_denied": false,
-        "pid": 73999,
+        "pid": 95071,
         "process_fork_denied": false,
         "seatbelt_profile_applied": false,
+        "start_time": 1797199001383420,
         "rejection_reason": "Seatbelt profile inactive"
       },
       {
         "file_write_data_denied": false,
         "network_outbound_denied": false,
-        "pid": 74000,
+        "pid": 95072,
         "process_fork_denied": false,
         "seatbelt_profile_applied": false,
+        "start_time": 1797199001510015,
         "rejection_reason": "Seatbelt profile inactive"
       },
       {
         "file_write_data_denied": false,
         "network_outbound_denied": false,
-        "pid": 74001,
+        "pid": 95073,
         "process_fork_denied": false,
         "seatbelt_profile_applied": false,
+        "start_time": 1797199001519993,
         "rejection_reason": "Seatbelt profile inactive"
       },
       {
         "file_write_data_denied": false,
         "network_outbound_denied": false,
-        "pid": 74002,
+        "pid": 95074,
         "process_fork_denied": false,
         "seatbelt_profile_applied": false,
+        "start_time": 1797199001520238,
         "rejection_reason": "Seatbelt profile inactive"
       }
     ],

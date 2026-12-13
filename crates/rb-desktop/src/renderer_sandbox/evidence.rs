@@ -66,7 +66,7 @@ impl WindowsRendererSandboxProof {
     }
 
     fn consistent(&self) -> bool {
-        self.integrity_restricted == (self.integrity_rid <= 0x1000)
+        self.integrity_restricted == matches!(self.integrity_rid, 0x0000 | 0x1000)
             && self.token_restricted_or_app_container
                 == (self.app_container || self.restricted_token)
     }
@@ -95,6 +95,7 @@ pub struct LinuxThreadObservation {
     pub tid: u32,
     pub start_time: u64,
     pub status: ProcStatusSandboxFields,
+    pub different_net_namespace: bool,
 }
 
 impl LinuxRendererSandboxProof {
@@ -114,6 +115,9 @@ impl LinuxRendererSandboxProof {
         }
         for thread in &self.threads {
             thread.status.verify()?;
+            if !thread.different_net_namespace {
+                return Err("every thread must use a separate network namespace");
+            }
         }
         Ok(())
     }
@@ -367,9 +371,9 @@ mod tests {
     #[test]
     fn checked_in_pair_requires_real_renderer_observations_on_both_runs() {
         assert!(verify_macos_renderer_proof(STAGE_H).is_err());
-        assert!(verify_macos_renderer_proof(MACOS_CAPTURE).is_err());
+        assert!(verify_macos_renderer_proof(MACOS_CAPTURE).is_ok());
         assert!(
-            !CrossPlatformRendererSandboxMatrix::reviewed()
+            CrossPlatformRendererSandboxMatrix::reviewed()
                 .macos()
                 .verified("macos")
         );
@@ -436,7 +440,7 @@ mod tests {
         proof.token_restricted_or_app_container = true;
         proof.verify().unwrap();
         proof.integrity_restricted = false;
-        for rid in [0x1001, 0x2000, 0x3000, 0x4000] {
+        for rid in [0x0500, 0x1001, 0x2000, 0x3000, 0x4000] {
             proof.integrity_rid = rid;
             assert!(proof.verify().is_err());
         }
@@ -470,9 +474,13 @@ mod tests {
                 tid,
                 start_time: 10,
                 status: status.clone(),
+                different_net_namespace: true,
             });
         }
         proof.verify().unwrap();
+        proof.threads[1].different_net_namespace = false;
+        assert!(proof.verify().is_err());
+        proof.threads[1].different_net_namespace = true;
         proof.threads[1].status.seccomp = 0;
         assert!(proof.verify().is_err());
         proof.threads[1].status = status;

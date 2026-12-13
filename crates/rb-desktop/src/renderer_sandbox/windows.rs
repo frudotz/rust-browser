@@ -185,7 +185,7 @@ pub fn inspect_pid(
     let enabled = |flags| flags & 1u32 != 0;
     let proof = WindowsRendererSandboxProof {
         start_time,
-        integrity_restricted: integrity_rid <= 0x1000,
+        integrity_restricted: matches!(integrity_rid, 0x0000 | 0x1000),
         token_restricted_or_app_container: app_container || restricted_token,
         pid,
         integrity_rid,

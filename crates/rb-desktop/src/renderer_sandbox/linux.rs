@@ -58,7 +58,11 @@ impl Process {
         parse_start_time(&stat)
     }
 
-    fn tasks(&self, pid: u32) -> Result<Vec<LinuxThreadObservation>, &'static str> {
+    fn tasks(
+        &self,
+        pid: u32,
+        parent: &Process,
+    ) -> Result<Vec<LinuxThreadObservation>, &'static str> {
         let task_dir = Process(self.open_at("task")?);
         let mut tasks = Vec::new();
         for entry in fs::read_dir(task_dir.path("")).map_err(|_| "cannot enumerate tasks")? {
@@ -71,10 +75,16 @@ impl Process {
                 .map_err(|_| "invalid TID")?;
             let task = Process(task_dir.open_at(&tid.to_string())?);
             let start_time = task.start_time()?;
+            let task_net_before = task.link("ns/net")?;
+            let parent_net_before = parent.link("ns/net")?;
             let status = task.status()?;
+            let task_net_after = task.link("ns/net")?;
+            let parent_net_after = parent.link("ns/net")?;
             if id(&status, "Tgid")? != pid
                 || id(&status, "Pid")? != tid
                 || task.start_time()? != start_time
+                || task_net_before != task_net_after
+                || parent_net_before != parent_net_after
             {
                 return Err("task changed during inspection");
             }
@@ -82,6 +92,7 @@ impl Process {
                 tid,
                 start_time,
                 status: parse_proc_status_sandbox_fields(&status)?,
+                different_net_namespace: task_net_before != parent_net_before,
             });
         }
         tasks.sort_unstable_by_key(|t| t.tid);
@@ -159,7 +170,7 @@ pub fn inspect_pid(
         return Err("browser is not an ancestor");
     }
     let differs = |ns| Ok::<_, &'static str>(process.link(ns)? != parent.link(ns)?);
-    let threads = process.tasks(pid)?;
+    let threads = process.tasks(pid, &parent)?;
     let namespaces = || {
         Ok::<_, &'static str>(NamespaceDifferences {
             pid: differs("ns/pid")?,
@@ -171,7 +182,7 @@ pub fn inspect_pid(
     let different_namespaces = namespaces()?;
     let status = parse_proc_status_sandbox_fields(&before)?;
     let after = process.status()?;
-    if process.tasks(pid)? != threads
+    if process.tasks(pid, &parent)? != threads
         || namespaces()? != different_namespaces
         || process.link("exe")? != exe
         || id(&after, "PPid")? != direct

@@ -1,0 +1,25 @@
+rust-browser
+Copyright (c) 2026 rust-browser contributors
+
+This project incorporates research, architectural provenance, and planned
+open-source dependencies documented in SOURCE_PROVENANCE.md and
+THIRD_PARTY_LICENSES.md.
+
+Permissive Core & Agent Platform (Stage C: crates/rb-*):
+  Planned license: MIT OR Apache-2.0 (subject to final user confirmation prior
+  to public release). Contains zero GPL-3.0 or AGPL-3.0 code or dependencies.
+
+Third-Party Attributions:
+  - Accessibility snapshot and compact element reference concepts are informed
+    by vercel-labs/agent-browser (Apache License, Version 2.0, Copyright
+    Vercel, Inc. and agent-browser contributors).
+  - Phase 0.2 PoC binaries and planned Stage D/E components reference:
+      * Chromium Embedded Framework (CEF) — BSD-3-Clause + Chromium CREDITS.html
+      * Zed GPUI — Apache-2.0 (excluding GPL-3.0 ztracing)
+      * Dioxus Blitz & AnyRender — MIT OR Apache-2.0
+      * Servo Stylo — MPL-2.0
+      * Brave adblock-rust — MPL-2.0
+      * bokuweb/gpui-cef — MIT OR Apache-2.0 (Copyright (c) 2026 gpui-cef contributors)
+
+No GPL-3.0-only source code from emilnator/orbit or comonadhq/stanene is
+included in this repository.

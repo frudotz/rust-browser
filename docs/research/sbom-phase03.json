@@ -1,0 +1,96 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-13T04:00:00Z",
+    "component": {
+      "type": "application",
+      "name": "rust-browser",
+      "version": "0.3.0-research",
+      "description": "Phase 0.3 provenance & planned component SBOM (pre-public-release)"
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "cef-macosarm64-minimal",
+      "version": "158.0.7+g8900448+chromium-158.0.8127.108",
+      "hashes": [
+        { "alg": "SHA-1", "content": "065a3f6ef3b792f634a000043e66904435a40b9f" }
+      ],
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }],
+      "properties": [
+        { "name": "rb:boundary", "value": "tier2-desktop" },
+        { "name": "rb:status", "value": "poc-verified-macos" }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cef-rs",
+      "version": "158.1.1+158.0.7",
+      "purl": "pkg:cargo/cef@158.1.1+158.0.7",
+      "licenses": [{ "expression": "MIT OR Apache-2.0" }],
+      "properties": [{ "name": "rb:status", "value": "planned-stage-d" }]
+    },
+    {
+      "type": "library",
+      "name": "bokuweb-gpui-cef",
+      "version": "0.2.0+6b6a1d0",
+      "purl": "pkg:github/bokuweb/gpui-cef@6b6a1d0d34e55519ff228fce5e109d331be2e9fb",
+      "licenses": [{ "expression": "MIT OR Apache-2.0" }],
+      "properties": [{ "name": "rb:status", "value": "approved-stage-d-candidate" }]
+    },
+    {
+      "type": "library",
+      "name": "gpui",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/gpui@0.3.0",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }],
+      "properties": [
+        { "name": "rb:status", "value": "poc-verified-macos" },
+        { "name": "rb:note", "value": "ztracing GPL-3.0 excluded via no-op stub" }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "blitz-dom",
+      "version": "0.3.0-beta.7",
+      "purl": "pkg:cargo/blitz-dom@0.3.0-beta.7",
+      "licenses": [{ "expression": "MIT OR Apache-2.0" }],
+      "properties": [{ "name": "rb:status", "value": "conditional-b4-open" }]
+    },
+    {
+      "type": "library",
+      "name": "stylo",
+      "version": "0.25.0",
+      "purl": "pkg:cargo/stylo@0.25.0",
+      "licenses": [{ "license": { "id": "MPL-2.0" } }],
+      "properties": [{ "name": "rb:status", "value": "transitive-via-blitz" }]
+    },
+    {
+      "type": "library",
+      "name": "anyrender_vello_cpu",
+      "version": "0.20.0",
+      "purl": "pkg:cargo/anyrender_vello_cpu@0.20.0",
+      "licenses": [{ "expression": "MIT OR Apache-2.0" }],
+      "properties": [{ "name": "rb:status", "value": "poc-verified-macos" }]
+    },
+    {
+      "type": "library",
+      "name": "adblock",
+      "version": "0.13.7",
+      "purl": "pkg:cargo/adblock@0.13.7",
+      "licenses": [{ "license": { "id": "MPL-2.0" } }],
+      "properties": [{ "name": "rb:status", "value": "planned-stage-c-d" }]
+    },
+    {
+      "type": "library",
+      "name": "lol_html",
+      "version": "3.0.3",
+      "purl": "pkg:cargo/lol_html@3.0.3",
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }],
+      "properties": [{ "name": "rb:status", "value": "planned-stage-c" }]
+    }
+  ]
+}

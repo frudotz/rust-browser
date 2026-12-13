@@ -300,7 +300,10 @@ extern "C" void stage_d_open_browser(const char* url, int use_chrome_style_views
                        // Mode 1: Real CEF 158 Chrome Style via Views (CefBrowserView + CefWindow + CEF_CTT_NORMAL)
                        g_browser_view = cef_browser_view_create(&g_client, &cef_url, &bsettings,
                                                                 nullptr, nullptr, &g_bv_delegate);
-                       cef_window_create_top_level(&g_win_delegate);
+                       cef_window_t* created_win = cef_window_create_top_level(&g_win_delegate);
+                       if (created_win) {
+                         created_win->base.base.base.release(&created_win->base.base.base);
+                       }
                      } else {
                        // Mode 2: Parent-View embedding into GPUI NSWindow requesting CHROME style
                        // (experimentally proves CEF 158 forces ALLOY when parent_view != NULL!)

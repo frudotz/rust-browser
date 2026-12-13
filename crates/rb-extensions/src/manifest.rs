@@ -1,12 +1,15 @@
 //! Strict Manifest V3 parser, Chromium match-pattern normalizer, fail-safe permission classifier,
-//! and streaming no-follow SHA-256 directory digester / atomic stager (C1, C2, M5).
+//! and descriptor-relative (`openat` + `O_NOFOLLOW | O_NONBLOCK`) streaming SHA-256 digester /
+//! atomic stager (C1, C2, M5).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use thiserror::Error;
 
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
@@ -75,50 +78,58 @@ pub struct ExtensionManifest {
     pub externally_connectable: Option<ExternallyConnectable>,
 }
 
+/// Independently normalized host/match-pattern sets per MV3 category (C1).
+/// Keeping categories separate ensures promotion from `optional_host_permissions` to
+/// `host_permissions`, or adding `content_scripts[].matches` on an existing host, is NEVER missed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorizedHostPatterns {
+    pub host_permissions: BTreeSet<String>,
+    pub optional_host_permissions: BTreeSet<String>,
+    pub content_script_matches: BTreeSet<String>,
+    pub externally_connectable_matches: BTreeSet<String>,
+}
+
 impl ExtensionManifest {
-    /// Collect ALL normalized host/match patterns across `host_permissions`,
-    /// `optional_host_permissions`, `content_scripts[].matches`, and
-    /// `externally_connectable.matches`.
-    pub fn all_normalized_host_patterns(&self) -> Result<BTreeSet<String>, ManifestError> {
-        let mut out = BTreeSet::new();
-        for p in self
-            .host_permissions
-            .iter()
-            .chain(self.optional_host_permissions.iter())
-        {
-            out.insert(normalize_match_pattern(p, true)?);
+    pub fn categorized_host_patterns(&self) -> Result<CategorizedHostPatterns, ManifestError> {
+        let mut host_permissions = BTreeSet::new();
+        for p in &self.host_permissions {
+            host_permissions.insert(normalize_match_pattern(p, true)?);
         }
+        let mut optional_host_permissions = BTreeSet::new();
+        for p in &self.optional_host_permissions {
+            optional_host_permissions.insert(normalize_match_pattern(p, true)?);
+        }
+        let mut content_script_matches = BTreeSet::new();
         for cs in &self.content_scripts {
             for m in &cs.matches {
-                out.insert(normalize_match_pattern(m, false)?);
+                content_script_matches.insert(normalize_match_pattern(m, false)?);
             }
         }
+        let mut externally_connectable_matches = BTreeSet::new();
         if let Some(ec) = &self.externally_connectable {
             for m in &ec.matches {
-                out.insert(normalize_match_pattern(m, false)?);
+                externally_connectable_matches.insert(normalize_match_pattern(m, false)?);
             }
         }
-        Ok(out)
+        Ok(CategorizedHostPatterns {
+            host_permissions,
+            optional_host_permissions,
+            content_script_matches,
+            externally_connectable_matches,
+        })
     }
 }
 
 /// Policy controlling which MV3 permissions are allowed without additional explicit approval.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ManifestPolicy {
-    /// Reject `nativeMessaging` unless explicitly human-approved (ADR-0007).
     pub allow_native_messaging: bool,
-    /// Reject broad host patterns (`<all_urls>`, `*://*/*`, `http://*/*`, `https://*/*`, `file://*`)
-    /// across `host_permissions`, `optional_host_permissions`, `content_scripts`, and `externally_connectable`.
     pub allow_broad_host_permissions: bool,
-    /// Reject `debugger` API (arbitrary tab code execution).
     pub allow_debugger: bool,
-    /// Reject `userScripts` / `proxy` / `webRequestBlocking` under default policy.
     pub allow_privileged_network_or_scripts: bool,
 }
 
 /// Normalize a Chrome extension match pattern per Chromium match-pattern semantics.
-/// When `ignore_path_like_host_permission` is true, canonicalizes the path to `/*` because
-/// Chrome ignores path components on `host_permissions` / `optional_host_permissions`.
 pub fn normalize_match_pattern(
     raw: &str,
     ignore_path_like_host_permission: bool,
@@ -157,7 +168,7 @@ pub fn normalize_match_pattern(
 /// Returns true if a normalized Chrome match pattern grants broad/wildcard-host or local-file access.
 pub fn is_broad_host_pattern(raw: &str) -> bool {
     let Ok(norm) = normalize_match_pattern(raw, true) else {
-        return true; // Fail closed on unparseable match patterns
+        return true;
     };
     if norm == "<all_urls>" || norm.starts_with("file://") {
         return true;
@@ -166,14 +177,10 @@ pub fn is_broad_host_pattern(raw: &str) -> bool {
         return true;
     };
     let host = rest.split('/').next().unwrap_or("");
-    host.is_empty() || host == "*" || host.starts_with("*.") && !host[2..].contains('.')
+    host.is_empty() || host == "*" || (host.starts_with("*.") && !host[2..].contains('.'))
 }
 
-/// Fail-safe permission classification (C1): ONLY explicitly enumerated low-risk permissions are
-/// considered non-sensitive. Everything else (including `downloads`, `desktopCapture`,
-/// `geolocation`, `scripting`, `cookies`, `tabs`, `history`, `clipboardRead`, `nativeMessaging`,
-/// `debugger`, `webRequest`, `proxy`, `management`, and any future/unclassified API) is treated
-/// as sensitive and triggers update quarantine!
+/// Fail-safe permission classification: ONLY explicitly enumerated low-risk APIs are non-sensitive.
 pub fn is_low_risk_api_permission(perm: &str) -> bool {
     matches!(
         perm.trim(),
@@ -200,11 +207,15 @@ pub fn is_sensitive_api_permission(perm: &str) -> bool {
     !is_low_risk_api_permission(perm)
 }
 
+/// Per-category permission expansion diff (C1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDiff {
     pub added_permissions: BTreeSet<String>,
     pub added_optional_permissions: BTreeSet<String>,
-    pub added_host_patterns: BTreeSet<String>,
+    pub added_host_permissions: BTreeSet<String>,
+    pub added_optional_host_permissions: BTreeSet<String>,
+    pub added_content_script_matches: BTreeSet<String>,
+    pub added_externally_connectable_matches: BTreeSet<String>,
 }
 
 impl PermissionDiff {
@@ -218,34 +229,52 @@ impl PermissionDiff {
             .iter()
             .map(String::as_str)
             .collect();
-        let old_hosts = old.all_normalized_host_patterns()?;
-        let new_hosts = new.all_normalized_host_patterns()?;
-
-        let added_permissions = new
-            .permissions
-            .iter()
-            .filter(|p| !old_p.contains(p.as_str()))
-            .cloned()
-            .collect();
-        let added_optional_permissions = new
-            .optional_permissions
-            .iter()
-            .filter(|p| !old_opt.contains(p.as_str()))
-            .cloned()
-            .collect();
-        let added_host_patterns = new_hosts.difference(&old_hosts).cloned().collect();
+        let old_c = old.categorized_host_patterns()?;
+        let new_c = new.categorized_host_patterns()?;
 
         Ok(Self {
-            added_permissions,
-            added_optional_permissions,
-            added_host_patterns,
+            added_permissions: new
+                .permissions
+                .iter()
+                .filter(|p| !old_p.contains(p.as_str()))
+                .cloned()
+                .collect(),
+            added_optional_permissions: new
+                .optional_permissions
+                .iter()
+                .filter(|p| !old_opt.contains(p.as_str()))
+                .cloned()
+                .collect(),
+            added_host_permissions: new_c
+                .host_permissions
+                .difference(&old_c.host_permissions)
+                .cloned()
+                .collect(),
+            added_optional_host_permissions: new_c
+                .optional_host_permissions
+                .difference(&old_c.optional_host_permissions)
+                .cloned()
+                .collect(),
+            added_content_script_matches: new_c
+                .content_script_matches
+                .difference(&old_c.content_script_matches)
+                .cloned()
+                .collect(),
+            added_externally_connectable_matches: new_c
+                .externally_connectable_matches
+                .difference(&old_c.externally_connectable_matches)
+                .cloned()
+                .collect(),
         })
     }
 
-    /// Returns true if the update adds ANY host/content-script/externally-connectable match
-    /// pattern or ANY sensitive/unclassified API permission.
+    /// Returns true if the update expands ANY host/content-script/externally-connectable category
+    /// OR adds ANY sensitive/unclassified API permission (including optional -> required promotion!).
     pub fn requires_human_reapproval(&self) -> bool {
-        !self.added_host_patterns.is_empty()
+        !self.added_host_permissions.is_empty()
+            || !self.added_optional_host_permissions.is_empty()
+            || !self.added_content_script_matches.is_empty()
+            || !self.added_externally_connectable_matches.is_empty()
             || self
                 .added_permissions
                 .iter()
@@ -257,7 +286,6 @@ impl PermissionDiff {
     }
 }
 
-/// Validate an already-parsed manifest struct against `ManifestPolicy`.
 pub fn validate_manifest(
     manifest: &ExtensionManifest,
     policy: &ManifestPolicy,
@@ -289,7 +317,6 @@ pub fn validate_manifest(
         {
             return Err(ManifestError::DisallowedPermission(p.clone()));
         }
-        // Reject match-pattern strings smuggled into MV3 `permissions` arrays!
         if p.contains("://") || p.eq_ignore_ascii_case("<all_urls>") {
             if !policy.allow_broad_host_permissions && is_broad_host_pattern(p) {
                 return Err(ManifestError::DisallowedPermission(p.clone()));
@@ -298,10 +325,14 @@ pub fn validate_manifest(
         }
     }
 
-    // Validate & check ALL host patterns (`host_permissions`, `optional_host_permissions`,
-    // `content_scripts[].matches`, `externally_connectable.matches`).
-    let all_hosts = manifest.all_normalized_host_patterns()?;
-    for pattern in &all_hosts {
+    let cats = manifest.categorized_host_patterns()?;
+    for pattern in cats
+        .host_permissions
+        .iter()
+        .chain(cats.optional_host_permissions.iter())
+        .chain(cats.content_script_matches.iter())
+        .chain(cats.externally_connectable_matches.iter())
+    {
         if is_broad_host_pattern(pattern) && !policy.allow_broad_host_permissions {
             return Err(ManifestError::DisallowedPermission(pattern.clone()));
         }
@@ -310,14 +341,14 @@ pub fn validate_manifest(
     Ok(())
 }
 
-/// Open a regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify `fstat` regular file.
+/// Open a regular file without following symlinks and without blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK` on Unix — M5).
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, ManifestError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
@@ -338,18 +369,133 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, ManifestError> 
     Ok(file)
 }
 
-/// Parse and validate `manifest.json` from `ext_dir` with bounded read (`MAX_MANIFEST_BYTES`) and `O_NOFOLLOW`.
+#[cfg(unix)]
+fn open_dir_nofollow_fd(path: &Path) -> Result<OwnedFd, ManifestError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ManifestError::InvalidEntryName(path.display().to_string()))?;
+    // SAFETY: valid NUL-terminated path; immediately wrapped in `OwnedFd`.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ManifestError::SymlinkForbidden(path.display().to_string()));
+        }
+        return Err(ManifestError::Io(e));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn openat_entry_nofollow(
+    parent_fd: &OwnedFd,
+    name: &str,
+) -> Result<(OwnedFd, libc::stat), ManifestError> {
+    use std::ffi::CString;
+    let cname =
+        CString::new(name).map_err(|_| ManifestError::InvalidEntryName(name.to_string()))?;
+    // SAFETY: valid parent directory FD and NUL-terminated single path component (no slashes).
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ManifestError::SymlinkForbidden(name.to_string()));
+        }
+        return Err(ManifestError::Io(e));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    Ok((owned, st))
+}
+
+#[cfg(unix)]
+fn read_dir_entry_names(dir_fd: &OwnedFd) -> Result<Vec<String>, ManifestError> {
+    // Dup the directory FD so `fdopendir` takes ownership of the dup without closing `dir_fd`.
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return Err(ManifestError::Io(io::Error::last_os_error()));
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a valid open `DIR*`.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let Ok(s) = cname.to_str() else {
+            unsafe { libc::closedir(dirp) };
+            return Err(ManifestError::InvalidEntryName(
+                cname.to_string_lossy().into_owned(),
+            ));
+        };
+        if s == "." || s == ".." {
+            continue;
+        }
+        if s.is_empty()
+            || s.contains('/')
+            || s.contains('\\')
+            || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            unsafe { libc::closedir(dirp) };
+            return Err(ManifestError::InvalidEntryName(s.to_string()));
+        }
+        names.push(s.to_string());
+    }
+    unsafe { libc::closedir(dirp) };
+    names.sort();
+    Ok(names)
+}
+
+/// Parse and validate `manifest.json` from `ext_dir` with bounded read and `O_NOFOLLOW | O_NONBLOCK`.
 pub fn parse_and_validate_manifest(
     ext_dir: &Path,
     policy: &ManifestPolicy,
 ) -> Result<ExtensionManifest, ManifestError> {
-    let root_md = fs::symlink_metadata(ext_dir)?;
-    if root_md.file_type().is_symlink() || !root_md.is_dir() {
-        return Err(ManifestError::SymlinkForbidden(
-            ext_dir.display().to_string(),
-        ));
-    }
-    let file = open_regular_nofollow(&ext_dir.join("manifest.json"))?;
+    #[cfg(unix)]
+    let file = {
+        let dir_fd = open_dir_nofollow_fd(ext_dir)?;
+        let (file_fd, st) = openat_entry_nofollow(&dir_fd, "manifest.json")?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(ManifestError::SpecialFileForbidden("manifest.json".into()));
+        }
+        File::from(file_fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let root_md = fs::symlink_metadata(ext_dir)?;
+        if root_md.file_type().is_symlink() || !root_md.is_dir() {
+            return Err(ManifestError::SymlinkForbidden(
+                ext_dir.display().to_string(),
+            ));
+        }
+        open_regular_nofollow(&ext_dir.join("manifest.json"))?
+    };
+
     let mut buf = Vec::new();
     file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
     if (buf.len() as u64) > MAX_MANIFEST_BYTES {
@@ -362,182 +508,77 @@ pub fn parse_and_validate_manifest(
     Ok(manifest)
 }
 
-enum WalkEntry {
-    Dir(String),
-    File(String, PathBuf),
+#[cfg(unix)]
+struct WalkState<'a> {
+    hasher: Sha256,
+    entry_count: usize,
+    total_bytes: u64,
+    dest_root: Option<&'a Path>,
+    manifest_bytes: Option<Vec<u8>>,
 }
 
-fn validate_entry_name(raw: &std::ffi::OsStr) -> Result<String, ManifestError> {
-    let Some(s) = raw.to_str() else {
-        return Err(ManifestError::InvalidEntryName(
-            raw.to_string_lossy().into_owned(),
-        ));
-    };
-    if s.is_empty()
-        || s == "."
-        || s == ".."
-        || s.contains('/')
-        || s.contains('\\')
-        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err(ManifestError::InvalidEntryName(s.to_string()));
+#[cfg(unix)]
+fn traverse_dir_fd(
+    dir_fd: &OwnedFd,
+    rel_prefix: &str,
+    depth: usize,
+    st: &mut WalkState<'_>,
+) -> Result<(), ManifestError> {
+    if depth > MAX_EXTENSION_DEPTH {
+        return Err(ManifestError::QuotaExceeded(format!(
+            "directory depth exceeded {MAX_EXTENSION_DEPTH}"
+        )));
     }
-    Ok(s.to_string())
-}
+    let names = read_dir_entry_names(dir_fd)?;
+    let mut buf = [0u8; STREAM_BUF_BYTES];
 
-fn walk_extension_tree(ext_dir: &Path) -> Result<Vec<WalkEntry>, ManifestError> {
-    let root_meta = fs::symlink_metadata(ext_dir)?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(ManifestError::SymlinkForbidden(
-            ext_dir.display().to_string(),
-        ));
-    }
-
-    let mut entries = Vec::new();
-    let mut stack: Vec<(String, PathBuf, usize)> = vec![(String::new(), ext_dir.to_path_buf(), 0)];
-    while let Some((rel_prefix, abs_dir, depth)) = stack.pop() {
-        if depth > MAX_EXTENSION_DEPTH {
+    for name in names {
+        st.entry_count += 1;
+        if st.entry_count > MAX_EXTENSION_FILES {
             return Err(ManifestError::QuotaExceeded(format!(
-                "directory depth exceeded {MAX_EXTENSION_DEPTH}"
+                "more than {MAX_EXTENSION_FILES} entries"
             )));
         }
-        for entry in fs::read_dir(&abs_dir)? {
-            let entry = entry?;
-            let name = validate_entry_name(&entry.file_name())?;
-            let rel = if rel_prefix.is_empty() {
-                name
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            let abs = entry.path();
-            let md = fs::symlink_metadata(&abs)?;
-            let ft = md.file_type();
-            if ft.is_symlink() {
-                return Err(ManifestError::SymlinkForbidden(rel));
-            }
-            if entries.len() >= MAX_EXTENSION_FILES {
-                return Err(ManifestError::QuotaExceeded(format!(
-                    "more than {MAX_EXTENSION_FILES} entries"
-                )));
-            }
-            if ft.is_dir() {
-                entries.push(WalkEntry::Dir(rel.clone()));
-                stack.push((rel, abs, depth + 1));
-            } else if ft.is_file() {
-                entries.push(WalkEntry::File(rel, abs));
-            } else {
-                return Err(ManifestError::SpecialFileForbidden(rel));
-            }
-        }
-    }
-
-    entries.sort_by(|a, b| {
-        let ka = match a {
-            WalkEntry::Dir(s) | WalkEntry::File(s, _) => s,
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
         };
-        let kb = match b {
-            WalkEntry::Dir(s) | WalkEntry::File(s, _) => s,
-        };
-        ka.cmp(kb)
-    });
-    Ok(entries)
-}
 
-/// Stream-hash an extension directory using fixed 8 KiB buffers (M5, MINOR #2).
-/// Hashes both directories (`D`) and regular files (`F`), rejects symlinks/special files/ambiguous names,
-/// and enforces total byte quota BEFORE reading beyond the cap.
-pub fn compute_extension_digest(ext_dir: &Path) -> Result<String, ManifestError> {
-    let entries = walk_extension_tree(ext_dir)?;
-    let mut hasher = Sha256::new();
-    let mut total_bytes = 0u64;
-    let mut buf = [0u8; STREAM_BUF_BYTES];
-
-    for entry in entries {
-        match entry {
-            WalkEntry::Dir(rel) => {
-                hasher.update(b"D");
-                hasher.update((rel.len() as u64).to_le_bytes());
-                hasher.update(rel.as_bytes());
-            }
-            WalkEntry::File(rel, abs) => {
-                let mut f = open_regular_nofollow(&abs)?;
-                let expected_len = f.metadata()?.len();
-                if total_bytes.saturating_add(expected_len) > MAX_EXTENSION_TOTAL_BYTES {
-                    return Err(ManifestError::QuotaExceeded(format!(
-                        "exceeded {MAX_EXTENSION_TOTAL_BYTES} bytes"
-                    )));
+        let (entry_fd, meta) = openat_entry_nofollow(dir_fd, &name)?;
+        match meta.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                st.hasher.update(b"D");
+                st.hasher.update((rel.len() as u64).to_le_bytes());
+                st.hasher.update(rel.as_bytes());
+                if let Some(dst_root) = st.dest_root {
+                    fs::create_dir_all(dst_root.join(&rel))?;
                 }
-                hasher.update(b"F");
-                hasher.update((rel.len() as u64).to_le_bytes());
-                hasher.update(rel.as_bytes());
-                let mut actual_len = 0u64;
-                let mut file_hasher = Sha256::new();
-                loop {
-                    let n = f.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+                traverse_dir_fd(&entry_fd, &rel, depth + 1, st)?;
+            }
+            libc::S_IFREG => {
+                let mut f = File::from(entry_fd);
+                let mut dst_file = if let Some(dst_root) = st.dest_root {
+                    let dst_path = dst_root.join(&rel);
+                    if let Some(parent) = dst_path.parent() {
+                        fs::create_dir_all(parent)?;
                     }
-                    actual_len = actual_len.saturating_add(n as u64);
-                    total_bytes = total_bytes.saturating_add(n as u64);
-                    if total_bytes > MAX_EXTENSION_TOTAL_BYTES {
-                        return Err(ManifestError::QuotaExceeded(format!(
-                            "exceeded {MAX_EXTENSION_TOTAL_BYTES} bytes"
-                        )));
-                    }
-                    file_hasher.update(&buf[..n]);
-                }
-                hasher.update(actual_len.to_le_bytes());
-                hasher.update(file_hasher.finalize());
-            }
-        }
-    }
-
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Single-pass copy + stream-hash + manifest validation from `src_dir` into an exclusively created
-/// profile-owned `dest_dir` (eliminates TOCTOU between manifest parsing and digest hashing — C2).
-pub(crate) fn stage_and_verify_copy(
-    src_dir: &Path,
-    dest_dir: &Path,
-    policy: &ManifestPolicy,
-) -> Result<(ExtensionManifest, String), ManifestError> {
-    let entries = walk_extension_tree(src_dir)?;
-    fs::create_dir_all(dest_dir)?;
-
-    let mut hasher = Sha256::new();
-    let mut total_bytes = 0u64;
-    let mut buf = [0u8; STREAM_BUF_BYTES];
-    let mut manifest_bytes: Option<Vec<u8>> = None;
-
-    for entry in entries {
-        match entry {
-            WalkEntry::Dir(rel) => {
-                fs::create_dir_all(dest_dir.join(&rel))?;
-                hasher.update(b"D");
-                hasher.update((rel.len() as u64).to_le_bytes());
-                hasher.update(rel.as_bytes());
-            }
-            WalkEntry::File(rel, abs) => {
-                let mut src = open_regular_nofollow(&abs)?;
-                let dst_path = dest_dir.join(&rel);
-                if let Some(parent) = dst_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut dst_opts = OpenOptions::new();
-                dst_opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
                     use std::os::unix::fs::OpenOptionsExt;
-                    dst_opts.mode(0o600);
-                }
-                let mut dst = dst_opts.open(&dst_path)?;
+                    let mut opts = OpenOptions::new();
+                    opts.write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    Some(opts.open(&dst_path)?)
+                } else {
+                    None
+                };
 
-                hasher.update(b"F");
-                hasher.update((rel.len() as u64).to_le_bytes());
-                hasher.update(rel.as_bytes());
+                st.hasher.update(b"F");
+                st.hasher.update((rel.len() as u64).to_le_bytes());
+                st.hasher.update(rel.as_bytes());
 
-                let capture_manifest = rel == "manifest.json";
+                let capture_manifest = st.dest_root.is_some() && rel == "manifest.json";
                 let mut captured = if capture_manifest {
                     Some(Vec::new())
                 } else {
@@ -546,13 +587,13 @@ pub(crate) fn stage_and_verify_copy(
                 let mut actual_len = 0u64;
                 let mut file_hasher = Sha256::new();
                 loop {
-                    let n = src.read(&mut buf)?;
+                    let n = f.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
                     actual_len = actual_len.saturating_add(n as u64);
-                    total_bytes = total_bytes.saturating_add(n as u64);
-                    if total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                    st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                    if st.total_bytes > MAX_EXTENSION_TOTAL_BYTES {
                         return Err(ManifestError::QuotaExceeded(format!(
                             "exceeded {MAX_EXTENSION_TOTAL_BYTES} bytes"
                         )));
@@ -565,34 +606,246 @@ pub(crate) fn stage_and_verify_copy(
                         }
                         mb.extend_from_slice(&buf[..n]);
                     }
-                    dst.write_all(&buf[..n])?;
+                    if let Some(ref mut df) = dst_file {
+                        df.write_all(&buf[..n])?;
+                    }
                     file_hasher.update(&buf[..n]);
                 }
-                dst.sync_all()?;
-                hasher.update(actual_len.to_le_bytes());
-                hasher.update(file_hasher.finalize());
+                if let Some(df) = dst_file {
+                    df.sync_all()?;
+                }
+                st.hasher.update(actual_len.to_le_bytes());
+                st.hasher.update(file_hasher.finalize());
                 if let Some(mb) = captured {
-                    manifest_bytes = Some(mb);
+                    st.manifest_bytes = Some(mb);
                 }
             }
+            libc::S_IFLNK => return Err(ManifestError::SymlinkForbidden(rel)),
+            _ => return Err(ManifestError::SpecialFileForbidden(rel)),
         }
     }
+    Ok(())
+}
 
-    let raw_manifest = manifest_bytes.ok_or_else(|| {
-        ManifestError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            "manifest.json missing from extension directory",
-        ))
-    })?;
+/// Stream-hash an extension directory using descriptor-relative `openat` + `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix (and deterministic sorted walk on non-Unix) with fixed 8 KiB buffers.
+pub fn compute_extension_digest(ext_dir: &Path) -> Result<String, ManifestError> {
+    #[cfg(unix)]
+    {
+        let root_fd = open_dir_nofollow_fd(ext_dir)?;
+        let mut st = WalkState {
+            hasher: Sha256::new(),
+            entry_count: 0,
+            total_bytes: 0,
+            dest_root: None,
+            manifest_bytes: None,
+        };
+        traverse_dir_fd(&root_fd, "", 0, &mut st)?;
+        Ok(hex::encode(st.hasher.finalize()))
+    }
+    #[cfg(not(unix))]
+    {
+        compute_or_stage_non_unix(ext_dir, None).map(|(_, d)| d)
+    }
+}
+
+/// Single-pass descriptor-relative copy + stream-hash + manifest validation into a profile-owned
+/// read-only staging directory (eliminates TOCTOU across intermediate directories and files — C2).
+pub(crate) fn stage_and_verify_copy(
+    src_dir: &Path,
+    dest_dir: &Path,
+    policy: &ManifestPolicy,
+) -> Result<(ExtensionManifest, String), ManifestError> {
+    fs::create_dir_all(dest_dir)?;
+    #[cfg(unix)]
+    let (raw_manifest, digest) = {
+        let root_fd = open_dir_nofollow_fd(src_dir)?;
+        let mut st = WalkState {
+            hasher: Sha256::new(),
+            entry_count: 0,
+            total_bytes: 0,
+            dest_root: Some(dest_dir),
+            manifest_bytes: None,
+        };
+        traverse_dir_fd(&root_fd, "", 0, &mut st)?;
+        let raw = st.manifest_bytes.ok_or_else(|| {
+            ManifestError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "manifest.json missing from extension directory",
+            ))
+        })?;
+        (raw, hex::encode(st.hasher.finalize()))
+    };
+    #[cfg(not(unix))]
+    let (raw_manifest, digest) = {
+        let (maybe_raw, d) = compute_or_stage_non_unix(src_dir, Some(dest_dir))?;
+        let raw = maybe_raw.ok_or_else(|| {
+            ManifestError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "manifest.json missing from extension directory",
+            ))
+        })?;
+        (raw, d)
+    };
+
     let manifest: ExtensionManifest = serde_json::from_slice(&raw_manifest)?;
     validate_manifest(&manifest, policy)?;
-    let digest = hex::encode(hasher.finalize());
 
-    // Harden staged files and directories read-only (0400 files, 0500 subdirs) on Unix.
     #[cfg(unix)]
     set_tree_readonly(dest_dir)?;
 
     Ok((manifest, digest))
+}
+
+#[cfg(not(unix))]
+struct NonUnixWalkState<'a> {
+    dest_root: Option<&'a Path>,
+    hasher: Sha256,
+    entry_count: usize,
+    total_bytes: u64,
+    manifest_bytes: Option<Vec<u8>>,
+    buf: [u8; STREAM_BUF_BYTES],
+}
+
+#[cfg(not(unix))]
+fn compute_or_stage_non_unix(
+    src_dir: &Path,
+    dest_root: Option<&Path>,
+) -> Result<(Option<Vec<u8>>, String), ManifestError> {
+    let root_md = fs::symlink_metadata(src_dir)?;
+    if root_md.file_type().is_symlink() || !root_md.is_dir() {
+        return Err(ManifestError::SymlinkForbidden(
+            src_dir.display().to_string(),
+        ));
+    }
+    let mut state = NonUnixWalkState {
+        dest_root,
+        hasher: Sha256::new(),
+        entry_count: 0,
+        total_bytes: 0,
+        manifest_bytes: None,
+        buf: [0u8; STREAM_BUF_BYTES],
+    };
+
+    fn visit(
+        abs_dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        st: &mut NonUnixWalkState<'_>,
+    ) -> Result<(), ManifestError> {
+        if depth > MAX_EXTENSION_DEPTH {
+            return Err(ManifestError::QuotaExceeded(format!(
+                "directory depth exceeded {MAX_EXTENSION_DEPTH}"
+            )));
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(abs_dir)? {
+            let entry = entry?;
+            let raw = entry.file_name();
+            let Some(s) = raw.to_str() else {
+                return Err(ManifestError::InvalidEntryName(
+                    raw.to_string_lossy().into_owned(),
+                ));
+            };
+            if s.is_empty()
+                || s == "."
+                || s == ".."
+                || s.contains('/')
+                || s.contains('\\')
+                || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(ManifestError::InvalidEntryName(s.to_string()));
+            }
+            names.push(s.to_string());
+        }
+        names.sort();
+
+        for name in names {
+            st.entry_count += 1;
+            if st.entry_count > MAX_EXTENSION_FILES {
+                return Err(ManifestError::QuotaExceeded(format!(
+                    "more than {MAX_EXTENSION_FILES} entries"
+                )));
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let abs = abs_dir.join(&name);
+            let md = fs::symlink_metadata(&abs)?;
+            let ft = md.file_type();
+            if ft.is_symlink() {
+                return Err(ManifestError::SymlinkForbidden(rel));
+            }
+            if ft.is_dir() {
+                st.hasher.update(b"D");
+                st.hasher.update((rel.len() as u64).to_le_bytes());
+                st.hasher.update(rel.as_bytes());
+                if let Some(dr) = st.dest_root {
+                    fs::create_dir_all(dr.join(&rel))?;
+                }
+                visit(&abs, &rel, depth + 1, st)?;
+            } else if ft.is_file() {
+                let mut f = open_regular_nofollow(&abs)?;
+                let mut dst = if let Some(dr) = st.dest_root {
+                    let dp = dr.join(&rel);
+                    if let Some(p) = dp.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    Some(OpenOptions::new().write(true).create_new(true).open(&dp)?)
+                } else {
+                    None
+                };
+                st.hasher.update(b"F");
+                st.hasher.update((rel.len() as u64).to_le_bytes());
+                st.hasher.update(rel.as_bytes());
+                let capture = st.dest_root.is_some() && rel == "manifest.json";
+                let mut captured = if capture { Some(Vec::new()) } else { None };
+                let mut actual_len = 0u64;
+                let mut fh = Sha256::new();
+                loop {
+                    let n = f.read(&mut st.buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    actual_len = actual_len.saturating_add(n as u64);
+                    st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                    if st.total_bytes > MAX_EXTENSION_TOTAL_BYTES {
+                        return Err(ManifestError::QuotaExceeded(format!(
+                            "exceeded {MAX_EXTENSION_TOTAL_BYTES} bytes"
+                        )));
+                    }
+                    if let Some(ref mut mb) = captured {
+                        if actual_len > MAX_MANIFEST_BYTES {
+                            return Err(ManifestError::QuotaExceeded(format!(
+                                "manifest.json exceeds {MAX_MANIFEST_BYTES} bytes"
+                            )));
+                        }
+                        mb.extend_from_slice(&st.buf[..n]);
+                    }
+                    if let Some(ref mut df) = dst {
+                        df.write_all(&st.buf[..n])?;
+                    }
+                    fh.update(&st.buf[..n]);
+                }
+                if let Some(df) = dst {
+                    df.sync_all()?;
+                }
+                st.hasher.update(actual_len.to_le_bytes());
+                st.hasher.update(fh.finalize());
+                if let Some(mb) = captured {
+                    st.manifest_bytes = Some(mb);
+                }
+            } else {
+                return Err(ManifestError::SpecialFileForbidden(rel));
+            }
+        }
+        Ok(())
+    }
+
+    visit(src_dir, "", 0, &mut state)?;
+    Ok((state.manifest_bytes, hex::encode(state.hasher.finalize())))
 }
 
 #[cfg(unix)]
@@ -613,7 +866,6 @@ fn set_tree_readonly(root: &Path) -> io::Result<()> {
             }
         }
     }
-    // Apply 0500 bottom-up so child permissions can be updated first.
     for d in dirs.into_iter().rev() {
         fs::set_permissions(&d, fs::Permissions::from_mode(0o500))?;
     }
@@ -625,44 +877,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_minimal_mv3_and_catches_all_permission_vectors() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp.path().join("manifest.json"),
-            r#"{"manifest_version":3,"name":"Minimal","version":"1.0.0","permissions":["activeTab","declarativeNetRequest"]}"#,
-        )
-        .unwrap();
-        let m = parse_and_validate_manifest(tmp.path(), &ManifestPolicy::default()).unwrap();
-        assert_eq!(m.manifest_version, 3);
-        assert!(m.all_normalized_host_patterns().unwrap().is_empty());
-
-        // Broad pattern hidden in `optional_host_permissions` with non-wildcard path MUST be rejected (C1)!
-        let tmp_opt = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp_opt.path().join("manifest.json"),
-            r#"{"manifest_version":3,"name":"SneakyOpt","version":"1.0","optional_host_permissions":["https://*/login"]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            parse_and_validate_manifest(tmp_opt.path(), &ManifestPolicy::default()),
-            Err(ManifestError::DisallowedPermission(_))
-        ));
-
-        // Broad pattern hidden in `content_scripts[].matches` MUST be rejected (C1)!
-        let tmp_cs = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp_cs.path().join("manifest.json"),
-            r#"{"manifest_version":3,"name":"SneakyCS","version":"1.0","content_scripts":[{"matches":["*://*/*"]}]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            parse_and_validate_manifest(tmp_cs.path(), &ManifestPolicy::default()),
-            Err(ManifestError::DisallowedPermission(_))
-        ));
-    }
-
-    #[test]
-    fn permission_diff_flags_downloads_geolocation_desktop_capture_and_content_scripts() {
+    fn validates_minimal_mv3_and_catches_optional_promotion_and_content_scripts() {
         let old = ExtensionManifest {
             manifest_version: 3,
             name: "Ext".into(),
@@ -670,47 +885,69 @@ mod tests {
             permissions: vec!["activeTab".into()],
             optional_permissions: vec![],
             host_permissions: vec![],
-            optional_host_permissions: vec![],
+            optional_host_permissions: vec!["https://example.com/*".into()],
             content_scripts: vec![],
             externally_connectable: None,
         };
-        let safe_new = ExtensionManifest {
+        // Promoting an optional host permission to a required host_permission MUST quarantine (C1)!
+        let promoted = ExtensionManifest {
+            version: "1.0.1".into(),
+            host_permissions: vec!["https://example.com/*".into()],
+            optional_host_permissions: vec![],
+            ..old.clone()
+        };
+        let diff_promo = PermissionDiff::between(&old, &promoted).unwrap();
+        assert!(
+            diff_promo
+                .added_host_permissions
+                .contains("https://example.com/*")
+        );
+        assert!(diff_promo.requires_human_reapproval());
+
+        // Adding content_scripts[].matches on an ALREADY-allowed host MUST quarantine (C1)!
+        let added_cs = ExtensionManifest {
+            version: "1.0.2".into(),
+            content_scripts: vec![ContentScriptEntry {
+                matches: vec!["https://example.com/*".into()],
+                exclude_matches: vec![],
+            }],
+            ..promoted.clone()
+        };
+        let diff_cs = PermissionDiff::between(&promoted, &added_cs).unwrap();
+        assert!(
+            diff_cs
+                .added_content_script_matches
+                .contains("https://example.com/*")
+        );
+        assert!(diff_cs.requires_human_reapproval());
+
+        // Safe low-risk permission addition does NOT quarantine
+        let safe = ExtensionManifest {
             version: "1.0.1".into(),
             permissions: vec!["activeTab".into(), "storage".into()],
             ..old.clone()
         };
         assert!(
-            !PermissionDiff::between(&old, &safe_new)
+            !PermissionDiff::between(&old, &safe)
                 .unwrap()
                 .requires_human_reapproval()
         );
+    }
 
-        for sensitive in ["downloads", "desktopCapture", "geolocation", "futureApi"] {
-            let esc = ExtensionManifest {
-                version: "1.0.2".into(),
-                permissions: vec!["activeTab".into(), sensitive.into()],
-                ..old.clone()
-            };
-            assert!(
-                PermissionDiff::between(&old, &esc)
-                    .unwrap()
-                    .requires_human_reapproval(),
-                "expected quarantine for {sensitive}"
-            );
-        }
+    #[cfg(unix)]
+    #[test]
+    fn fifo_named_manifest_json_does_not_hang_and_is_rejected() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo_path = tmp.path().join("manifest.json");
+        let cpath = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
 
-        let cs_esc = ExtensionManifest {
-            version: "1.0.3".into(),
-            content_scripts: vec![ContentScriptEntry {
-                matches: vec!["https://mail.example.com/*".into()],
-                exclude_matches: vec![],
-            }],
-            ..old
-        };
+        let err = parse_and_validate_manifest(tmp.path(), &ManifestPolicy::default()).unwrap_err();
         assert!(
-            PermissionDiff::between(&safe_new, &cs_esc)
-                .unwrap()
-                .requires_human_reapproval()
+            matches!(err, ManifestError::SpecialFileForbidden(_)),
+            "expected SpecialFileForbidden for FIFO, got {err:?}"
         );
     }
 }

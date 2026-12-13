@@ -37,7 +37,7 @@
       },
       "ok": true,
       "runtime_mode": "CefChromeStyleNative",
-      "sha256_digest": "f87056ec6855b2192e87bc8a6b92320b8f323a804cd09cf7a35ea3b7bb9f1aca"
+      "sha256_digest": "506c7a2d167c6e142b3de5fa893d84bf9c1a6c97c7645a45c41c309bb8dc3c6f"
     }
   },
   "experiment_parent_view_alloy_fallback": {
@@ -46,8 +46,8 @@
     "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
     "events": [
       "STAGE_D_CEF_VERSION cef=158.0.7 chrome=158.0.8127.108",
-      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=2(ALLOY) pid=28667",
-      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58204/test.html pid=28667"
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=2(ALLOY) pid=29430",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58490/test.html pid=29430"
     ],
     "mv3_probe": null,
     "server_observed": {
@@ -56,13 +56,13 @@
       "sw_reports": []
     },
     "process_tree": {
-      "total_mib": 229.884,
+      "total_mib": 229.478,
       "proc_count": 7,
       "by_role_mib": {
-        "host_gpui_cef": 63.627,
-        "gpu": 37.673,
-        "renderer": 83.707,
-        "utility": 44.877,
+        "host_gpui_cef": 63.642,
+        "gpu": 37.329,
+        "renderer": 83.598,
+        "utility": 44.909,
         "other": 0.0
       },
       "counts": {
@@ -80,7 +80,7 @@
       "no_sandbox_flag_seen": false
     },
     "stderr_tail": [
-      "[28667:7661851:1213/094417.745651:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser"
+      "[29430:7667871:1213/095040.540583:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser"
     ]
   },
   "experiment_chrome_style_no_ext_baseline": {
@@ -89,9 +89,9 @@
     "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
     "events": [
       "STAGE_D_CEF_VERSION cef=158.0.7 chrome=158.0.8127.108",
-      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=28682",
-      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 nsapp_total_windows=2 pid=28682",
-      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58204/test.html pid=28682",
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=29446",
+      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 nsapp_total_windows=2 pid=29446",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58490/test.html pid=29446",
       "STAGE_D_CONSOLE STAGE_D_MV3_PROBE {\"adBlocked\":false,\"okLoaded\":true,\"unauthorizedInjected\":false}"
     ],
     "mv3_probe": {
@@ -105,13 +105,13 @@
       "sw_reports": []
     },
     "process_tree": {
-      "total_mib": 298.776,
+      "total_mib": 298.448,
       "proc_count": 8,
       "by_role_mib": {
-        "host_gpui_cef": 76.002,
-        "gpu": 37.642,
-        "renderer": 140.131,
-        "utility": 45.002,
+        "host_gpui_cef": 76.095,
+        "gpu": 37.579,
+        "renderer": 139.927,
+        "utility": 44.846,
         "other": 0.0
       },
       "counts": {
@@ -136,9 +136,9 @@
     "runtime_cef_version": "cef=158.0.7 chrome=158.0.8127.108",
     "events": [
       "STAGE_D_CEF_VERSION cef=158.0.7 chrome=158.0.8127.108",
-      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=28699",
-      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 nsapp_total_windows=2 pid=28699",
-      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58204/test.html pid=28699",
+      "STAGE_D_BROWSER_CREATED id=1 host_runtime_style=1(CHROME) pid=29467",
+      "STAGE_D_WINDOW_CREATED win_style=1(CHROME) bv_style=1(CHROME) chrome_toolbar=1 has_nswindow=1 nsapp_total_windows=2 pid=29467",
+      "STAGE_D_LOAD_END status=200 url=http://127.0.0.1:58490/test.html pid=29467",
       "STAGE_D_CONSOLE STAGE_D_MV3_PROBE {\"adBlocked\":true,\"okLoaded\":true,\"unauthorizedInjected\":false}"
     ],
     "mv3_probe": {
@@ -155,24 +155,24 @@
         },
         {
           "event": "execute_script_attempt",
-          "tabId": 910037563
+          "tabId": 447186906
         },
         {
           "event": "execute_script_result",
-          "tabId": 910037563,
+          "tabId": 447186906,
           "rejected": true,
           "error": "Error: Cannot access contents of the page. Extension manifest must request permission to access the respective host."
         }
       ]
     },
     "process_tree": {
-      "total_mib": 327.543,
+      "total_mib": 314.887,
       "proc_count": 9,
       "by_role_mib": {
-        "host_gpui_cef": 77.408,
-        "gpu": 35.423,
-        "renderer": 169.616,
-        "utility": 45.096,
+        "host_gpui_cef": 78.283,
+        "gpu": 37.704,
+        "renderer": 153.913,
+        "utility": 44.987,
         "other": 0.0
       },
       "counts": {

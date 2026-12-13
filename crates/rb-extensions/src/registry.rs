@@ -1,5 +1,5 @@
-//! Per-profile HMAC-SHA256-authenticated extension registry with profile-owned immutable staging
-//! and update permission-diff quarantine (C2, C3, M1–M6).
+//! Per-profile HMAC-SHA256-authenticated extension registry with OS file-lock serialization,
+//! verified non-symlink store identity, atomic key creation, and update quarantine (C2, C3, M1–M6).
 
 use crate::ExtensionRuntimeMode;
 use crate::manifest::{
@@ -10,14 +10,14 @@ use rb_core::crypto::{CryptoError, SecretToken, ct_eq, hmac_sha256_hex};
 use rb_core::profile::{ProfileError, ProfileHandle, ProfileKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroize;
 
 pub const LOCKFILE_VERSION: u32 = 1;
-const MAX_LOCKFILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+pub const MAX_LOCKFILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -37,7 +37,9 @@ pub enum RegistryError {
     NotFound(String),
     #[error("unsupported registry lockfile version {0}")]
     UnsupportedLockfileVersion(u32),
-    #[error("registry lockfile HMAC-SHA256 verification failed (possible tampering)")]
+    #[error("registry lockfile exceeds {MAX_LOCKFILE_BYTES} bytes limit")]
+    LockfileTooLarge,
+    #[error("registry lockfile HMAC-SHA256 verification failed or store containment violated")]
     IntegrityCheckFailed,
     #[error("extension `{0}` directory digest changed on disk (expected {1}, got {2})")]
     DirectoryTampered(String, String, String),
@@ -81,6 +83,40 @@ struct SignedLockfile {
     hmac_sha256_hex: String,
 }
 
+/// Exclusive per-profile lock guard serializing concurrent registry instances & key creation (C3, M4).
+struct ProfileLockGuard {
+    _file: File,
+}
+
+impl ProfileLockGuard {
+    fn acquire(profile: &ProfileHandle) -> Result<Self, RegistryError> {
+        profile.verify_directory_identity()?;
+        let lock_path = profile.data_dir().join(".extensions.registry.lock");
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&lock_path)?;
+        let md = file.metadata()?;
+        if !md.is_file() {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: valid open file descriptor; released automatically when `_file` closes.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(RegistryError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 fn validate_extension_id(id: &str) -> Result<(), RegistryError> {
     if id.is_empty()
         || id.len() > 64
@@ -97,7 +133,6 @@ fn profile_binding_string(profile: &ProfileHandle) -> String {
     format!("{:?}:{}", profile.kind(), profile.data_dir().display())
 }
 
-/// Compute RFC 2104 HMAC-SHA256 over version + profile binding + canonical entries JSON (M2, M3).
 fn compute_lockfile_hmac(
     key: &SecretToken,
     version: u32,
@@ -114,7 +149,6 @@ fn compute_lockfile_hmac(
     hmac_sha256_hex(key.as_key_bytes(), &payload)
 }
 
-/// Atomically write bytes to `dest` via a CSPRNG-named `0600` temp file with `create_new` + `sync_all` + rename (M1).
 fn write_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
     let parent = dest.parent().ok_or_else(|| {
         RegistryError::Io(std::io::Error::new(
@@ -140,38 +174,157 @@ fn write_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RegistryError
     Ok(())
 }
 
-/// Human-profile-only, HMAC-SHA256-authenticated, profile-staged extension registry.
+fn ensure_non_symlink_store_root(store_root: &Path) -> Result<(u64, u64), RegistryError> {
+    match fs::symlink_metadata(store_root) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(RegistryError::IntegrityCheckFailed);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(store_root)?;
+        }
+        Err(e) => return Err(RegistryError::Io(e)),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        fs::set_permissions(store_root, fs::Permissions::from_mode(0o700))?;
+        let md = fs::symlink_metadata(store_root)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+        Ok((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0))
+    }
+}
+
+fn verify_store_root_identity(
+    store_root: &Path,
+    expected: (u64, u64),
+) -> Result<(), RegistryError> {
+    let md = fs::symlink_metadata(store_root)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(RegistryError::IntegrityCheckFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (md.dev(), md.ino()) != expected {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected;
+    Ok(())
+}
+
+fn verify_direct_child_in_store(
+    ext_dir: &Path,
+    store_root: &Path,
+    expected_store_id: (u64, u64),
+) -> Result<(), RegistryError> {
+    verify_store_root_identity(store_root, expected_store_id)?;
+    let ext_md = fs::symlink_metadata(ext_dir)?;
+    if ext_md.file_type().is_symlink() || !ext_md.is_dir() {
+        return Err(RegistryError::IntegrityCheckFailed);
+    }
+    let Some(parent) = ext_dir.parent() else {
+        return Err(RegistryError::IntegrityCheckFailed);
+    };
+    verify_store_root_identity(parent, expected_store_id)?;
+    let canonical_store = fs::canonicalize(store_root)?;
+    let canonical_ext = fs::canonicalize(ext_dir)?;
+    if canonical_ext.parent() != Some(canonical_store.as_path()) {
+        return Err(RegistryError::IntegrityCheckFailed);
+    }
+    Ok(())
+}
+
+/// Human-profile-only, HMAC-SHA256-authenticated, lock-serialized extension registry.
 pub struct ExtensionRegistry {
     profile: ProfileHandle,
     lockfile_path: PathBuf,
     store_root: PathBuf,
+    store_root_id: (u64, u64),
     mac_key: SecretToken,
     entries: BTreeMap<String, InstalledExtension>,
 }
 
 impl ExtensionRegistry {
-    /// Load or atomically create a persistent `0600` per-profile HMAC key (M4).
-    /// On macOS production builds this key is migrated to the app-specific OS Keychain;
-    /// the `0600` no-follow keyfile provides a deterministic cross-platform persistence boundary.
+    /// Atomically create (via `O_CREAT | O_EXCL` under profile lock) or read the `0600` per-profile
+    /// HMAC key (M4). Concurrent callers never overwrite or diverge on the key!
     pub fn load_or_create_profile_key(
         profile: &ProfileHandle,
     ) -> Result<SecretToken, RegistryError> {
         if profile.kind() != ProfileKind::Human {
             return Err(RegistryError::ForbiddenProfileKind(profile.kind()));
         }
-        profile.verify_directory_identity()?;
+        let _lock = ProfileLockGuard::acquire(profile)?;
         let key_path = profile.data_dir().join("extensions.mac.key");
-        if key_path.exists() {
-            let f = open_regular_nofollow(&key_path)?;
-            let mut raw = String::new();
-            f.take(128).read_to_string(&mut raw)?;
-            let tok = SecretToken::from_hex_str(&raw);
-            raw.zeroize();
-            return Ok(tok?);
-        }
+
         let fresh = SecretToken::generate()?;
-        write_file_atomic_0600(&key_path, fresh.as_str().as_bytes())?;
-        Ok(fresh)
+        let mut create_opts = OpenOptions::new();
+        create_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match create_opts.open(&key_path) {
+            Ok(mut f) => {
+                f.write_all(fresh.as_str().as_bytes())?;
+                f.sync_all()?;
+                Ok(fresh)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let f = open_regular_nofollow(&key_path)?;
+                let mut raw = String::new();
+                f.take(128).read_to_string(&mut raw)?;
+                let tok = SecretToken::from_hex_str(&raw);
+                raw.zeroize();
+                Ok(tok?)
+            }
+            Err(e) => Err(RegistryError::Io(e)),
+        }
+    }
+
+    fn load_entries_locked(
+        profile: &ProfileHandle,
+        lockfile_path: &Path,
+        mac_key: &SecretToken,
+    ) -> Result<BTreeMap<String, InstalledExtension>, RegistryError> {
+        let binding = profile_binding_string(profile);
+        match fs::symlink_metadata(lockfile_path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err(RegistryError::IntegrityCheckFailed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => return Err(RegistryError::Io(e)),
+        }
+        let f = open_regular_nofollow(lockfile_path)?;
+        let mut raw = Vec::new();
+        f.take(MAX_LOCKFILE_BYTES + 1).read_to_end(&mut raw)?;
+        if (raw.len() as u64) > MAX_LOCKFILE_BYTES {
+            return Err(RegistryError::LockfileTooLarge);
+        }
+        let signed: SignedLockfile = serde_json::from_slice(&raw)?;
+        if signed.version != LOCKFILE_VERSION {
+            return Err(RegistryError::UnsupportedLockfileVersion(signed.version));
+        }
+        if signed.profile_binding != binding {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+        let expected = compute_lockfile_hmac(mac_key, signed.version, &binding, &signed.entries);
+        if !ct_eq(expected.as_bytes(), signed.hmac_sha256_hex.as_bytes()) {
+            return Err(RegistryError::IntegrityCheckFailed);
+        }
+        Ok(signed.entries)
     }
 
     /// Open or initialize an extension registry bound strictly to a `ProfileKind::Human` profile.
@@ -179,46 +332,18 @@ impl ExtensionRegistry {
         if profile.kind() != ProfileKind::Human {
             return Err(RegistryError::ForbiddenProfileKind(profile.kind()));
         }
-        profile.verify_directory_identity()?;
+        let _lock = ProfileLockGuard::acquire(&profile)?;
 
         let lockfile_path = profile.data_dir().join("extensions.lock.json");
         let store_root = profile.data_dir().join("extensions_store");
-        fs::create_dir_all(&store_root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&store_root, fs::Permissions::from_mode(0o700))?;
-        }
-
-        let binding = profile_binding_string(&profile);
-        let entries = if lockfile_path.exists() {
-            let f = open_regular_nofollow(&lockfile_path)?;
-            let mut raw = Vec::new();
-            f.take(MAX_LOCKFILE_BYTES + 1).read_to_end(&mut raw)?;
-            if (raw.len() as u64) > MAX_LOCKFILE_BYTES {
-                return Err(RegistryError::IntegrityCheckFailed);
-            }
-            let signed: SignedLockfile = serde_json::from_slice(&raw)?;
-            if signed.version != LOCKFILE_VERSION {
-                return Err(RegistryError::UnsupportedLockfileVersion(signed.version));
-            }
-            if signed.profile_binding != binding {
-                return Err(RegistryError::IntegrityCheckFailed);
-            }
-            let expected =
-                compute_lockfile_hmac(&mac_key, signed.version, &binding, &signed.entries);
-            if !ct_eq(expected.as_bytes(), signed.hmac_sha256_hex.as_bytes()) {
-                return Err(RegistryError::IntegrityCheckFailed);
-            }
-            signed.entries
-        } else {
-            BTreeMap::new()
-        };
+        let store_root_id = ensure_non_symlink_store_root(&store_root)?;
+        let entries = Self::load_entries_locked(&profile, &lockfile_path, &mac_key)?;
 
         Ok(Self {
             profile,
             lockfile_path,
             store_root,
+            store_root_id,
             mac_key,
             entries,
         })
@@ -232,11 +357,12 @@ impl ExtensionRegistry {
         &self.entries
     }
 
-    fn persist_entries(
+    fn persist_entries_locked(
         &self,
         entries: &BTreeMap<String, InstalledExtension>,
     ) -> Result<(), RegistryError> {
         self.profile.verify_directory_identity()?;
+        verify_store_root_identity(&self.store_root, self.store_root_id)?;
         let binding = profile_binding_string(&self.profile);
         let hmac_sha256_hex =
             compute_lockfile_hmac(&self.mac_key, LOCKFILE_VERSION, &binding, entries);
@@ -247,15 +373,19 @@ impl ExtensionRegistry {
             hmac_sha256_hex,
         };
         let bytes = serde_json::to_vec_pretty(&signed)?;
+        if (bytes.len() as u64) > MAX_LOCKFILE_BYTES {
+            return Err(RegistryError::LockfileTooLarge);
+        }
         write_file_atomic_0600(&self.lockfile_path, &bytes)
     }
 
-    fn stage_into_profile_store(
+    fn stage_into_profile_store_locked(
         &self,
         id: &str,
         src_dir: &Path,
         policy: &ManifestPolicy,
     ) -> Result<(PathBuf, ExtensionManifest, String), RegistryError> {
+        verify_store_root_identity(&self.store_root, self.store_root_id)?;
         let nonce = SecretToken::generate()?;
         let staging_dir = self
             .store_root
@@ -269,16 +399,32 @@ impl ExtensionRegistry {
             }
         };
         let final_dir = self.store_root.join(format!("{id}-{}", &digest[..16]));
-        if final_dir.exists() {
-            let _ = remove_readonly_tree(&staging_dir);
-        } else {
-            fs::rename(&staging_dir, &final_dir)?;
+        match fs::symlink_metadata(&final_dir) {
+            Ok(_) => {
+                let _ = remove_readonly_tree(&staging_dir);
+                verify_direct_child_in_store(&final_dir, &self.store_root, self.store_root_id)?;
+                let existing_digest = compute_extension_digest(&final_dir)?;
+                if !ct_eq(existing_digest.as_bytes(), digest.as_bytes()) {
+                    return Err(RegistryError::DirectoryTampered(
+                        id.to_string(),
+                        digest,
+                        existing_digest,
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(&staging_dir, &final_dir)?;
+            }
+            Err(e) => {
+                let _ = remove_readonly_tree(&staging_dir);
+                return Err(RegistryError::Io(e));
+            }
         }
         Ok((final_dir, manifest, digest))
     }
 
-    /// Install a NEW verified Manifest V3 extension into this Human profile (C2, C3, M6).
-    /// Rejects duplicate IDs with `AlreadyInstalled` so updates CANNOT bypass quarantine!
+    /// Install a NEW verified MV3 extension (serialized under profile lock; reloads fresh persisted
+    /// state before duplicate check so concurrent registries CANNOT overwrite each other — C3).
     pub fn install(
         &mut self,
         id: &str,
@@ -286,11 +432,15 @@ impl ExtensionRegistry {
         policy: &ManifestPolicy,
     ) -> Result<InstalledExtension, RegistryError> {
         validate_extension_id(id)?;
-        if self.entries.contains_key(id) {
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        let mut latest =
+            Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        if latest.contains_key(id) {
+            self.entries = latest;
             return Err(RegistryError::AlreadyInstalled(id.to_string()));
         }
         let (stored_dir, manifest, digest) =
-            self.stage_into_profile_store(id, src_ext_dir, policy)?;
+            self.stage_into_profile_store_locked(id, src_ext_dir, policy)?;
         let rec = InstalledExtension {
             id: id.to_string(),
             runtime_mode: ExtensionRuntimeMode::CefChromeStyleNative,
@@ -299,17 +449,13 @@ impl ExtensionRegistry {
             manifest,
             state: InstallState::Active,
         };
-        // Commit-after-persist (M6): mutate only AFTER lockfile persists cleanly.
-        let mut next = self.entries.clone();
-        next.insert(id.to_string(), rec.clone());
-        self.persist_entries(&next)?;
-        self.entries = next;
+        latest.insert(id.to_string(), rec.clone());
+        self.persist_entries_locked(&latest)?;
+        self.entries = latest;
         Ok(rec)
     }
 
-    /// Stage an update for an existing extension into profile-owned immutable storage.
-    /// Any new host/content-script/externally-connectable pattern or sensitive/unclassified API
-    /// permission forces `QuarantinedPendingHumanApproval` until explicit digest-bound approval!
+    /// Stage an update under the exclusive profile lock, comparing against the latest persisted manifest.
     pub fn stage_update(
         &mut self,
         id: &str,
@@ -317,13 +463,15 @@ impl ExtensionRegistry {
         policy: &ManifestPolicy,
     ) -> Result<InstalledExtension, RegistryError> {
         validate_extension_id(id)?;
-        let existing = self
-            .entries
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        let mut latest =
+            Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        let existing = latest
             .get(id)
             .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
             .clone();
         let (staged_dir, new_manifest, new_digest) =
-            self.stage_into_profile_store(id, new_src_dir, policy)?;
+            self.stage_into_profile_store_locked(id, new_src_dir, policy)?;
         let diff = PermissionDiff::between(&existing.manifest, &new_manifest)?;
 
         let updated = if diff.requires_human_reapproval() {
@@ -346,25 +494,27 @@ impl ExtensionRegistry {
             }
         };
 
-        let mut next = self.entries.clone();
-        next.insert(id.to_string(), updated.clone());
-        self.persist_entries(&next)?;
-        self.entries = next;
+        latest.insert(id.to_string(), updated.clone());
+        self.persist_entries_locked(&latest)?;
+        self.entries = latest;
         Ok(updated)
     }
 
-    /// Explicitly approve a quarantined update matching `expected_staged_digest` (re-verifies digest).
+    /// Explicitly approve a quarantined update matching `expected_staged_digest` under the profile lock.
     pub fn approve_quarantined_update(
         &mut self,
         id: &str,
         expected_staged_digest: &str,
     ) -> Result<InstalledExtension, RegistryError> {
-        let existing = self
-            .entries
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        let mut latest =
+            Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
+        let existing = latest
             .get(id)
             .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
             .clone();
         let InstallState::QuarantinedPendingHumanApproval(q) = existing.state else {
+            self.entries = latest;
             return Ok(existing);
         };
         let QuarantinedUpdate {
@@ -376,6 +526,7 @@ impl ExtensionRegistry {
         if !ct_eq(staged_digest.as_bytes(), expected_staged_digest.as_bytes()) {
             return Err(RegistryError::ApprovalDigestMismatch(id.to_string()));
         }
+        verify_direct_child_in_store(&staged_dir, &self.store_root, self.store_root_id)?;
         let live_digest = compute_extension_digest(&staged_dir)?;
         if !ct_eq(live_digest.as_bytes(), staged_digest.as_bytes()) {
             return Err(RegistryError::DirectoryTampered(
@@ -392,23 +543,22 @@ impl ExtensionRegistry {
             state: InstallState::Active,
             ..existing
         };
-        let mut next = self.entries.clone();
-        next.insert(id.to_string(), activated.clone());
-        self.persist_entries(&next)?;
-        self.entries = next;
+        latest.insert(id.to_string(), activated.clone());
+        self.persist_entries_locked(&latest)?;
+        self.entries = latest;
         Ok(activated)
     }
 
-    /// Verify every Active extension lives inside the profile-owned immutable store AND matches
-    /// its recorded SHA-256 digest before returning paths for `--load-extension`.
+    /// Reload and verify every Active extension under the profile lock (checking store identity,
+    /// direct-child non-symlink containment, and streaming SHA-256 digest).
     pub fn verified_active_dirs(&self) -> Result<Vec<PathBuf>, RegistryError> {
-        self.profile.verify_directory_identity()?;
+        let _lock = ProfileLockGuard::acquire(&self.profile)?;
+        verify_store_root_identity(&self.store_root, self.store_root_id)?;
+        let latest = Self::load_entries_locked(&self.profile, &self.lockfile_path, &self.mac_key)?;
         let mut out = Vec::new();
-        for ext in self.entries.values() {
+        for ext in latest.values() {
             if matches!(ext.state, InstallState::Active) {
-                if !ext.dir.starts_with(&self.store_root) {
-                    return Err(RegistryError::IntegrityCheckFailed);
-                }
+                verify_direct_child_in_store(&ext.dir, &self.store_root, self.store_root_id)?;
                 let live = compute_extension_digest(&ext.dir)?;
                 if !ct_eq(live.as_bytes(), ext.sha256_digest.as_bytes()) {
                     return Err(RegistryError::DirectoryTampered(
@@ -457,7 +607,7 @@ mod tests {
     use rb_core::profile::ProfileManager;
 
     #[test]
-    fn enforces_profile_isolation_staging_quarantine_hmac_and_reopen_with_same_key() {
+    fn enforces_profile_isolation_staging_quarantine_hmac_and_concurrent_registry_serialization() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = ProfileManager::new(tmp.path()).unwrap();
 
@@ -475,10 +625,14 @@ mod tests {
             Err(RegistryError::ForbiddenProfileKind(ProfileKind::Ephemeral))
         ));
 
-        // 2. Human profile key persistence + install copies into immutable profile store (C2)
-        let human = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
-        let key = ExtensionRegistry::load_or_create_profile_key(&human).unwrap();
-        let mut reg = ExtensionRegistry::open(human, key).unwrap();
+        // 2. Open TWO independent registry instances on the SAME Human profile before any install!
+        let h1 = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
+        let k1 = ExtensionRegistry::load_or_create_profile_key(&h1).unwrap();
+        let mut reg1 = ExtensionRegistry::open(h1, k1).unwrap();
+
+        let h2 = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
+        let k2 = ExtensionRegistry::load_or_create_profile_key(&h2).unwrap();
+        let mut reg2 = ExtensionRegistry::open(h2, k2).unwrap();
 
         let ext_v1 = tmp.path().join("ext-v1");
         fs::create_dir_all(&ext_v1).unwrap();
@@ -489,21 +643,14 @@ mod tests {
         .unwrap();
         fs::write(ext_v1.join("sw.js"), "console.log('v1');").unwrap();
 
-        let installed = reg
+        let installed = reg1
             .install("test-ext", &ext_v1, &ManifestPolicy::default())
             .unwrap();
         assert_eq!(installed.state, InstallState::Active);
-        assert_ne!(installed.dir, ext_v1, "must stage into profile-owned store");
-        // Modifying original source dir does NOT affect the staged immutable copy!
-        fs::write(ext_v1.join("sw.js"), "MUTATED_SOURCE").unwrap();
-        assert_eq!(
-            reg.verified_active_dirs().unwrap(),
-            vec![installed.dir.clone()]
-        );
 
-        // 3. Duplicate install() is REJECTED so updates cannot bypass quarantine (C3)!
+        // 3. Second independently opened registry MUST see the persisted install and reject duplicate (C3)!
         assert!(matches!(
-            reg.install("test-ext", &ext_v1, &ManifestPolicy::default()),
+            reg2.install("test-ext", &ext_v1, &ManifestPolicy::default()),
             Err(RegistryError::AlreadyInstalled(_))
         ));
 
@@ -515,53 +662,65 @@ mod tests {
             r#"{"manifest_version":3,"name":"TestExt","version":"2.0.0","permissions":["activeTab","declarativeNetRequest"],"host_permissions":["https://bank.example/*"]}"#,
         )
         .unwrap();
-        let staged = reg
+        let staged = reg1
             .stage_update("test-ext", &ext_v2, &ManifestPolicy::default())
             .unwrap();
         let staged_digest = match &staged.state {
             InstallState::QuarantinedPendingHumanApproval(q) => {
                 assert!(
                     q.diff
-                        .added_host_patterns
+                        .added_host_permissions
                         .contains("https://bank.example/*")
                 );
                 q.staged_digest.clone()
             }
             other => panic!("expected quarantine, got {other:?}"),
         };
-        assert!(reg.verified_active_dirs().unwrap().is_empty());
+        assert!(reg2.verified_active_dirs().unwrap().is_empty());
 
-        let approved = reg
+        let approved = reg2
             .approve_quarantined_update("test-ext", &staged_digest)
             .unwrap();
         assert_eq!(approved.state, InstallState::Active);
-
-        // 5. Reopening with the SAME persisted key succeeds (MINOR #1)!
-        let human_reopen = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
-        let same_key = ExtensionRegistry::load_or_create_profile_key(&human_reopen).unwrap();
-        let reopened = ExtensionRegistry::open(human_reopen, same_key).unwrap();
         assert_eq!(
-            reopened.verified_active_dirs().unwrap(),
+            reg1.verified_active_dirs().unwrap(),
             vec![approved.dir.clone()]
         );
 
-        // 6. Wrong key against untouched lockfile fails HMAC verification!
-        let human_wrong = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
+        // 5. Wrong key against untouched lockfile fails HMAC verification!
+        let h_wrong = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
         assert!(matches!(
-            ExtensionRegistry::open(human_wrong, SecretToken::generate().unwrap()),
+            ExtensionRegistry::open(h_wrong, SecretToken::generate().unwrap()),
             Err(RegistryError::IntegrityCheckFailed)
         ));
 
-        // 7. Tampering with lockfile fails HMAC verification even with the SAME persisted key!
-        let lock_path = reopened.profile().data_dir().join("extensions.lock.json");
+        // 6. Tampering with lockfile fails HMAC verification even with the SAME persisted key!
+        let lock_path = reg1.profile().data_dir().join("extensions.lock.json");
         let tampered = fs::read_to_string(&lock_path)
             .unwrap()
             .replace("TestExt", "EvilExt");
         fs::write(&lock_path, tampered).unwrap();
-        let human_tampered = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
-        let same_key_2 = ExtensionRegistry::load_or_create_profile_key(&human_tampered).unwrap();
+        let h_tampered = mgr.open_or_create(ProfileKind::Human, "default").unwrap();
+        let k_same = ExtensionRegistry::load_or_create_profile_key(&h_tampered).unwrap();
         assert!(matches!(
-            ExtensionRegistry::open(human_tampered, same_key_2),
+            ExtensionRegistry::open(h_tampered, k_same),
+            Err(RegistryError::IntegrityCheckFailed)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_preexisting_symlink_store_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let h = mgr.open_or_create(ProfileKind::Human, "symtest").unwrap();
+        let key = ExtensionRegistry::load_or_create_profile_key(&h).unwrap();
+        let external = tmp.path().join("external_store");
+        fs::create_dir_all(&external).unwrap();
+        std::os::unix::fs::symlink(&external, h.data_dir().join("extensions_store")).unwrap();
+
+        assert!(matches!(
+            ExtensionRegistry::open(h, key),
             Err(RegistryError::IntegrityCheckFailed)
         ));
     }

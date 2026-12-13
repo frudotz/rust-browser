@@ -53,6 +53,12 @@ def write_plist(path: Path, name: str, bid: str, is_helper: bool):
 
 
 def detect_gpui_version():
+    lock_src = ROOT / "poc" / "phase02" / "gpui_cef_host" / "Cargo.lock"
+    if lock_src.exists():
+        txt = lock_src.read_text()
+        m = re.search(r'\[\[package\]\]\s+name\s*=\s*"gpui"\s+version\s*=\s*"([^"]+)"', txt)
+        if m:
+            return m.group(1)
     txt = (ROOT / "poc" / "stage-d-chrome-style" / "Cargo.toml").read_text()
     m = re.search(r'gpui\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"', txt)
     return m.group(1) if m else "unknown"
@@ -534,6 +540,11 @@ def main():
         )
         assert any("host_runtime_style=1(CHROME)" in e for e in exp_chrome["events"])
         assert exp_chrome["process_tree"]["no_sandbox_flag_seen"] is False
+        for role in ("gpu", "renderer", "utility"):
+            assert (
+                exp_chrome["process_tree"]["seatbelt_client_by_role"][role]
+                == exp_chrome["process_tree"]["counts"][role]
+            ), f"Un-sandboxed helper in role {role}: {exp_chrome['process_tree']}"
 
         # Server-side ground truth for MV3 DNR blocking
         assert exp_chrome["server_observed"]["ad_server_hits"] == 0, (

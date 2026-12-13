@@ -84,7 +84,8 @@ impl CriScores {
         let ux = self.ux_accessibility_10.clamp(0.0, 10.0);
         let plat = self.platform_updates_10.clamp(0.0, 10.0);
 
-        let total = ((web + core + ext + media + auth + ux + plat) * 100.0).round() / 100.0;
+        let raw_total = web + core + ext + media + auth + ux + plat;
+        let total = (raw_total * 100.0).round() / 100.0;
 
         let mut failed_floors = Vec::new();
         if web < 22.5 {
@@ -115,7 +116,7 @@ impl CriScores {
         let security_passed = security.all_passed();
         let verdict = if !security_passed {
             ReleaseVerdict::BlockedSecurityGate
-        } else if total > CRI_STRICT_THRESHOLD && failed_floors.is_empty() {
+        } else if raw_total > CRI_STRICT_THRESHOLD && failed_floors.is_empty() {
             ReleaseVerdict::ReadyForPublicRelease
         } else {
             ReleaseVerdict::BelowCriOrFloorThreshold

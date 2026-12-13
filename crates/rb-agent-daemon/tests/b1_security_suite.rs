@@ -3,7 +3,7 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
@@ -33,7 +33,7 @@ use rb_parser_worker::sandbox::{build_sandboxed_command, run_sandboxed_parse};
 #[cfg(unix)]
 use serde_json::json;
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn worker_binary_path() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {

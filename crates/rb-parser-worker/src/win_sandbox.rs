@@ -33,7 +33,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::mpsc;
@@ -63,17 +63,22 @@ const GENERIC_ALL: Dword = 0x1000_0000;
 const GENERIC_READ: Dword = 0x8000_0000;
 const GENERIC_WRITE: Dword = 0x4000_0000;
 const READ_CONTROL: Dword = 0x0002_0000;
-const WRITE_DAC: Dword = 0x0004_0000;
+const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+const CREATE_NEW: Dword = 1;
 const OPEN_EXISTING: Dword = 3;
+const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x0000_0400;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 
 const SE_FILE_OBJECT: Dword = 1;
+const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
 const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
-const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
+const SECURITY_DESCRIPTOR_REVISION: Dword = 1;
+const SE_DACL_PROTECTED: u16 = 0x1000;
 const FILE_GENERIC_READ_EXECUTE: Dword = 0x0012_00A9; // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
 const GRANT_ACCESS: Dword = 1;
 const NO_INHERITANCE: Dword = 0;
@@ -84,6 +89,7 @@ const TRUSTEE_IS_UNKNOWN: Dword = 0;
 const TOKEN_DUPLICATE: Dword = 0x0002;
 const TOKEN_QUERY: Dword = 0x0008;
 const TOKEN_INFORMATION_CLASS_USER: Dword = 1;
+const TOKEN_INFORMATION_CLASS_OWNER: Dword = 4;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: Dword = 4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: Dword = 9;
@@ -224,9 +230,26 @@ struct ByHandleFileInformation {
     n_file_index_low: Dword,
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+struct SecurityDescriptor {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: *mut c_void,
+    group: *mut c_void,
+    sacl: *mut c_void,
+    dacl: *mut c_void,
+}
+
 #[repr(C)]
 struct TokenUser {
     user: SidAndAttributes,
+}
+
+#[repr(C)]
+struct TokenOwner {
+    owner: *mut c_void,
 }
 
 #[link(name = "userenv")]
@@ -288,15 +311,40 @@ unsafe extern "system" {
         new_acl: *mut *mut c_void,
     ) -> Dword;
 
-    fn SetSecurityInfo(
+    fn InitializeSecurityDescriptor(p_security_descriptor: *mut c_void, dw_revision: Dword)
+    -> Bool;
+
+    fn SetSecurityDescriptorDacl(
+        p_security_descriptor: *mut c_void,
+        b_dacl_present: Bool,
+        p_dacl: *mut c_void,
+        b_dacl_defaulted: Bool,
+    ) -> Bool;
+
+    fn SetSecurityDescriptorControl(
+        p_security_descriptor: *mut c_void,
+        control_bits_of_interest: u16,
+        control_bits_to_set: u16,
+    ) -> Bool;
+
+    fn GetSecurityDescriptorControl(
+        p_security_descriptor: *mut c_void,
+        p_control: *mut u16,
+        lpdw_revision: *mut Dword,
+    ) -> Bool;
+
+    fn GetSecurityInfo(
         handle: Handle,
         object_type: Dword,
         security_info: Dword,
-        psid_owner: *mut c_void,
-        psid_group: *mut c_void,
-        p_dacl: *mut c_void,
-        p_sacl: *mut c_void,
+        ppsid_owner: *mut *mut c_void,
+        ppsid_group: *mut *mut c_void,
+        pp_dacl: *mut *mut c_void,
+        pp_sacl: *mut *mut c_void,
+        pp_security_descriptor: *mut *mut c_void,
     ) -> Dword;
+
+    fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> Bool;
 }
 
 #[link(name = "kernel32")]
@@ -315,6 +363,10 @@ unsafe extern "system" {
         n_size: Dword,
     ) -> Bool;
     fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const SecurityAttributes,
+    ) -> Bool;
     fn CreateFileW(
         lp_file_name: *const u16,
         dw_desired_access: Dword,
@@ -863,8 +915,8 @@ fn quote_windows_arg(arg: &str) -> Result<String, SandboxError> {
     Ok(out)
 }
 
-/// Query the current process user SID (`TokenUser`) for protected DACL construction.
-fn current_user_token_buffer() -> Result<Vec<usize>, SandboxError> {
+/// Query a token information buffer (e.g. `TokenUser` or `TokenOwner`) from the current process.
+fn current_process_token_info(info_class: Dword) -> Result<Vec<usize>, SandboxError> {
     let mut raw_tok: Handle = ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_tok) };
     if ok == 0 {
@@ -875,18 +927,10 @@ fn current_user_token_buffer() -> Result<Vec<usize>, SandboxError> {
     }
     let tok = OwnedWinHandle::new(raw_tok)?;
     let mut needed: Dword = 0;
-    let _ = unsafe {
-        GetTokenInformation(
-            tok.raw(),
-            TOKEN_INFORMATION_CLASS_USER,
-            ptr::null_mut(),
-            0,
-            &mut needed,
-        )
-    };
+    let _ = unsafe { GetTokenInformation(tok.raw(), info_class, ptr::null_mut(), 0, &mut needed) };
     if needed == 0 {
         return Err(SandboxError::Launch(format!(
-            "GetTokenInformation(TokenUser) size query failed: {}",
+            "GetTokenInformation(class={info_class}) size query failed: {}",
             io::Error::last_os_error()
         )));
     }
@@ -896,7 +940,7 @@ fn current_user_token_buffer() -> Result<Vec<usize>, SandboxError> {
     let ok2 = unsafe {
         GetTokenInformation(
             tok.raw(),
-            TOKEN_INFORMATION_CLASS_USER,
+            info_class,
             buf.as_mut_ptr().cast(),
             (words * std::mem::size_of::<usize>()) as Dword,
             &mut actual,
@@ -904,7 +948,7 @@ fn current_user_token_buffer() -> Result<Vec<usize>, SandboxError> {
     };
     if ok2 == 0 {
         return Err(SandboxError::Launch(format!(
-            "GetTokenInformation(TokenUser) failed: {}",
+            "GetTokenInformation(class={info_class}) failed: {}",
             io::Error::last_os_error()
         )));
     }
@@ -939,76 +983,184 @@ fn create_ephemeral_appcontainer_profile() -> Result<OwnedAppContainerProfile, S
     Ok(OwnedAppContainerProfile { name_w, sid })
 }
 
-/// Apply a protected (non-inheriting) DACL granting ONLY explicit entries to `handle`.
-fn apply_protected_dacl(handle: Handle, entries: &[ExplicitAccessW]) -> Result<(), SandboxError> {
-    let mut new_dacl: *mut c_void = ptr::null_mut();
-    let rc = unsafe {
-        SetEntriesInAclW(
-            entries.len() as Dword,
-            entries.as_ptr(),
-            ptr::null_mut(), // NULL old_acl -> zero inherited/residual ACEs!
-            &mut new_dacl,
-        )
-    };
-    let _acl_guard = OwnedLocalAlloc(new_dacl);
-    if rc != 0 || new_dacl.is_null() {
-        return Err(SandboxError::Launch(format!(
-            "SetEntriesInAclW(protected DACL) failed (err={rc})"
-        )));
+/// Owned absolute `SECURITY_DESCRIPTOR` with `SE_DACL_PROTECTED` set before object creation so
+/// neither `CreateDirectoryW` nor `CreateFileW` ever inherits permissive parent ACEs (M2).
+struct ProtectedSecurityDescriptor {
+    sd: Box<SecurityDescriptor>,
+    _dacl: OwnedLocalAlloc,
+}
+
+impl ProtectedSecurityDescriptor {
+    fn new(entries: &[ExplicitAccessW]) -> Result<Self, SandboxError> {
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            SetEntriesInAclW(
+                entries.len() as Dword,
+                entries.as_ptr(),
+                ptr::null_mut(), // NULL old_acl -> zero inherited/residual ACEs!
+                &mut dacl,
+            )
+        };
+        let dacl_guard = OwnedLocalAlloc(dacl);
+        if rc != 0 || dacl.is_null() {
+            return Err(SandboxError::Launch(format!(
+                "SetEntriesInAclW(protected DACL) failed (err={rc})"
+            )));
+        }
+        let mut sd = Box::new(SecurityDescriptor {
+            revision: 0,
+            sbz1: 0,
+            control: 0,
+            owner: ptr::null_mut(),
+            group: ptr::null_mut(),
+            sacl: ptr::null_mut(),
+            dacl: ptr::null_mut(),
+        });
+        let sd_ptr: *mut c_void = (&mut *sd as *mut SecurityDescriptor).cast();
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(SandboxError::Launch(format!(
+                "InitializeSecurityDescriptor failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, dacl, 0) } == 0 {
+            return Err(SandboxError::Launch(format!(
+                "SetSecurityDescriptorDacl failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+            == 0
+        {
+            return Err(SandboxError::Launch(format!(
+                "SetSecurityDescriptorControl(SE_DACL_PROTECTED) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            sd,
+            _dacl: dacl_guard,
+        })
     }
-    let rc2 = unsafe {
-        SetSecurityInfo(
+
+    fn as_security_attributes(&mut self) -> SecurityAttributes {
+        SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+            lp_security_descriptor: (&mut *self.sd as *mut SecurityDescriptor).cast(),
+            b_inherit_handle: 0,
+        }
+    }
+}
+
+/// Verify that an opened handle is owned by the current process (`TokenOwner` or `TokenUser`,
+/// accounting for elevated tokens whose default owner is `BUILTIN\Administrators`) and has
+/// `SE_DACL_PROTECTED` enforced.
+fn verify_owner_and_protected_dacl(
+    handle: Handle,
+    user_sid: *mut c_void,
+    token_owner_sid: *mut c_void,
+    label: &str,
+) -> Result<(), SandboxError> {
+    let mut owner_sid: *mut c_void = ptr::null_mut();
+    let mut sd_out: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
             ptr::null_mut(),
             ptr::null_mut(),
-            new_dacl,
             ptr::null_mut(),
+            &mut sd_out,
         )
     };
-    if rc2 != 0 {
+    let _sd_guard = OwnedLocalAlloc(sd_out);
+    if rc != 0 || owner_sid.is_null() || sd_out.is_null() {
         return Err(SandboxError::Launch(format!(
-            "SetSecurityInfo(protected DACL) failed (err={rc2})"
+            "GetSecurityInfo({label}) failed (err={rc})"
+        )));
+    }
+    let owner_matches =
+        unsafe { EqualSid(owner_sid, token_owner_sid) != 0 || EqualSid(owner_sid, user_sid) != 0 };
+    if !owner_matches {
+        return Err(SandboxError::Launch(format!("{label} owner SID mismatch")));
+    }
+    let mut control: u16 = 0;
+    let mut revision: Dword = 0;
+    if unsafe { GetSecurityDescriptorControl(sd_out, &mut control, &mut revision) } == 0 {
+        return Err(SandboxError::Launch(format!(
+            "GetSecurityDescriptorControl({label}) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if (control & SE_DACL_PROTECTED) == 0 {
+        return Err(SandboxError::Launch(format!(
+            "{label} does not have SE_DACL_PROTECTED enforced"
         )));
     }
     Ok(())
 }
 
-/// Stage the worker binary into a protected per-run directory (protected DACL = current user ONLY),
-/// write the staged executable with `FILE_SHARE_READ`-only sharing and a protected DACL granting
-/// ONLY `GENERIC_ALL` (current user) + `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` (ephemeral
-/// AppContainer SID), and return a read-only pinning handle (`share_mode = FILE_SHARE_READ`, no
-/// write/delete) to keep the staged image identity pinned across `CreateProcessW` (M2).
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    volume: Dword,
+    index_high: Dword,
+    index_low: Dword,
+    size_high: Dword,
+    size_low: Dword,
+    links: Dword,
+    reparse: Dword,
+}
+
+fn query_file_identity(h: Handle) -> Result<FileIdentity, SandboxError> {
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+        return Err(SandboxError::Launch(format!(
+            "GetFileInformationByHandle on staged worker failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(FileIdentity {
+        volume: info.dw_volume_serial_number,
+        index_high: info.n_file_index_high,
+        index_low: info.n_file_index_low,
+        size_high: info.n_file_size_high,
+        size_low: info.n_file_size_low,
+        links: info.n_number_of_links,
+        reparse: info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT,
+    })
+}
+
+/// Stage the worker binary into an atomically protected per-run directory (`CreateDirectoryW` with
+/// `SE_DACL_PROTECTED` = current user ONLY, validated and pinned via retained `dir_handle`),
+/// create the staged executable atomically with `SE_DACL_PROTECTED` granting ONLY `GENERIC_ALL`
+/// (current user) + `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` (ephemeral AppContainer SID), and
+/// return both `dir_handle` and a read-only `pin_handle` (`share_mode = FILE_SHARE_READ`, no
+/// write/delete) to keep both the directory and executable identity pinned across `CreateProcessW`
+/// (M2).
 fn stage_protected_appcontainer_image(
     canonical_worker: &Path,
     ac_profile: &OwnedAppContainerProfile,
-) -> Result<(StagedWorkerDir, PathBuf, File), SandboxError> {
-    let user_buf = current_user_token_buffer()?;
+) -> Result<(StagedWorkerDir, OwnedWinHandle, PathBuf, File), SandboxError> {
+    let user_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_USER)?;
     let user_sid = unsafe { (&*(user_buf.as_ptr().cast::<TokenUser>())).user.sid };
     if user_sid.is_null() {
         return Err(SandboxError::Launch("TokenUser SID was null".into()));
+    }
+    let owner_buf = current_process_token_info(TOKEN_INFORMATION_CLASS_OWNER)?;
+    let token_owner_sid = unsafe { (&*(owner_buf.as_ptr().cast::<TokenOwner>())).owner };
+    if token_owner_sid.is_null() {
+        return Err(SandboxError::Launch("TokenOwner SID was null".into()));
     }
 
     let token = SecretToken::generate().map_err(|e| SandboxError::Launch(e.to_string()))?;
     let nonce = &token.as_str()[..16];
     let stage_dir = std::env::temp_dir().join(format!("rb-ac-worker-{nonce}"));
-    fs::create_dir(&stage_dir).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let dir_guard = StagedWorkerDir(stage_dir.clone());
-
-    // Protect the staging directory itself with a non-inheriting DACL (current user ONLY).
     let dir_w = path_to_wide_null(&stage_dir)?;
-    let dir_handle = OwnedWinHandle::new(unsafe {
-        CreateFileW(
-            dir_w.as_ptr(),
-            READ_CONTROL | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    })?;
+
+    // Create the staging directory ATOMICALLY with a protected (non-inheriting) DACL granting
+    // ONLY current-user GENERIC_ALL so it never inherits permissive parent ACEs (M2).
     let dir_ea = [ExplicitAccessW {
         grf_access_permissions: GENERIC_ALL,
         grf_access_mode: GRANT_ACCESS,
@@ -1021,25 +1173,54 @@ fn stage_protected_appcontainer_image(
             ptstr_name: user_sid.cast(),
         },
     }];
-    apply_protected_dacl(dir_handle.raw(), &dir_ea)?;
-    drop(dir_handle);
+    let mut dir_sd = ProtectedSecurityDescriptor::new(&dir_ea)?;
+    let dir_sa = dir_sd.as_security_attributes();
+    if unsafe { CreateDirectoryW(dir_w.as_ptr(), &dir_sa) } == 0 {
+        return Err(SandboxError::Launch(format!(
+            "CreateDirectoryW(protected staging dir) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let dir_guard = StagedWorkerDir(stage_dir.clone());
 
-    // Stage the executable with exclusive write/delete protection (`share_mode = FILE_SHARE_READ`).
+    // Open and RETAIN a non-delete-sharing handle to the staging directory through CreateProcessW,
+    // validating directory attributes (non-reparse), owner SID, and SE_DACL_PROTECTED!
+    let dir_handle = OwnedWinHandle::new(unsafe {
+        CreateFileW(
+            dir_w.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    })?;
+    let mut dir_info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(dir_handle.raw(), &mut dir_info) } == 0 {
+        return Err(SandboxError::Launch(format!(
+            "GetFileInformationByHandle(staging dir) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if (dir_info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        || (dir_info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(SandboxError::Launch(
+            "staging directory failed non-reparse directory check".into(),
+        ));
+    }
+    verify_owner_and_protected_dacl(
+        dir_handle.raw(),
+        user_sid,
+        token_owner_sid,
+        "staging directory",
+    )?;
+
+    // Create the staged executable ATOMICALLY with a protected (non-inheriting) DACL granting
+    // ONLY current-user GENERIC_ALL + ephemeral AppContainer RX and FILE_SHARE_READ-only sharing!
     let staged_exe = stage_dir.join("rb-parser-worker.exe");
-    let mut src = File::open(canonical_worker).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let mut dst = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .access_mode(GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&staged_exe)
-        .map_err(|e| SandboxError::Launch(e.to_string()))?;
-    io::copy(&mut src, &mut dst).map_err(|e| SandboxError::Launch(e.to_string()))?;
-    dst.sync_all()
-        .map_err(|e| SandboxError::Launch(e.to_string()))?;
-
-    // Apply protected DACL (zero inherited ACEs): current user GENERIC_ALL + AppContainer RX ONLY.
+    let exe_w = path_to_wide_null(&staged_exe)?;
     let file_eas = [
         ExplicitAccessW {
             grf_access_permissions: GENERIC_ALL,
@@ -1066,47 +1247,56 @@ fn stage_protected_appcontainer_image(
             },
         },
     ];
-    apply_protected_dacl(dst.as_raw_handle(), &file_eas)?;
+    let mut file_sd = ProtectedSecurityDescriptor::new(&file_eas)?;
+    let file_sa = file_sd.as_security_attributes();
+    let raw_dst = unsafe {
+        CreateFileW(
+            exe_w.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            &file_sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw_dst.is_null() || raw_dst == INVALID_HANDLE_VALUE {
+        return Err(SandboxError::Launch(format!(
+            "CreateFileW(protected staged exe) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `raw_dst` is a newly created, valid, exclusively owned Win32 file handle.
+    let mut dst = unsafe { File::from_raw_handle(raw_dst) };
+    let mut src = File::open(canonical_worker).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    io::copy(&mut src, &mut dst).map_err(|e| SandboxError::Launch(e.to_string()))?;
+    dst.sync_all()
+        .map_err(|e| SandboxError::Launch(e.to_string()))?;
 
-    // Capture exact NTFS file identity `(volume, file_index, size)` BEFORE closing the write
-    // handle, then reopen a read-only pinning handle (`share_mode = FILE_SHARE_READ`, denying
-    // concurrent writes and deletion) and verify identical volume/index/size + single link!
-    let query_file_id =
-        |h: Handle| -> Result<(Dword, Dword, Dword, Dword, Dword, Dword), SandboxError> {
-            let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
-            if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
-                return Err(SandboxError::Launch(format!(
-                    "GetFileInformationByHandle on staged worker failed: {}",
-                    io::Error::last_os_error()
-                )));
-            }
-            Ok((
-                info.dw_volume_serial_number,
-                info.n_file_index_high,
-                info.n_file_index_low,
-                info.n_file_size_high,
-                info.n_file_size_low,
-                info.n_number_of_links,
-            ))
-        };
-    let expected_id = query_file_id(dst.as_raw_handle())?;
+    let expected_id = query_file_identity(dst.as_raw_handle())?;
     drop(dst);
 
     let pin_handle = OpenOptions::new()
         .read(true)
-        .access_mode(GENERIC_READ)
+        .access_mode(GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&staged_exe)
         .map_err(|e| SandboxError::Launch(e.to_string()))?;
-    let pinned_id = query_file_id(pin_handle.as_raw_handle())?;
-    if pinned_id != expected_id || pinned_id.5 != 1 {
+    let pinned_id = query_file_identity(pin_handle.as_raw_handle())?;
+    if pinned_id != expected_id || pinned_id.links != 1 || pinned_id.reparse != 0 {
         return Err(SandboxError::Launch(
             "staged worker file identity changed before launch".into(),
         ));
     }
+    verify_owner_and_protected_dacl(
+        pin_handle.as_raw_handle(),
+        user_sid,
+        token_owner_sid,
+        "staged worker",
+    )?;
 
-    Ok((dir_guard, staged_exe, pin_handle))
+    Ok((dir_guard, dir_handle, staged_exe, pin_handle))
 }
 
 fn create_inheritable_pipe() -> Result<(OwnedWinHandle, OwnedWinHandle), SandboxError> {
@@ -1208,11 +1398,11 @@ pub(crate) fn run_windows_appcontainer_bounded(
 
     // Declaration order guarantees reverse Drop order:
     //   1) `job_guard` terminates & waits for worker first
-    //   2) `pin_handle` closes before `_stage_dir_guard` removes the staging dir
+    //   2) `pin_handle` & `dir_handle` close before `_stage_dir_guard` removes the staging dir
     //   3) `ac_profile` deletes the ephemeral AppContainer profile & frees SID last!
     let ac_profile = create_ephemeral_appcontainer_profile()?;
     let mut minimal_env = build_sanitized_appcontainer_env(ac_profile.sid, &win_dir, &sys_dir)?;
-    let (_stage_dir_guard, staged_exe, pin_handle) =
+    let (_stage_dir_guard, dir_handle, staged_exe, pin_handle) =
         stage_protected_appcontainer_image(&canonical, &ac_profile)?;
     let job = configure_hardened_job()?;
 
@@ -1360,9 +1550,10 @@ pub(crate) fn run_windows_appcontainer_bounded(
         )
     };
 
-    // Staged executable is now mapped into the suspended worker process; release pin handle so
-    // cleanup after job exit can delete the staging directory cleanly.
+    // Staged executable is now mapped into the suspended worker process; release pin and directory
+    // handles so cleanup after job exit can delete the staging directory cleanly.
     drop(pin_handle);
+    drop(dir_handle);
 
     // Assign suspended child to Job Object BEFORE resuming execution!
     let assigned = unsafe { AssignProcessToJobObject(job.raw(), process_h.raw()) };

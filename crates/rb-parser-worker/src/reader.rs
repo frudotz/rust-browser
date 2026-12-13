@@ -363,6 +363,7 @@ struct ReaderSinkState {
     preview_chars_remaining: usize,
     links_set: BTreeSet<String>,
     links: Vec<String>,
+    emitted_href_count: usize,
     elements_seen: usize,
     total_attrs_seen: usize,
     elements_allowed: usize,
@@ -403,31 +404,12 @@ impl ReaderSinkState {
         }
     }
 
-    /// Close emitted elements down to the matching `tag_name` in LIFO order and synchronize
-    /// `open_stack` to the same position.
-    fn close_emitted_to(&mut self, tag_name: &str) {
-        let Some(pos) = self.emitted_stack.iter().rposition(|&(_, t)| t == tag_name) else {
-            return;
-        };
-        let target_open_idx = self.emitted_stack[pos].0;
-        while self.emitted_stack.len() > pos {
-            if let Some((_, open_tag)) = self.emitted_stack.pop() {
-                let closing = format!("</{open_tag}>");
-                if !self.push_html(&closing) {
-                    return;
-                }
-            }
-        }
-        if target_open_idx < self.open_stack.len() {
-            self.open_stack.truncate(target_open_idx);
-        }
-    }
-
+    /// Unwind `open_stack` to the innermost matching `name` and close every emitted descendant
+    /// whose `open_stack` index is `>= pos` in exact LIFO order (single authoritative unwind —
+    /// eliminates double-unwinding on nested same-named tags).
     fn pop_matching_open(&mut self, name: &str) {
         if let Some(pos) = self.open_stack.iter().rposition(|t| t == name) {
             self.open_stack.truncate(pos);
-            // Keep `emitted_stack` strictly synchronized whenever ANY ancestor (including stripped
-            // ancestors!) unwinds `open_stack`!
             self.unwind_emitted_from_open_pos(pos);
         }
     }
@@ -438,17 +420,16 @@ impl ReaderSinkState {
         }
     }
 
-    /// Enforce `MAX_READER_LINKS` on emitted hyperlinks so `links` is ALWAYS a complete inventory
-    /// of every `<a href>` emitted in `sanitized_html`.
+    /// Enforce `MAX_READER_LINKS` on total emitted `<a href>` attributes so both emitted hyperlinks
+    /// and the deduplicated `links` inventory are strictly bounded (`<= MAX_READER_LINKS`).
     fn try_record_emitted_link(&mut self, canonical_url: &str) -> bool {
-        if self.links_set.contains(canonical_url) {
-            return true;
-        }
-        if self.links.len() >= MAX_READER_LINKS {
+        if self.emitted_href_count >= MAX_READER_LINKS {
             return false;
         }
-        self.links_set.insert(canonical_url.to_string());
-        self.links.push(canonical_url.to_string());
+        self.emitted_href_count += 1;
+        if self.links_set.insert(canonical_url.to_string()) {
+            self.links.push(canonical_url.to_string());
+        }
         true
     }
 }
@@ -474,6 +455,7 @@ impl ReaderSink {
                 preview_chars_remaining: MAX_PREVIEW_CHARS * 2,
                 links_set: BTreeSet::new(),
                 links: Vec::new(),
+                emitted_href_count: 0,
                 elements_seen: 0,
                 total_attrs_seen: 0,
                 elements_allowed: 0,
@@ -765,9 +747,6 @@ impl TokenSink for ReaderSink {
                             st.pop_matching_open(&name);
                             return TokenSinkResult::Continue;
                         }
-                        if let Some(allowed_tag) = canonical_allowed_container_tag(&name) {
-                            st.close_emitted_to(allowed_tag);
-                        }
                         st.pop_matching_open(&name);
                         TokenSinkResult::Continue
                     }
@@ -1055,6 +1034,23 @@ mod tests {
 
     #[test]
     fn enforces_synchronized_emitted_depth_post_canonical_url_limit_and_link_quota() {
+        // 0. Nested same-named tags with intervening text MUST preserve exact structure and be
+        // strictly idempotent (no double-unwinding regression)!
+        let nested_divs = "<div><div><div>x</div>tail</div></div>";
+        let n1 = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: nested_divs.into(),
+        })
+        .unwrap();
+        assert_eq!(n1.sanitized_html, nested_divs);
+        let n2 = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: n1.sanitized_html.clone(),
+        })
+        .unwrap();
+        assert_eq!(n2.sanitized_html, nested_divs);
+        assert_eq!(n2.content_sha256, n1.content_sha256);
+
         // 1. Misnested stripped ancestor closing MUST unwind allowed descendants (MAJOR #2)!
         let misnested = "<custom><div><span>inside</custom><p>after</p>";
         let doc = sanitize_reader_html(&ReaderSanitizeRequest {
@@ -1094,7 +1090,7 @@ mod tests {
         assert_eq!(url_doc.sanitized_html, "<a>Expanded</a>");
         assert_eq!(url_doc.stats.dangerous_urls_blocked, 1);
 
-        // 3. Link quota (MAX_READER_LINKS) strips excess hrefs so `links` is a complete inventory!
+        // 3. Link quota (MAX_READER_LINKS) strips excess hrefs (both distinct and repeated)!
         let mut many_links = String::new();
         for i in 0..(MAX_READER_LINKS + 5) {
             many_links.push_str(&format!(r#"<a href="https://example.com/p/{i}">L</a>"#));
@@ -1110,6 +1106,29 @@ mod tests {
                 .sanitized_html
                 .contains(&format!("https://example.com/p/{}", MAX_READER_LINKS))
         );
+
+        let repeated_links =
+            r#"<a href="https://example.com/same">L</a>"#.repeat(MAX_READER_LINKS + 5);
+        let rep_link_doc = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: repeated_links,
+        })
+        .unwrap();
+        assert_eq!(rep_link_doc.links, vec!["https://example.com/same"]);
+        assert_eq!(
+            rep_link_doc
+                .sanitized_html
+                .matches(r#"href="https://example.com/same""#)
+                .count(),
+            MAX_READER_LINKS
+        );
+        // Re-sanitizing the bounded link output (including generated `rel` attributes) succeeds!
+        let rep_link_doc2 = sanitize_reader_html(&ReaderSanitizeRequest {
+            url: "https://example.com/".into(),
+            html: rep_link_doc.sanitized_html.clone(),
+        })
+        .unwrap();
+        assert_eq!(rep_link_doc2.sanitized_html, rep_link_doc.sanitized_html);
     }
 
     #[test]
@@ -1151,6 +1170,25 @@ mod tests {
             }),
             Err(ReaderSanitizeError::AttributeQuotaExceeded {
                 max: MAX_ATTRS_PER_TAG
+            })
+        );
+
+        // Aggregate attribute quota (MAX_TOTAL_ATTRS) across many valid-sized tags MUST fail closed!
+        let tag_with_50_attrs = format!(
+            "<p {}>x</p>",
+            (0..50)
+                .map(|i| format!("a{i}=\"1\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let aggregate_attrs = tag_with_50_attrs.repeat((MAX_TOTAL_ATTRS / 50) + 1);
+        assert_eq!(
+            sanitize_reader_html(&ReaderSanitizeRequest {
+                url: "https://example.com/".into(),
+                html: aggregate_attrs,
+            }),
+            Err(ReaderSanitizeError::AttributeQuotaExceeded {
+                max: MAX_TOTAL_ATTRS
             })
         );
 

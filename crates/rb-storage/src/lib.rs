@@ -13,6 +13,7 @@
 //!   atomic no-replace publication.
 
 pub mod downloads;
+pub mod os_key;
 pub mod session;
 pub mod state;
 pub mod vault;

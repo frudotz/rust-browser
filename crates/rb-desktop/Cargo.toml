@@ -8,8 +8,10 @@ description = "ADR-0008 desktop shell contract: profile-verified CEF 158 Chrome 
 [dependencies]
 rb-core.workspace = true
 rb-extensions.workspace = true
+rb-governor.workspace = true
 rb-net-proxy.workspace = true
 rb-storage.workspace = true
+rb-updater.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 url.workspace = true

@@ -930,6 +930,7 @@ name = "rb-agent-daemon"
 version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
+ "libc",
  "parking_lot",
  "rb-cdp",
  "rb-core",
@@ -1001,8 +1002,10 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rb-core",
  "rb-extensions",
+ "rb-governor",
  "rb-net-proxy",
  "rb-storage",
+ "rb-updater",
  "serde",
  "serde_json",
  "tempfile",
@@ -1071,6 +1074,7 @@ name = "rb-parser-worker"
 version = "0.1.0-alpha.1"
 dependencies = [
  "html5ever",
+ "libc",
  "markup5ever",
  "rb-core",
  "serde",

@@ -11,27 +11,30 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use rb_core::SecurityInvariants;
 use rb_core::crypto::SecretToken;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rb_core::crypto::zeroize_bytes;
 use rb_core::ipc::{AuthContext, Capability, IpcEnvelope, IpcResponse};
 #[cfg(unix)]
-use rb_core::ipc::{
-    BoundPrivateSocket, IpcError, bind_private_unix_socket, read_frame, verify_peer_uid,
-    write_frame,
-};
+use rb_core::ipc::{BoundPrivateSocket, bind_private_unix_socket, verify_peer_uid};
+#[cfg(any(unix, windows))]
+use rb_core::ipc::{IpcError, read_frame, write_frame};
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::policy::ExternalAuthPolicy;
 use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
+#[cfg(windows)]
+use rb_core::win_ipc::{BoundPrivateNamedPipe, WindowsNamedPipeStream, bind_private_named_pipe};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::sandbox::run_sandboxed_parse;
@@ -403,13 +406,27 @@ pub fn handle_unix_connection(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct ActiveConnGuard(Arc<AtomicUsize>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut cur = active.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(ActiveConnGuard(Arc::clone(active))),
+            Err(next) => cur = next,
+        }
     }
 }
 
@@ -426,13 +443,11 @@ pub fn bind_and_serve_unix_socket(
 
     for conn in bound.listener.incoming() {
         let stream = conn?;
-        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNECTIONS {
+        let Some(guard) = try_acquire_conn_slot(&active) else {
             drop(stream);
             continue;
-        }
-        active.fetch_add(1, Ordering::Relaxed);
+        };
         let st = Arc::clone(&state);
-        let guard = ActiveConnGuard(Arc::clone(&active));
         let j = std::thread::spawn(move || {
             let _guard = guard;
             let _ = handle_unix_connection(st, stream);
@@ -464,28 +479,140 @@ pub fn serve_unix_socket(
     bind_and_serve_unix_socket(bound, state, max_connections)
 }
 
+/// Serve a single authenticated Windows Named Pipe connection with bounded overlapped I/O timeouts
+/// and post-read kernel token SID verification (zero PID-reuse race).
+#[cfg(windows)]
+pub fn handle_windows_pipe_connection(
+    state: Arc<DaemonState>,
+    mut stream: WindowsNamedPipeStream,
+) -> Result<(), IpcError> {
+    stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+    let mut verified_peer_pid: Option<u32> = None;
+
+    loop {
+        stream.set_read_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
+        let env: IpcEnvelope = match read_frame(&mut stream) {
+            Ok(e) => e,
+            Err(IpcError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        stream.set_read_deadline(None);
+        let peer_id = match verified_peer_pid {
+            Some(pid) => pid,
+            None => {
+                // Microsoft Named Pipe security contract: `ImpersonateNamedPipeClient` requires
+                // at least one read on the pipe; verify exact client TokenUser SID BEFORE handling
+                // the very first request envelope!
+                let pid = stream.verify_connected_client_identity()?;
+                verified_peer_pid = Some(pid);
+                pid
+            }
+        };
+        let resp = state.handle_envelope(peer_id, &env);
+        stream.set_write_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
+        write_frame(&mut stream, &resp)?;
+        stream.set_write_deadline(None);
+    }
+}
+
+/// Serve bounded concurrent connections on an already-bound private Windows Named Pipe.
+#[cfg(windows)]
+pub fn bind_and_serve_windows_pipe(
+    mut bound: BoundPrivateNamedPipe,
+    state: Arc<DaemonState>,
+    max_connections: Option<usize>,
+) -> Result<(), IpcError> {
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handled = 0usize;
+    let mut test_joins = Vec::new();
+
+    loop {
+        let stream = bound.accept()?;
+        let Some(guard) = try_acquire_conn_slot(&active) else {
+            drop(stream);
+            continue;
+        };
+        let st = Arc::clone(&state);
+        let j = std::thread::spawn(move || {
+            let _guard = guard;
+            let _ = handle_windows_pipe_connection(st, stream);
+        });
+        if max_connections.is_some() {
+            test_joins.push(j);
+        }
+        handled += 1;
+        if let Some(limit) = max_connections
+            && handled >= limit
+        {
+            break;
+        }
+    }
+    for j in test_joins {
+        let _ = j.join();
+    }
+    Ok(())
+}
+
+/// Convenience helper for tests and callers binding a fresh private Windows Named Pipe.
+#[cfg(windows)]
+pub fn serve_windows_pipe(
+    pipe_name: &str,
+    state: Arc<DaemonState>,
+    max_connections: Option<usize>,
+) -> Result<(), IpcError> {
+    let bound = bind_private_named_pipe(pipe_name)?;
+    bind_and_serve_windows_pipe(bound, state, max_connections)
+}
+
 /// Rust SDK client for `rb-agent-daemon` (zeroizes token on Drop; verifies response `request_id`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct DaemonClient {
+    #[cfg(unix)]
     stream: std::os::unix::net::UnixStream,
+    #[cfg(windows)]
+    stream: WindowsNamedPipeStream,
     token_bytes: Vec<u8>,
     next_id: u64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for DaemonClient {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.token_bytes);
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl DaemonClient {
+    #[cfg(unix)]
     pub fn connect(socket_path: &Path, token: impl Into<String>) -> Result<Self, IpcError> {
         let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
         stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
         let _ = verify_peer_uid(&stream)?;
+        Ok(Self {
+            stream,
+            token_bytes: token.into().into_bytes(),
+            next_id: 1,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn connect_named_pipe(pipe_name: &str, token: impl Into<String>) -> Result<Self, IpcError> {
+        let mut stream = WindowsNamedPipeStream::connect(pipe_name, SOCKET_IO_TIMEOUT)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
         Ok(Self {
             stream,
             token_bytes: token.into().into_bytes(),
@@ -509,8 +636,19 @@ impl DaemonClient {
             method: method.to_string(),
             params,
         };
+        #[cfg(windows)]
+        self.stream
+            .set_write_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
         write_frame(&mut self.stream, &env)?;
+        #[cfg(windows)]
+        {
+            self.stream.set_write_deadline(None);
+            self.stream
+                .set_read_deadline(Some(Instant::now() + SOCKET_IO_TIMEOUT));
+        }
         let resp: IpcResponse = read_frame(&mut self.stream)?;
+        #[cfg(windows)]
+        self.stream.set_read_deadline(None);
         if resp.request_id != expected_id {
             return Err(IpcError::ResponseIdMismatch {
                 expected: expected_id,

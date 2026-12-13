@@ -3,10 +3,10 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rb_agent_daemon::DaemonClient;
 use rb_core::SecurityInvariants;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rb_core::ipc::Capability;
 use rb_core::net_policy::NetworkPolicy;
 use rb_core::profile::{ProfileKind, ProfileManager};
@@ -896,11 +896,12 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "stage": "Stage I (3/3 Tier-1 OS parser sandboxes & 3/3 Tier-1 OS-protected keystores)",
+                    "stage": "Stage J (3/3 Tier-1 OS sandboxes, 3/3 OS keystores & 3/3 authenticated daemon IPC)",
                     "scores_classification": "engineering_estimate_not_ga_audit",
                     "runtime_capabilities": {
                         "parser_os_sandbox": active_os_sandbox_name(),
                         "os_key_backend": os_key_backend_name(),
+                        "daemon_ipc_transport": if cfg!(windows) { "windows-protected-named-pipe" } else { "unix-domain-socket-0600" },
                     },
                     "security_gates": security,
                     "gate_evidence": {
@@ -909,7 +910,7 @@ fn main() {
                         "b1_eviction_signals_closed": "VERIFIED: rb-cdp dual-layer dirty/OOPIF/media probe + live Chrome 158 B1 suite (PR #2)",
                         "zero_alloy_permission_broadening": "VERIFIED: stock CEF 158.0.7 Chrome Style native MV3 (PR #3/#4)",
                         "zero_gpl_in_permissive_core": "VERIFIED: 179 workspace+external crates audited, 0 GPL/AGPL-only",
-                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor, Windows handle & 3/3 OS-protected keystore bindings (Windows DPAPI, macOS Data Protection Keychain, Linux Secret Service D-Bus)"
+                        "profile_isolation_verified": "VERIFIED: Human/Agent/Ephemeral descriptor, Windows handle, 3/3 OS-protected keystores & 3/3 authenticated daemon IPC (Unix 0600 UDS + Windows protected Named Pipe)"
                     },
                     "scores": scores,
                     "report": report,
@@ -946,21 +947,32 @@ fn main() {
                 }
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Some("daemon-invariants") => {
-            let (Some(sock), Some(tok_file)) = (args.get(2), args.get(3)) else {
-                eprintln!("Usage: rb-cli daemon-invariants <socket_path> <0600_token_file>");
+            let (Some(endpoint), Some(tok_file)) = (args.get(2), args.get(3)) else {
+                eprintln!("Usage: rb-cli daemon-invariants <socket_or_pipe> <token_file>");
                 std::process::exit(2);
             };
-            // Never accept bearer token via argv (`ps` exposure); read from 0600 token file!
-            let token = match std::fs::read_to_string(tok_file) {
-                Ok(t) => t.trim().to_string(),
+            // Never accept bearer token via argv (`ps` exposure); read bounded non-symlink file!
+            let token_bytes = match read_bounded_regular_file(tok_file, 4096) {
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("failed to read token file: {e}");
                     std::process::exit(2);
                 }
             };
-            let mut client = match DaemonClient::connect(&PathBuf::from(sock), token) {
+            let token = match String::from_utf8(token_bytes) {
+                Ok(t) => t.trim().to_string(),
+                Err(_) => {
+                    eprintln!("token file is not valid UTF-8");
+                    std::process::exit(2);
+                }
+            };
+            #[cfg(unix)]
+            let client_res = DaemonClient::connect(&PathBuf::from(endpoint), token);
+            #[cfg(windows)]
+            let client_res = DaemonClient::connect_named_pipe(endpoint, token);
+            let mut client = match client_res {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("connect failed: {e}");
@@ -1030,7 +1042,7 @@ fn main() {
                 "  sandbox-self-test                         Verify live OS kernel sandbox against TCP/FS/fork probes"
             );
             eprintln!(
-                "  cri-report                                Print current Stage I CRI & security gate report"
+                "  cri-report                                Print current Stage J CRI & security gate report"
             );
             eprintln!(
                 "  parse <file.html>                         Parse HTML via mandatory OS-sandboxed Tier 0 worker"

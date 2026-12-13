@@ -25,6 +25,31 @@ use thiserror::Error;
 use crate::crypto::SecretToken;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\rust-browser-";
+
+/// Validate a local Windows Named Pipe path under `\\.\pipe\rust-browser-<suffix>` (strict ASCII
+/// `[A-Za-z0-9._-]`, 1..=64 suffix chars, no remote host names, no traversal or control bytes).
+pub fn validate_windows_pipe_name(pipe_name: &str) -> Result<(), IpcError> {
+    let Some(suffix) = pipe_name.strip_prefix(WINDOWS_PIPE_PREFIX) else {
+        return Err(IpcError::UnsafeSocketPath(
+            "Windows pipe name must start with `\\\\.\\pipe\\rust-browser-`".into(),
+        ));
+    };
+    if suffix.is_empty()
+        || suffix.len() > 64
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(IpcError::UnsafeSocketPath(
+            "invalid Windows named pipe suffix".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
@@ -374,5 +399,39 @@ mod tests {
         let mut cursor = std::io::Cursor::new(fake);
         let res: Result<IpcEnvelope, _> = read_frame(&mut cursor);
         assert!(matches!(res, Err(IpcError::FrameTooLarge { .. })));
+    }
+
+    #[test]
+    fn validates_windows_named_pipe_namespace_and_rejects_remote_or_traversal() {
+        assert!(validate_windows_pipe_name(r"\\.\pipe\rust-browser-daemon-01").is_ok());
+        assert!(validate_windows_pipe_name(r"\\.\pipe\rust-browser-test_a.1").is_ok());
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\remote-host\pipe\rust-browser-daemon"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\other-daemon"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-..\escape"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-a\b"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-.leading"),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\rust-browser-trailing."),
+            Err(IpcError::UnsafeSocketPath(_))
+        ));
     }
 }

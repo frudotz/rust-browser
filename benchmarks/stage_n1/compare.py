@@ -356,6 +356,8 @@ def evaluate(samples):
             "eligible_pairs_with_loss": sum(
                 1 for item in eligible if item["baseline_state_loss"] or item["candidate_state_loss"]
             ),
+            # Complete pairs with loss on either side. Each is ineligible; it may
+            # also carry other reasons. Unpaired samples are not counted here.
             "pairs_excluded_for_loss": sum(
                 1
                 for pair in by_pair.values()

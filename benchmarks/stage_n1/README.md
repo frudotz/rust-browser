@@ -148,8 +148,9 @@ Thresholds over all eligible pairs: `>=40% 0/25`, `>=50% 0/25`, `>=56% 0/25`,
 `>=70% 0/25`. In other words, the existing Chrome stock-vs-max evidence does
 **not** demonstrate the stage's savings thresholds at any tab count.
 
-Cross-check: the per-tab medians for the tab counts that remain eligible, and
-the median total footprint in MiB, match `benchmarks/challenge/summary.csv` (`p50_saving_pct` and `total`) to the
+Cross-check: the per-tab medians for the tab counts that remain eligible,
+and the median total footprint in MiB, match
+`benchmarks/challenge/summary.csv` (`p50_saving_pct` and `total`) to the
 published precision (for example tab 1: 0.502%, 308.561 MiB; tab 100:
 −0.066%, 2443.597 MiB baseline / 2447.082 MiB candidate).
 

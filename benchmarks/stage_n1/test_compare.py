@@ -233,6 +233,25 @@ class StructuralTests(unittest.TestCase):
         self.assertEqual(report["totals"]["eligible_pairs"], 0)
         self.assertEqual(report["unpaired"][0]["missing"], ["candidate"])
 
+    def test_by_tabs_drops_loss_pair_but_keeps_clean_pair(self):
+        report = compare.evaluate(
+            parsed(
+                sample("baseline", pair_id="clean", tabs=5, value_bytes=1000.0),
+                sample("candidate", pair_id="clean", tabs=5, value_bytes=600.0),
+                sample("baseline", pair_id="lossy", tabs=5, value_bytes=1000.0, state_loss=1),
+                sample("candidate", pair_id="lossy", tabs=5, value_bytes=100.0),
+            )
+        )
+        self.assertEqual(report["by_tabs"]["5"]["eligible_pairs"], 1)
+        self.assertEqual(report["by_tabs"]["5"]["median_saving_pct"], 40.0)
+        self.assertEqual(report["state_loss"]["pairs_excluded_for_loss"], 1)
+
+    def test_unpaired_loss_counts_in_totals_not_excluded_pairs(self):
+        report = compare.evaluate(parsed(sample("baseline", state_loss=2)))
+        self.assertEqual(report["totals"]["unpaired_pairs"], 1)
+        self.assertEqual(report["state_loss"]["baseline_pid_loss_total"], 2)
+        self.assertEqual(report["state_loss"]["pairs_excluded_for_loss"], 0)
+
     def test_by_tabs_groups_only_eligible(self):
         report = compare.evaluate(
             parsed(

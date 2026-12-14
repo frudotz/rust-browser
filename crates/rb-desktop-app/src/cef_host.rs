@@ -350,6 +350,7 @@ pub(crate) mod native {
     }
     impl BrowserEngineAdapter for CefRuntimeAdapter {
         fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()> {
+            crate::blocking::initialize();
             let plan = &launch.plan;
             let mut args = vec![CString::new(
                 std::env::current_exe()?.as_os_str().as_encoded_bytes(),
@@ -443,6 +444,7 @@ pub(crate) mod native {
                 return Vec::new();
             }
             let overflowed = EVENT_OVERFLOW.replace(false);
+            crate::blocking::report_errors();
             EVENTS.with_borrow_mut(|events| drain_events(events, overflowed))
         }
         fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {

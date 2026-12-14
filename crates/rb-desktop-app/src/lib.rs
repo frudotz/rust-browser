@@ -1,4 +1,6 @@
 //! Shared controller for the GPUI companion and the headless command driver.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+mod blocking;
 pub mod cef_host;
 pub mod controller;
 pub mod downloads;

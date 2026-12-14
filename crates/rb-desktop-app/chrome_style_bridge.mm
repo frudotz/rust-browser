@@ -1,17 +1,24 @@
 // CEF 158 Chrome Style Views share GPUI's NSApplication. All tab operations and
-// event callbacks are on the main thread. Only proxy auth runs on the IO thread.
+// event callbacks are on the main thread. Proxy auth and content filtering run on the IO thread.
 #include "../../poc/stage-d-chrome-style/gpui_cef_common.h"
 #include "include/capi/cef_command_handler_capi.h"
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
+#include "include/capi/cef_resource_request_handler_capi.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <cstdio>
 
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
+extern "C" int rb_filter_enabled();
+extern "C" int rb_permit_frame_read();
+extern "C" int rb_filter_request(const char16_t*, size_t, const char16_t*, size_t,
+                                 const char16_t*, size_t, int);
 extern "C" int rb_allowed(const char* url);
 extern "C" void rb_download(uint64_t tab, unsigned id, const char* name, const char* url);
 
@@ -34,6 +41,7 @@ cef_display_handler_t display;
 cef_life_span_handler_t life;
 cef_load_handler_t load;
 cef_request_handler_t request;
+cef_resource_request_handler_t cancel_resource;
 cef_command_handler_t commands;
 cef_download_handler_t downloads;
 cef_browser_view_delegate_t views;
@@ -88,6 +96,44 @@ std::string take(cef_string_userfree_t str) {
   if (str) cef_string_userfree_free(str);
   return copy;
 }
+// IO thread only until cef_shutdown joins it.
+uint64_t padded_reads = 0, denied_reads = 0;
+
+// Opaque initiators carry no site information. Check the CEF frame chain
+// without borrowing a parent URL as the request source. Reject privileged
+// schemes anywhere in the chain and require a web main frame.
+bool opaque_web_frame(cef_frame_t* frame) {
+  constexpr unsigned kMaxFrames = 64;
+  auto* current = frame;
+  for (unsigned depth = 0; current && depth < kMaxFrames; ++depth) {
+    // CEF copies the entire URL before we can inspect its prefix.
+    if (!rb_permit_frame_read()) {
+      ++denied_reads;
+      if (depth) release(current);
+      return false;
+    }
+    auto* url = current->get_url(current);
+    if (url && url->length >= 1024 * 1024) ++padded_reads;
+    std::u16string_view prefix;
+    if (url && url->str)
+      prefix = {url->str, std::min<size_t>(url->length, 8)};
+    auto starts = [prefix](std::u16string_view scheme) {
+      return prefix.substr(0, scheme.size()) == scheme;
+    };
+    bool web = starts(u"https://") || starts(u"http://");
+    bool child = web || prefix.empty() || starts(u"about:") ||
+                 starts(u"data:") || starts(u"blob:");
+    if (url) cef_string_userfree_free(url);
+    bool main = current->is_main(current);
+    auto* parent = !main && child && depth + 1 < kMaxFrames
+                       ? current->get_parent(current) : nullptr;
+    if (depth) release(current);  // Only the initial frame is borrowed.
+    if (main) return web;
+    current = parent;
+  }
+  return false;
+}
+
 void discard_download(std::map<unsigned, ActiveDownload>::iterator it, bool remove_file = true) {
   auto download = it->second;
   staged_bytes = std::max<int64_t>(0, staged_bytes - download.received);
@@ -262,6 +308,35 @@ void init_handlers() {
     release(b);
   };
   init_base(&request.base, sizeof(request));
+  if (rb_filter_enabled()) {
+    // Decide while the initiator is available. Only matches receive this
+    // immutable, process-lifetime handler. No request map or tab access on IO.
+    init_base(&cancel_resource.base, sizeof(cancel_resource));
+    cancel_resource.on_before_resource_load = [](auto*, cef_browser_t* b, cef_frame_t* f,
+                                                 cef_request_t* req, cef_callback_t* cb) {
+      release(cb); release(req); release(f); release(b);
+      return RV_CANCEL;
+    };
+    request.get_resource_request_handler = [](auto*, cef_browser_t* b, cef_frame_t* f,
+        cef_request_t* req, int navigation, int, const cef_string_t* origin, int*) {
+      bool block = false;
+      bool opaque = !origin || !origin->length ||
+                    (origin->length == 4 && utf8(origin) == "null");
+      if (req && (!navigation || (f && !f->is_main(f))) &&
+          (!opaque || opaque_web_frame(f))) {
+        auto url = req->get_url(req);
+        auto method = req->get_method(req);
+        block = rb_filter_request(url ? url->str : nullptr, url ? url->length : 0,
+                                  opaque ? u"" : origin->str, opaque ? 0 : origin->length,
+                                  method ? method->str : nullptr, method ? method->length : 0,
+                                  req->get_resource_type(req));
+        if (method) cef_string_userfree_free(method);
+        if (url) cef_string_userfree_free(url);
+      }
+      release(req); release(f); release(b);
+      return block ? &cancel_resource : nullptr;
+    };
+  }
   request.on_before_browse = [](auto*, cef_browser_t* b, cef_frame_t* f, cef_request_t* req, int, int) {
     bool block = f && f->is_main(f) && !rb_allowed(take(req->get_url(req)).c_str());
     if (block) rb_event(lookup(b), 4, "", 0);
@@ -558,6 +633,8 @@ extern "C" int rb_shutdown() {
   }
   if (pending()) return 0;
   cef_shutdown();
+  if (std::getenv("RB_FILTER_SMOKE"))
+    fprintf(stderr, "RB_FRAME_READS %llu %llu\n", padded_reads, denied_reads);
   cleanup_staging();
   stopped = true;
   return 1;

@@ -8,7 +8,14 @@ Derived fields are limited to what the challenge README and raw records
 actually established:
 
 * value is the sum of the ``footprint`` of every process in snapshot ``b``;
-* state loss is the count of PIDs present in snapshot ``a`` but gone in ``b``;
+* state loss is tab-level: the number of tabs whose renderer PID (from the
+  driver's ``frames`` tab-to-PID mapping) is unmapped, or is missing from
+  snapshot ``a`` or ``b``. Tabs absent from ``frames`` also count as lost. The
+  driver additionally aborts a sample unless every tab keeps its JS marker and
+  DOM content, so a published record already implies verified tab state;
+* process churn (PIDs in ``a`` but gone in ``b``) is emitted separately as
+  ``process_churn``. It includes non-tab processes such as a spare renderer and
+  is informational only: it is not state loss and is not read by compare.py;
 * scenario, websites, adblock, extensions, security, measurement basis and time
   come from the documented challenge protocol.
 
@@ -33,6 +40,20 @@ def total_footprint(processes):
 
 
 def state_loss(record):
+    """Tabs whose renderer was not continuously present across a and b."""
+    frames = record.get("frames")
+    if not isinstance(frames, list):
+        raise ValueError("record has no frames tab-to-PID mapping")
+    a, b = record["a"], record["b"]
+    lost = max(record["n"] - len(frames), 0)
+    for frame in frames:
+        pid = frame[0] if isinstance(frame, list) and frame else None
+        if pid is None or str(pid) not in a or str(pid) not in b:
+            lost += 1
+    return lost
+
+
+def process_churn(record):
     return len(set(record["a"]) - set(record["b"]))
 
 
@@ -87,6 +108,7 @@ def adapt_record(record, arm, rep):
         "comparison_id": identity["comparison_id"],
         "value_bytes": total_footprint(record["b"]),
         "state_loss": state_loss(record),
+        "process_churn": process_churn(record),
         "source": "benchmarks/challenge/raw/{}-{}.jsonl".format(arm, rep),
     }
 

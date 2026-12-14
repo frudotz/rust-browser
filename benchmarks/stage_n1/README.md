@@ -47,7 +47,8 @@ One JSON object per line:
 
 `role` is `baseline` or `candidate`; `tabs` must be one of `1, 5, 10, 20, 50,
 100`. `value_bytes` must be a finite number greater than zero. `state_loss` is a
-non-negative integer count of processes present at snapshot `a` but gone at `b`.
+non-negative integer count of **tabs** whose state was lost or cannot be shown
+to be intact (see the adapter section). Process churn is not state loss.
 
 `measurement_window` is optional. If either side of a pair declares it, both
 must declare the same value.
@@ -75,8 +76,8 @@ These are **input errors**, not ineligible pairs:
 - non-numeric, non-finite, zero or negative `value_bytes`;
 - a negative or non-integer `state_loss`.
 
-Unpaired samples are reported separately and are never scored. State loss (PID
-disappearance) on **either** side makes the pair ineligible ("state loss
+Unpaired samples are reported separately and are never scored. State loss (lost
+tab state) on **either** side makes the pair ineligible ("state loss
 observed; pair is not functionally equivalent"): a saving obtained while state
 may have been lost belongs to the feature-loss category, not to the
 equivalent-functionality result. Loss totals are still reported per arm and are
@@ -131,45 +132,58 @@ evidence in `benchmarks/challenge/`.
 
 ## Demonstrated results from existing evidence
 
-Command above, `--arms stock,max`, produced 60 samples / 30 pairs (5
-repetitions × 6 tab counts): 25 eligible, 5 ineligible (state loss), 0 unpaired:
+Command above, `--arms stock,max`, produced 60 samples / 30 pairs / 30 eligible
+pairs (5 repetitions × 6 tab counts), 0 ineligible, 0 unpaired:
 
 | tabs | eligible pairs | median paired saving |
 | ---: | ---: | ---: |
 | 1 | 5 | +0.502% |
-| 5 | 0 | n/a (all 5 pairs excluded: state loss) |
+| 5 | 5 | −0.204% |
 | 10 | 5 | −0.660% |
 | 20 | 5 | +0.051% |
 | 50 | 5 | −0.133% |
 | 100 | 5 | −0.066% |
-| **all** | **25** | **−0.133%** |
+| **all** | **30** | **−0.148%** |
 
-Thresholds over all eligible pairs: `>=40% 0/25`, `>=50% 0/25`, `>=56% 0/25`,
-`>=70% 0/25`. In other words, the existing Chrome stock-vs-max evidence does
+Thresholds over all eligible pairs: `>=40% 0/30`, `>=50% 0/30`, `>=56% 0/30`,
+`>=70% 0/30`. In other words, the existing Chrome stock-vs-max evidence does
 **not** demonstrate the stage's savings thresholds at any tab count.
 
-Cross-check: the per-tab medians for the tab counts that remain eligible,
-and the median total footprint in MiB, match
+Cross-check: the per-tab medians and the median total footprint in MiB match
 `benchmarks/challenge/summary.csv` (`p50_saving_pct` and `total`) to the
 published precision (for example tab 1: 0.502%, 308.561 MiB; tab 100:
 −0.066%, 2443.597 MiB baseline / 2447.082 MiB candidate).
 
-State loss for this comparison: 5 PIDs lost across baseline samples and 5
-across candidate samples, all in the 5-tab scenario (one PID per sample, every
-repetition, both arms). Those 5 pairs are excluded. The pattern is systematic
-and appears in the stock arm too, so it is more likely a process that exits
-between snapshots than user-visible state loss — but that is a **hypothesis**,
-not verified. Until the 5-tab protocol is investigated, the 5-tab row has no
-eligible evidence. (Before this rule the 5-tab median was −0.204% and the
-overall median −0.148%; neither changes the conclusion.)
+### State loss vs process churn (N1.2)
+
+An earlier version of the adapter counted every PID present in snapshot `a`
+but gone in `b` as state loss. That excluded all 5-tab pairs, because in every
+5-tab record (stock and max, all reps) exactly one renderer PID disappeared.
+Checked against the driver's `frames` tab-to-PID mapping (verified facts, all
+78 published records):
+
+- every tab's renderer PID is present in both `a` and `b` in all 78 records;
+- the 10 disappearing PIDs (5-tab, stock and max) are never mapped to a tab.
+  Each is a 12–14 MiB renderer whose PID is just above the last tab's PID
+  (+1 in 9 records, +3 in one), and `b` instead holds a new ~12 MiB renderer
+  plus one ~19 MiB renderer. This is
+  consistent with Chromium's spare renderer being consumed and recreated;
+  the exact trigger is not established;
+- the driver (`benchmarks/challenge/driver.mjs`) aborts a sample unless every
+  tab keeps its JS marker, DOM item count and text after `b`, so every
+  published record already carries verified tab state.
+
+The adapter therefore counts state loss per tab (unmapped, or renderer missing
+from `a` or `b`) and emits PID churn as a separate, informational
+`process_churn` field that `compare.py` does not read. With this definition no
+published pair has state loss.
 
 Exploratory Brave comparison (`stock,brave`) has only 3 valid repetitions
 (reps 3, 4 and 5; reps 1 and 2 timed out and are excluded). Each valid rep covers
-all six tab counts, giving 18 complete pairs; the 3 five-tab pairs are excluded
-for state loss, leaving 15 eligible pairs. This is **not** a full result because
+all six tab counts, giving 18 eligible pairs. This is **not** a full result because
 the protocol requires 5 repetitions. The eligible pairs yield medians of
-+17.937% (1 tab), +13.219% (10), +9.193% (20), +5.360% (50), +4.183% (100), no
-eligible 5-tab pairs, and 0/15 pairs at every threshold. The 12 missing
++17.937% (1 tab), +15.494% (5), +13.219% (10), +9.193% (20), +5.360% (50),
++4.183% (100), and 0/18 pairs at every threshold. The 12 missing
 candidate pairs are reported as unpaired, not scored.
 
 ## Interpretation limits
@@ -177,7 +191,8 @@ candidate pairs are reported as unpaired, not scored.
 - No fabricated, interpolated or extrapolated values. Only eligible, matched,
   already-recorded samples contribute.
 - The adapter derives only `value_bytes` (sum of `footprint` in snapshot `b`)
-  and `state_loss` (PIDs in `a` but not `b`); everything else comes from the
+  `state_loss` (tabs not continuously mapped to a live renderer, see above)
+  and `process_churn` (PIDs in `a` but not `b`, informational); everything else comes from the
   published challenge protocol in `benchmarks/challenge/README.md`.
 - Adblock, extension and security values reflect the documented challenge
   configuration. The tool verifies that both sides agree; it does not re-run

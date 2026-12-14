@@ -100,17 +100,31 @@ class ValidPathTests(unittest.TestCase):
         self.assertEqual(report["thresholds"]["70"]["reached"], 1)
         self.assertEqual(report["thresholds"]["70"]["eligible"], 1)
 
-    def test_state_loss_is_separate(self):
+    def test_state_loss_makes_pair_ineligible(self):
         report = compare.evaluate(
             parsed(
                 sample("baseline", value_bytes=1000.0, state_loss=3),
                 sample("candidate", value_bytes=500.0, state_loss=1),
             )
         )
-        self.assertEqual(report["median_paired_saving_pct"], 50.0)
+        self.assertEqual(report["totals"]["eligible_pairs"], 0)
+        self.assertEqual(report["totals"]["ineligible_pairs"], 1)
+        self.assertIsNone(report["median_paired_saving_pct"])
+        self.assertIn("state loss", " ".join(report["ineligible"][0]["reasons"]))
         self.assertEqual(report["state_loss"]["baseline_pid_loss_total"], 3)
         self.assertEqual(report["state_loss"]["candidate_pid_loss_total"], 1)
-        self.assertEqual(report["state_loss"]["eligible_pairs_with_loss"], 1)
+        self.assertEqual(report["state_loss"]["pairs_excluded_for_loss"], 1)
+        self.assertEqual(report["state_loss"]["eligible_pairs_with_loss"], 0)
+
+    def test_candidate_only_state_loss_excludes_saving(self):
+        report = compare.evaluate(
+            parsed(
+                sample("baseline", value_bytes=1000.0),
+                sample("candidate", value_bytes=100.0, state_loss=1),
+            )
+        )
+        self.assertEqual(report["totals"]["eligible_pairs"], 0)
+        self.assertEqual(report["thresholds"]["70"]["reached"], 0)
 
 
 class IneligibleTests(unittest.TestCase):

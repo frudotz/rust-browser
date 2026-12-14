@@ -76,8 +76,11 @@ These are **input errors**, not ineligible pairs:
 - a negative or non-integer `state_loss`.
 
 Unpaired samples are reported separately and are never scored. State loss (PID
-disappearance) is reported separately per arm and is **never** folded into a
-saving.
+disappearance) on **either** side makes the pair ineligible ("state loss
+observed; pair is not functionally equivalent"): a saving obtained while state
+may have been lost belongs to the feature-loss category, not to the
+equivalent-functionality result. Loss totals are still reported per arm and are
+**never** folded into a saving.
 
 Savings are computed per matched pair as:
 
@@ -128,38 +131,44 @@ evidence in `benchmarks/challenge/`.
 
 ## Demonstrated results from existing evidence
 
-Command above, `--arms stock,max`, produced 60 samples / 30 pairs / 30 eligible
-pairs (5 repetitions × 6 tab counts), 0 ineligible, 0 unpaired:
+Command above, `--arms stock,max`, produced 60 samples / 30 pairs (5
+repetitions × 6 tab counts): 25 eligible, 5 ineligible (state loss), 0 unpaired:
 
 | tabs | eligible pairs | median paired saving |
 | ---: | ---: | ---: |
 | 1 | 5 | +0.502% |
-| 5 | 5 | −0.204% |
+| 5 | 0 | n/a (all 5 pairs excluded: state loss) |
 | 10 | 5 | −0.660% |
 | 20 | 5 | +0.051% |
 | 50 | 5 | −0.133% |
 | 100 | 5 | −0.066% |
-| **all** | **30** | **−0.148%** |
+| **all** | **25** | **−0.133%** |
 
-Thresholds over all eligible pairs: `>=40% 0/30`, `>=50% 0/30`, `>=56% 0/30`,
-`>=70% 0/30`. In other words, the existing Chrome stock-vs-max evidence does
+Thresholds over all eligible pairs: `>=40% 0/25`, `>=50% 0/25`, `>=56% 0/25`,
+`>=70% 0/25`. In other words, the existing Chrome stock-vs-max evidence does
 **not** demonstrate the stage's savings thresholds at any tab count.
 
-Cross-check: the per-tab medians and the median total footprint in MiB match
-`benchmarks/challenge/summary.csv` (`p50_saving_pct` and `total`) to the
+Cross-check: the per-tab medians for the tab counts that remain eligible, and
+the median total footprint in MiB, match `benchmarks/challenge/summary.csv` (`p50_saving_pct` and `total`) to the
 published precision (for example tab 1: 0.502%, 308.561 MiB; tab 100:
 −0.066%, 2443.597 MiB baseline / 2447.082 MiB candidate).
 
-State loss for this comparison: 5 PIDs lost across baseline samples, 5 across
-candidate samples, and 5 eligible pairs had loss on at least one side. These are
-reported separately; they do not alter the savings above.
+State loss for this comparison: 5 PIDs lost across baseline samples and 5
+across candidate samples, all in the 5-tab scenario (one PID per sample, every
+repetition, both arms). Those 5 pairs are excluded. The pattern is systematic
+and appears in the stock arm too, so it is more likely a process that exits
+between snapshots than user-visible state loss — but that is a **hypothesis**,
+not verified. Until the 5-tab protocol is investigated, the 5-tab row has no
+eligible evidence. (Before this rule the 5-tab median was −0.204% and the
+overall median −0.148%; neither changes the conclusion.)
 
 Exploratory Brave comparison (`stock,brave`) has only 3 valid repetitions
 (reps 3, 4 and 5; reps 1 and 2 timed out and are excluded). Each valid rep covers
-all six tab counts, giving 18 eligible pairs, but this is **not** a full result
-because the protocol requires 5 repetitions. Its 18 eligible pairs yield
-medians of +17.937% (1 tab), +15.494% (5), +13.219% (10), +9.193% (20), +5.360%
-(50), +4.183% (100), and 0/18 pairs at every threshold. The 12 missing
+all six tab counts, giving 18 complete pairs; the 3 five-tab pairs are excluded
+for state loss, leaving 15 eligible pairs. This is **not** a full result because
+the protocol requires 5 repetitions. The eligible pairs yield medians of
++17.937% (1 tab), +13.219% (10), +9.193% (20), +5.360% (50), +4.183% (100), no
+eligible 5-tab pairs, and 0/15 pairs at every threshold. The 12 missing
 candidate pairs are reported as unpaired, not scored.
 
 ## Interpretation limits

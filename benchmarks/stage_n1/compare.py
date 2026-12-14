@@ -11,8 +11,9 @@ Conservative rules:
 * missing or unknown controls make the pair ineligible;
 * invalid numbers, unsupported tab counts and duplicates are input errors;
 * unpaired samples never contribute to savings;
-* state loss (PID disappearance) is reported separately and never used to
-  adjust a saving.
+* state loss (PID disappearance) on either side makes the pair ineligible for
+  equivalent-functionality savings; it is also reported separately and never
+  used to adjust a saving.
 
 No benchmark is executed. No network, profile or system setting is touched.
 """
@@ -253,6 +254,9 @@ def _pair_reasons(a, b):
     if a["functional_equivalence"] is not True or b["functional_equivalence"] is not True:
         reasons.append("functional equivalence not confirmed on both sides")
 
+    if a["state_loss"] or b["state_loss"]:
+        reasons.append("state loss observed; pair is not functionally equivalent")
+
     identity = _same_identity(a, b)
     if identity is None:
         reasons.append("browser/platform identity is not matched or explicitly declared")
@@ -352,7 +356,12 @@ def evaluate(samples):
             "eligible_pairs_with_loss": sum(
                 1 for item in eligible if item["baseline_state_loss"] or item["candidate_state_loss"]
             ),
-            "note": "state loss is reported separately and never adjusts savings",
+            "pairs_excluded_for_loss": sum(
+                1
+                for pair in by_pair.values()
+                if len(pair) == 2 and any(sample["state_loss"] for sample in pair.values())
+            ),
+            "note": "pairs with state loss on either side are ineligible; loss never adjusts savings",
         },
         "ineligible": ineligible,
         "unpaired": unpaired,
@@ -395,9 +404,11 @@ def format_text(report):
         )
     loss = report["state_loss"]
     lines.append(
-        "state loss: baseline_pid_loss={} candidate_pid_loss={} eligible_pairs_with_loss={}".format(
+        "state loss: baseline_pid_loss={} candidate_pid_loss={} "
+        "pairs_excluded_for_loss={} eligible_pairs_with_loss={}".format(
             loss["baseline_pid_loss_total"],
             loss["candidate_pid_loss_total"],
+            loss["pairs_excluded_for_loss"],
             loss["eligible_pairs_with_loss"],
         )
     )

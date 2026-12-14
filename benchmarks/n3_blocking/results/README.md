@@ -4,6 +4,8 @@
 (`benchmarks/n3_blocking/`) serves loopback pages whose blocked resources are
 large by construction; the byte reduction below is therefore built in.
 
+Browser: the installed Google Chrome, version 158.0.8127.108 as of this commit (not recorded inside the raw records; the build may have auto-updated between runs, unverified).
+
 Run: `python3 benchmarks/n3_blocking/run_ab.py --reps 5` on macOS arm64, one
 orchestrator shell, nothing else heavy running (the owner's daily Chrome was
 open: an uncontrolled noise source). Arms `off`/`on` go through the same

@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "seed": "n3-blocking-synthetic-v1",
+  "description": "Synthetic ad-bearing page bundle for N3 blocking mechanism checks. NOT real-world traffic.",
+  "hosts": {
+    "first_party": "publisher.test",
+    "ads": "ads.example-ads.test",
+    "tracker": "track.example-metrics.test",
+    "cdn": "cdn.example-adnet.test"
+  },
+  "page": {
+    "path": "/publisher.html",
+    "list_items": 200,
+    "marker_id": "doc"
+  },
+  "resources": [
+    {"host": "publisher.test", "path": "/app.js", "kind": "script", "party": "first", "size": 2048},
+    {"host": "publisher.test", "path": "/style.css", "kind": "css", "party": "first", "size": 1024},
+    {"host": "publisher.test", "path": "/logo.png", "kind": "image", "party": "first", "size": 2048},
+    {"host": "ads.example-ads.test", "path": "/ads/banner.js", "kind": "script", "party": "third", "size": 8192},
+    {"host": "ads.example-ads.test", "path": "/ads/sky.png", "kind": "image", "party": "third", "size": 65536},
+    {"host": "track.example-metrics.test", "path": "/collect", "kind": "xhr", "party": "third", "size": 512},
+    {"host": "track.example-metrics.test", "path": "/t/pixel.gif", "kind": "image", "party": "third", "size": 128},
+    {"host": "cdn.example-adnet.test", "path": "/cdn/widget.js", "kind": "script", "party": "third", "size": 16384},
+    {"host": "cdn.example-adnet.test", "path": "/frame.html", "kind": "iframe", "party": "third", "size": 4096}
+  ]
+}

@@ -10,6 +10,9 @@ use std::path::PathBuf;
 
 use rb_core::SecurityInvariants;
 use rb_core::crypto::SecretToken;
+use rb_core::engine_router::{
+    DecisionReason, EngineAvailability, PagePurpose, PageRequest, RouterPolicy, Tier, select_engine,
+};
 use rb_core::net_policy::{NetworkPolicy, canonical_host};
 use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_core::profile::{ProfileKind, ProfileManager};
@@ -48,6 +51,147 @@ impl Drop for TemporaryWorkflowRuntime {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+/// Input fields accepted by the read-only `rb_engine_route` tool.
+const ENGINE_ROUTE_FIELDS: [&str; 7] = [
+    "purpose",
+    "needs_js",
+    "needs_login",
+    "needs_extensions",
+    "needs_media_drm",
+    "needs_webauthn",
+    "user_forced",
+];
+
+/// Availability is hard-coded: Tier 1 (Blitz) is disabled by the network
+/// Blitz=OFF invariant and no Blitz integration exists, so it is never usable.
+const ENGINE_ROUTE_AVAILABILITY: EngineAvailability = EngineAvailability {
+    tier0: true,
+    tier1: false,
+    tier2: true,
+};
+
+/// Policy is hard-coded: network-facing Blitz stays OFF.
+const ENGINE_ROUTE_POLICY: RouterPolicy = RouterPolicy { allow_blitz: false };
+
+fn engine_tier_name(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Tier0SemanticParser => "tier0",
+        Tier::Tier1LightweightDoc => "tier1",
+        Tier::Tier2Chromium => "tier2",
+    }
+}
+
+fn parse_engine_tier(value: &str) -> Option<Tier> {
+    match value {
+        "tier0" => Some(Tier::Tier0SemanticParser),
+        "tier1" => Some(Tier::Tier1LightweightDoc),
+        "tier2" => Some(Tier::Tier2Chromium),
+        _ => None,
+    }
+}
+
+fn parse_page_purpose(value: &str) -> Option<PagePurpose> {
+    match value {
+        "human_browse" => Some(PagePurpose::HumanBrowse),
+        "agent_read" => Some(PagePurpose::AgentRead),
+        "agent_interact" => Some(PagePurpose::AgentInteract),
+        _ => None,
+    }
+}
+
+fn decision_reason_name(reason: DecisionReason) -> &'static str {
+    match reason {
+        DecisionReason::AgentRead => "agent_read",
+        DecisionReason::LightweightDocument => "lightweight_document",
+        DecisionReason::FullCompatibility => "full_compatibility",
+        DecisionReason::UpgradedForAvailability => "upgraded_for_availability",
+        DecisionReason::ForcedEngine => "forced_engine",
+        DecisionReason::ForcedEngineInsufficient => "forced_engine_insufficient",
+        DecisionReason::ForcedEngineUnavailable => "forced_engine_unavailable",
+        DecisionReason::NoCapableEngine => "no_capable_engine",
+    }
+}
+
+/// Optional boolean field: absent/null means "not requested"; any non-boolean is
+/// a validation error.
+fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, ()> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(()),
+    }
+}
+
+/// Read-only, side-effect-free, offline engine-routing preview.
+fn dispatch_engine_route(args: &Value) -> (bool, Value) {
+    let Some(obj) = args.as_object() else {
+        return (true, json!({ "error": "invalid_request" }));
+    };
+    if obj
+        .keys()
+        .any(|key| !ENGINE_ROUTE_FIELDS.contains(&key.as_str()))
+    {
+        return (true, json!({ "error": "invalid_request" }));
+    }
+    let Some(purpose) = obj
+        .get("purpose")
+        .and_then(Value::as_str)
+        .and_then(parse_page_purpose)
+    else {
+        return (true, json!({ "error": "invalid_request" }));
+    };
+    let needs_js = match optional_bool(args, "needs_js") {
+        Ok(value) => value,
+        Err(()) => return (true, json!({ "error": "invalid_request" })),
+    };
+    let flag = |field: &str| match optional_bool(args, field) {
+        Ok(value) => Ok(value.unwrap_or(false)),
+        Err(()) => Err(()),
+    };
+    let (Ok(needs_login), Ok(needs_extensions), Ok(needs_media_drm), Ok(needs_webauthn)) = (
+        flag("needs_login"),
+        flag("needs_extensions"),
+        flag("needs_media_drm"),
+        flag("needs_webauthn"),
+    ) else {
+        return (true, json!({ "error": "invalid_request" }));
+    };
+    let user_forced = match obj.get("user_forced") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => match parse_engine_tier(value) {
+            Some(tier) => Some(tier),
+            None => return (true, json!({ "error": "invalid_request" })),
+        },
+        Some(_) => return (true, json!({ "error": "invalid_request" })),
+    };
+
+    let request = PageRequest {
+        purpose,
+        needs_js,
+        needs_login,
+        needs_extensions,
+        needs_media_drm,
+        needs_webauthn,
+        user_forced,
+    };
+    let decision = select_engine(&request, &ENGINE_ROUTE_AVAILABILITY, &ENGINE_ROUTE_POLICY);
+    if decision.reason == DecisionReason::NoCapableEngine {
+        return (
+            true,
+            json!({ "error": "no_capable_engine", "tier1_available": false }),
+        );
+    }
+    (
+        false,
+        json!({
+            "engine": engine_tier_name(decision.engine),
+            "reason": decision_reason_name(decision.reason),
+            "fallback": decision.fallback.map(engine_tier_name),
+            "tier1_available": false
+        }),
+    )
 }
 
 pub struct McpServer {
@@ -136,6 +280,30 @@ impl McpServer {
                 "name": "rb_security_invariants",
                 "description": "Return active hard-coded security invariants (K2=OFF, E3=OFF, Alloy shim=OFF, network Blitz=OFF, TCP CDP=OFF).",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "rb_engine_route",
+                "description": "Read-only, side-effect-free, offline preview of deterministic 3-tier engine routing (no network, no page load). Tier 1 (Blitz) is hard-disabled by the network Blitz=OFF invariant and is never reported as available: availability is fixed at tier0=true, tier1=false, tier2=true and policy allow_blitz=false. Returns {engine, reason, fallback, tier1_available:false}; refuses with isError when no capable engine exists.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "purpose": {
+                            "type": "string",
+                            "enum": ["human_browse", "agent_read", "agent_interact"]
+                        },
+                        "needs_js": { "type": ["boolean", "null"] },
+                        "needs_login": { "type": "boolean", "default": false },
+                        "needs_extensions": { "type": "boolean", "default": false },
+                        "needs_media_drm": { "type": "boolean", "default": false },
+                        "needs_webauthn": { "type": "boolean", "default": false },
+                        "user_forced": {
+                            "type": ["string", "null"],
+                            "enum": ["tier0", "tier1", "tier2", null]
+                        }
+                    },
+                    "required": ["purpose"],
+                    "additionalProperties": false
+                }
             }
         ])
     }
@@ -285,6 +453,7 @@ impl McpServer {
                 }
             }
             "rb_workflow_run" => self.dispatch_workflow(args),
+            "rb_engine_route" => dispatch_engine_route(args),
             "rb_governor_evaluate" => {
                 let pressure = match args.get("pressure").and_then(Value::as_str) {
                     Some("Warn") => MemoryPressure::Warn,
@@ -576,6 +745,210 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(no_reader_worker["result"]["isError"], true);
+    }
+
+    fn route(args: Value) -> (bool, Value) {
+        dispatch_engine_route(&args)
+    }
+
+    #[test]
+    fn engine_route_tool_is_listed() {
+        let tools = McpServer::tool_definitions();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "rb_engine_route")
+            .expect("rb_engine_route must be listed");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("never reported as available")
+        );
+    }
+
+    #[test]
+    fn engine_route_each_purpose_has_deterministic_outcome() {
+        let cases = [
+            ("human_browse", "tier2", "full_compatibility"),
+            ("agent_read", "tier0", "agent_read"),
+            ("agent_interact", "tier2", "full_compatibility"),
+        ];
+        for (purpose, engine, reason) in cases {
+            let (is_error, body) = route(json!({ "purpose": purpose, "needs_js": false }));
+            assert!(!is_error, "{purpose} unexpectedly failed: {body}");
+            assert_eq!(body["engine"], engine, "purpose {purpose}");
+            assert_eq!(body["reason"], reason, "purpose {purpose}");
+            assert_eq!(body["tier1_available"], false);
+        }
+    }
+
+    #[test]
+    fn engine_route_agent_read_falls_back_to_tier2() {
+        let (is_error, body) = route(json!({ "purpose": "agent_read", "needs_js": false }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier0");
+        assert_eq!(body["fallback"], "tier2");
+    }
+
+    #[test]
+    fn engine_route_unknown_js_routes_to_tier2() {
+        let (is_error, body) = route(json!({ "purpose": "agent_read" }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "full_compatibility");
+
+        let (is_error, body) = route(json!({ "purpose": "agent_read", "needs_js": null }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "full_compatibility");
+    }
+
+    #[test]
+    fn engine_route_drm_requirement_routes_to_tier2() {
+        let (is_error, body) = route(json!({
+            "purpose": "agent_read",
+            "needs_js": false,
+            "needs_media_drm": true
+        }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "full_compatibility");
+    }
+
+    #[test]
+    fn engine_route_forced_tier0_insufficient_escalates() {
+        let (is_error, body) = route(json!({
+            "purpose": "agent_read",
+            "needs_js": true,
+            "user_forced": "tier0"
+        }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "forced_engine_insufficient");
+    }
+
+    #[test]
+    fn engine_route_forced_tier1_is_never_returned() {
+        let (is_error, body) = route(json!({
+            "purpose": "agent_read",
+            "needs_js": false,
+            "user_forced": "tier1"
+        }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "forced_engine_unavailable");
+        assert_eq!(body["tier1_available"], false);
+
+        let (is_error, body) = route(json!({
+            "purpose": "human_browse",
+            "needs_js": false,
+            "user_forced": "tier2"
+        }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["reason"], "forced_engine");
+    }
+
+    #[test]
+    fn engine_route_rejects_unknown_purpose_enum() {
+        let (is_error, body) = route(json!({ "purpose": "browse_everything" }));
+        assert!(is_error);
+        assert_eq!(body["error"], "invalid_request");
+
+        let (is_error, body) = route(json!({ "purpose": "agent_read", "user_forced": "tier9" }));
+        assert!(is_error);
+        assert_eq!(body["error"], "invalid_request");
+
+        let (is_error, _) = route(json!({}));
+        assert!(is_error);
+    }
+
+    #[test]
+    fn engine_route_rejects_extra_fields_and_bad_types() {
+        let (is_error, body) = route(json!({
+            "purpose": "agent_read",
+            "needs_js": false,
+            "surprise": true
+        }));
+        assert!(is_error);
+        assert_eq!(body["error"], "invalid_request");
+
+        let (is_error, body) = route(json!({ "purpose": "agent_read", "needs_js": "yes" }));
+        assert!(is_error);
+        assert_eq!(body["error"], "invalid_request");
+
+        let (is_error, body) = route(json!({ "purpose": "agent_read", "needs_login": 1 }));
+        assert!(is_error);
+        assert_eq!(body["error"], "invalid_request");
+    }
+
+    /// Mutation proof #1: the anti-tier1 grid is load-bearing. Relaxing both
+    /// Tier-1 constants selects tier1 for the agent_interact/no-JS case, which
+    /// the grid below asserts must never happen.
+    #[test]
+    fn engine_route_never_selects_tier1_across_input_grid() {
+        for purpose in ["human_browse", "agent_read", "agent_interact"] {
+            for needs_js in [Value::Null, json!(false), json!(true)] {
+                for hard in [false, true] {
+                    let (is_error, body) = route(json!({
+                        "purpose": purpose,
+                        "needs_js": needs_js,
+                        "needs_login": hard,
+                        "needs_extensions": hard,
+                        "needs_media_drm": hard,
+                        "needs_webauthn": hard
+                    }));
+                    assert!(!is_error, "{purpose} failed: {body}");
+                    assert_ne!(body["engine"], "tier1", "{purpose} selected tier1");
+                    assert_ne!(body["fallback"], "tier1", "{purpose} fell back to tier1");
+                    assert_eq!(body["tier1_available"], false);
+                }
+            }
+        }
+    }
+
+    /// Mutation proof #2: flipping `allow_blitz` to `true` (policy) must fail a
+    /// test, and Tier 1 must stay unavailable.
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // constants are the subject under test
+    fn engine_route_constants_keep_blitz_disabled() {
+        assert!(!ENGINE_ROUTE_POLICY.allow_blitz);
+        assert!(!ENGINE_ROUTE_AVAILABILITY.tier1);
+        assert!(ENGINE_ROUTE_AVAILABILITY.tier0);
+        assert!(ENGINE_ROUTE_AVAILABILITY.tier2);
+
+        // Even the most tier1-favourable natural request stays on a legal tier.
+        let (is_error, body) = route(json!({
+            "purpose": "agent_interact",
+            "needs_js": false
+        }));
+        assert!(!is_error);
+        assert_eq!(body["engine"], "tier2");
+        assert_eq!(body["tier1_available"], false);
+
+        // Control: had the constants been relaxed, tier1 would have been
+        // selected, so the assertions above genuinely detect the mutation.
+        let relaxed = select_engine(
+            &PageRequest {
+                purpose: PagePurpose::AgentInteract,
+                needs_js: Some(false),
+                needs_login: false,
+                needs_extensions: false,
+                needs_media_drm: false,
+                needs_webauthn: false,
+                user_forced: None,
+            },
+            &EngineAvailability {
+                tier0: true,
+                tier1: true,
+                tier2: true,
+            },
+            &RouterPolicy { allow_blitz: true },
+        );
+        assert_eq!(relaxed.engine, Tier::Tier1LightweightDoc);
     }
 
     #[test]

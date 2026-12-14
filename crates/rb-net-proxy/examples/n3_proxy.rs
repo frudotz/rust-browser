@@ -214,3 +214,117 @@ fn main() -> Result<(), Box<dyn Error>> {
     write()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod n3_tests {
+    use super::*;
+    use std::{io::Read, net::TcpStream};
+
+    fn args(addr: &str, disabled: bool) -> Result<Args, String> {
+        Args::parse(
+            [
+                "--listen",
+                "127.0.0.1:0",
+                "--list",
+                "rules",
+                "--stats-file",
+                "stats",
+                "--allow-loopback-upstream",
+                addr,
+            ]
+            .into_iter()
+            .chain(disabled.then_some("--disable-filter"))
+            .map(String::from),
+        )
+    }
+
+    #[test]
+    fn require_literal_loopback_and_preserve_defaults() {
+        for invalid in [
+            "localhost:80",
+            "0.0.0.0:80",
+            "127.0.0.1:0",
+            "127.0.0.0/8:80",
+            "10.0.0.1:80",
+            "[::]:80",
+        ] {
+            assert!(args(invalid, false).is_err());
+        }
+        let cfg = rb_net_proxy::ProxyConfig::default();
+        assert!(!cfg.net_policy.allow_http && !cfg.net_policy.allow_loopback_for_tests);
+        assert!(cfg.allowed_loopback_ports.is_empty());
+        assert!(cfg.allowed_http_ports.is_none() && cfg.allowed_connect_ports.is_none());
+        assert_eq!(cfg.max_active_connections, 64);
+        assert_eq!(cfg.io_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.connect_timeout, Duration::from_secs(10));
+    }
+
+    fn get(addr: SocketAddr, host: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "GET http://{host}/a.js HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn filter_and_pin_fixture() {
+        const HOST: &str = "ads.example-ads.test";
+        let fixture = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = fixture.local_addr().unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rules = include_str!("../../../benchmarks/n3_blocking/lists/frozen.txt");
+        let on = args(&upstream.to_string(), false)
+            .unwrap()
+            .start(rules)
+            .unwrap();
+        let denied = get(on.addr(), HOST);
+        assert!(
+            denied.starts_with("HTTP/1.1 403") && denied.contains("X-RB-Blocked-By: adblock"),
+            "{denied}"
+        );
+        assert_eq!(on.stats().blocked_adblock.load(Ordering::Relaxed), 1);
+        let off = args(&upstream.to_string(), true)
+            .unwrap()
+            .start(rules)
+            .unwrap();
+        for host in [
+            other.local_addr().unwrap().to_string(),
+            format!("127.0.0.2:{}", upstream.port()),
+            "unknown.test".into(),
+            "169.254.169.254".into(),
+        ] {
+            assert!(get(off.addr(), &host).starts_with("HTTP/1.1 403"), "{host}");
+        }
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = fixture.accept().unwrap();
+            let mut request = String::new();
+            let mut reader = io::BufReader::new(&stream);
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(
+                    io::BufRead::read_line(&mut reader, &mut request).unwrap(),
+                    0
+                );
+            }
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("host: ads.example-ads.test")
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+        let allowed = get(off.addr(), HOST);
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        worker.join().unwrap();
+        assert_eq!(off.stats().blocked_adblock.load(Ordering::Relaxed), 0);
+    }
+}

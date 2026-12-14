@@ -1,0 +1,16 @@
+Stage N1.1 paired comparison
+samples=60 pairs=30 eligible=30 ineligible=0 unpaired=0
+median paired saving: 1.2184%
+thresholds (eligible pairs only):
+  >= 40%: 0/30 (0.0%)
+  >= 50%: 0/30 (0.0%)
+  >= 56%: 0/30 (0.0%)
+  >= 70%: 0/30 (0.0%)
+by tab count:
+  tabs=1: n=5 median=1.0102%
+  tabs=5: n=5 median=0.4185%
+  tabs=10: n=5 median=1.2095%
+  tabs=20: n=5 median=0.5333%
+  tabs=50: n=5 median=1.2405%
+  tabs=100: n=5 median=1.402%
+state loss: baseline_state_loss=0 candidate_state_loss=0 pairs_excluded_for_loss=0 eligible_pairs_with_loss=0

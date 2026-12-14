@@ -4283,6 +4283,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rb-tab-governor"
+version = "0.1.0-alpha.1"
+
+[[package]]
 name = "rb-updater"
 version = "0.1.0-alpha.1"
 dependencies = [

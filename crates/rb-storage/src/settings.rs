@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn accepts_absolute_list_path() {
         let (_dir, mut s) = store();
-        let path = PathBuf::from("/var/lib/rust-browser/blocklist.txt");
+        let path = std::env::temp_dir().join("blocklist.txt");
         s.update(|settings| settings.content_blocking_list_path = Some(path.clone()))
             .unwrap();
         assert_eq!(s.get().content_blocking_list_path, Some(path));
@@ -681,7 +681,13 @@ mod tests {
         let (_dir, mut s) = store();
         assert!(
             s.update(|settings| {
-                settings.content_blocking_list_path = Some(PathBuf::from("/tmp/../etc/blocklist"));
+                settings.content_blocking_list_path = Some(
+                    std::env::temp_dir()
+                        .join("tmp")
+                        .join("..")
+                        .join("etc")
+                        .join("blocklist"),
+                );
             })
             .is_err()
         );
@@ -690,7 +696,7 @@ mod tests {
     #[test]
     fn list_path_length_cap_is_enforced() {
         let (_dir, mut s) = store();
-        let too_long = PathBuf::from(format!("/{}", "a".repeat(MAX_LIST_PATH_CHARS)));
+        let too_long = std::env::temp_dir().join("a".repeat(MAX_LIST_PATH_CHARS));
         assert!(
             s.update(|settings| settings.content_blocking_list_path = Some(too_long))
                 .is_err()
@@ -873,15 +879,20 @@ mod tests {
     #[test]
     fn mutation_proof_dotdot_rejection_is_load_bearing() {
         let (_dir, mut s) = store();
-        assert!(validate_list_path(Path::new("/tmp/../etc/blocklist")).is_err());
-        s.update(|settings| {
-            settings.content_blocking_list_path = Some(PathBuf::from("/tmp/etc/blocklist"))
-        })
-        .unwrap();
-        assert_eq!(
-            s.get().content_blocking_list_path,
-            Some(PathBuf::from("/tmp/etc/blocklist"))
-        );
+        let dotdot = std::env::temp_dir()
+            .join("tmp")
+            .join("..")
+            .join("etc")
+            .join("blocklist");
+        assert!(dotdot.is_absolute());
+        assert!(validate_list_path(&dotdot).is_err());
+        let clean = std::env::temp_dir()
+            .join("tmp")
+            .join("etc")
+            .join("blocklist");
+        s.update(|settings| settings.content_blocking_list_path = Some(clean.clone()))
+            .unwrap();
+        assert_eq!(s.get().content_blocking_list_path, Some(clean));
     }
 
     /// Mutation proof #2: validation-after-closure ordering in [`SettingsStore::update`] is

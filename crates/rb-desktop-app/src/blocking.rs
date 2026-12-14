@@ -16,28 +16,36 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(feature = "gpui-window", target_os = "macos"))]
 pub(crate) fn initialize() {
-    use std::io::Read;
     let Some(path) = std::env::var_os("RB_CEF_FILTER_LIST") else {
         return;
     };
-    let loaded = catch_unwind(|| {
-        const MAX: u64 = 8 * 1024 * 1024;
-        let mut rules = String::new();
-        let file = std::fs::File::open(path).ok()?;
-        if !file.metadata().ok()?.is_file()
-            || file.take(MAX + 1).read_to_string(&mut rules).ok()? > MAX as usize
-            || rules.lines().count() > 200_000
-            || rules.trim().is_empty()
-        {
-            return None;
-        }
-        Some(ContentFilter::from_rules(rules.lines()))
-    });
+    let loaded = catch_unwind(|| load_list(path.as_ref()));
     if let Ok(Some(filter)) = loaded {
         let _ = FILTER.set(filter);
     } else {
         eprintln!("CEF content filter initialization failed, continuing without filtering");
     }
+}
+
+// Only use trusted lists. Input limits do not bound engine construction or matching work.
+#[cfg(unix)]
+fn load_list(path: &std::path::Path) -> Option<ContentFilter> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut rules = String::new();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file()
+        || file.take(MAX + 1).read_to_string(&mut rules).ok()? > MAX as usize
+        || rules.lines().count() > 200_000
+        || rules.trim().is_empty()
+    {
+        return None;
+    }
+    Some(ContentFilter::from_rules(rules.lines()))
 }
 
 pub(crate) fn counts() -> Option<(u64, u64)> {
@@ -71,7 +79,13 @@ fn decide(
         return Ok(false);
     }
     let web = |s: &str| s.starts_with("https://") || s.starts_with("http://");
-    if !web(origin) {
+    // The bridge verifies web ancestry for opaque initiators. adblock treats
+    // an empty source as third-party with no source hostname.
+    let origin = match origin {
+        "" | "null" => "",
+        other => other,
+    };
+    if !origin.is_empty() && !web(origin) {
         return Ok(false);
     }
     let ty = if url.starts_with("ws://") || url.starts_with("wss://") {
@@ -182,12 +196,53 @@ mod tests {
             "devtools://banner",
             "about:banner",
             "data:,banner",
-            "null",
-            "",
         ] {
             assert_eq!(check(internal, SITE, 3), Ok(false));
             assert_eq!(check(AD, internal, 3), Ok(false));
         }
+    }
+
+    #[test]
+    fn opaque_web_matrix() {
+        for origin in ["", "null"] {
+            for (rule, expected) in [
+                ("banner", true),
+                ("banner$image", true),
+                ("banner$script", false),
+                ("banner$~third-party", false),
+                ("banner$third-party", true),
+                ("banner$domain=news.example.org", false),
+            ] {
+                let filter = ContentFilter::from_rules([rule]);
+                assert_eq!(
+                    decide(&filter, AD, origin, 4, "GET"),
+                    Ok(expected),
+                    "{origin:?} {rule}"
+                );
+                assert_eq!(decide(&filter, SITE, origin, 4, "GET"), Ok(false));
+                assert_eq!(decide(&filter, AD, origin, 0, "GET"), Ok(false));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_without_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name remains NUL-terminated and live through mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(load_list(&path).is_none()).unwrap());
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, "banner").unwrap();
+        assert!(
+            load_list(&regular)
+                .unwrap()
+                .is_blocked(AD, SITE, "image", "GET")
+        );
     }
 
     #[test]

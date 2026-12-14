@@ -12,12 +12,15 @@ os.chdir(root)
 sys.path.insert(0, str(root / "poc/stage-d-chrome-style"))
 from run_stage_d_proof import package_bundle
 
+probe = os.environ.get("RB_FILTER_SMOKE")
+if probe is not None and probe not in ("on", "off"):
+    sys.exit("RB_FILTER_SMOKE must be on or off")
+
 sdk = Path(os.environ.get("CEF_ROOT", root / ".cache/cef-158.0.7")).resolve()
 target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve()
 subprocess.run(["cargo", "build", "--locked", "-p", "rb-desktop-app", "--features", "gpui-window"],
                env=dict(os.environ, CEF_ROOT=str(sdk), CARGO_TARGET_DIR=str(target)), check=True)
 # Paired loopback probe. HTTP 200 deliberately rejects the WS upgrade.
-probe = os.environ.get("RB_FILTER_SMOKE")
 hits = set()
 
 
@@ -29,9 +32,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             self.wfile.write(b"""<script src="/rb-ad.js"></script>
+                <iframe sandbox srcdoc="<img src='/rb-ad.png'><img src='/rb-control.png'>"></iframe>
                 <script>
                 const socket = new WebSocket("ws://" + location.host + "/rb-ws");
-                socket.onclose = async () => {
+                const closed = new Promise(resolve => socket.onclose = resolve);
+                window.onload = async () => {
+                    await closed;
                     await fetch("/rb-control");
                     document.title = "L1 fixture";
                 };
@@ -61,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix="rb-bundle-") as tmp:
                 env.pop("RB_CEF_FILTER_LIST", None)
                 if probe == "on":
                     rules = Path(tmp) / "fixture.txt"
-                    rules.write_text("/rb-ad.js$script\n/rb-ws$websocket\n")
+                    rules.write_text("/rb-ad.js$script\n/rb-ad.png$image\n/rb-ws$websocket\n")
                     env["RB_CEF_FILTER_LIST"] = str(rules)
             result = subprocess.run(
                 command, env=env, timeout=45, capture_output=True, text=True
@@ -77,7 +83,10 @@ with tempfile.TemporaryDirectory(prefix="rb-bundle-") as tmp:
                 print("RB_FILTER_SMOKE", probe, sorted(hits))
                 if "/rb-control" not in hits or ("/rb-ad.js" in hits) != (probe != "on"):
                     sys.exit("Unexpected script or control coverage")
-                if probe == "off" and "/rb-ws" not in hits:
-                    sys.exit("Missing baseline WebSocket handshake")
+                if "/rb-control.png" not in hits or ("/rb-ad.png" in hits) != (probe == "off"):
+                    sys.exit("Unexpected sandboxed image coverage")
+                # CEF currently bypasses this hook for WebSocket handshakes.
+                if "/rb-ws" not in hits:
+                    sys.exit("Expected WebSocket handshake in both modes")
             sys.exit(0)
     sys.exit(subprocess.call(command))

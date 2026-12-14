@@ -93,6 +93,25 @@ std::string take(cef_string_userfree_t str) {
   if (str) cef_string_userfree_free(str);
   return copy;
 }
+// Opaque initiators carry no site information. Check the CEF frame chain
+// without borrowing a parent URL as the request source. Reject privileged
+// schemes anywhere in the chain and require a web main frame.
+bool opaque_web_frame(cef_frame_t* frame) {
+  auto* current = frame;
+  while (current) {
+    auto url = take(current->get_url(current));
+    bool web = url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
+    bool main = current->is_main(current);
+    bool child = web || url.empty() || url.rfind("about:", 0) == 0 ||
+                 url.rfind("data:", 0) == 0 || url.rfind("blob:", 0) == 0;
+    auto* parent = !main && child ? current->get_parent(current) : nullptr;
+    if (current != frame) release(current);
+    if (main) return web;
+    current = parent;
+  }
+  return false;
+}
+
 void discard_download(std::map<unsigned, ActiveDownload>::iterator it, bool remove_file = true) {
   auto download = it->second;
   staged_bytes = std::max<int64_t>(0, staged_bytes - download.received);
@@ -279,11 +298,14 @@ void init_handlers() {
     request.get_resource_request_handler = [](auto*, cef_browser_t* b, cef_frame_t* f,
         cef_request_t* req, int navigation, int, const cef_string_t* origin, int*) {
       bool block = false;
-      if (req && origin && origin->length && (!navigation || (f && !f->is_main(f)))) {
+      bool opaque = !origin || !origin->length ||
+                    (origin->length == 4 && utf8(origin) == "null");
+      if (req && (!navigation || (f && !f->is_main(f))) &&
+          (!opaque || opaque_web_frame(f))) {
         auto url = req->get_url(req);
         auto method = req->get_method(req);
         block = rb_filter_request(url ? url->str : nullptr, url ? url->length : 0,
-                                  origin->str, origin->length,
+                                  opaque ? u"" : origin->str, opaque ? 0 : origin->length,
                                   method ? method->str : nullptr, method ? method->length : 0,
                                   req->get_resource_type(req));
         if (method) cef_string_userfree_free(method);

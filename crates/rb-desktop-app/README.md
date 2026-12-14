@@ -49,3 +49,16 @@ download even with a shared context. They do not measure the timing window.
 Keep the veto until the host can atomically exclude new starts and account
 for pending and active downloads through teardown, or guarantee safe completion
 independent of the closing browser.
+
+## Native request filtering
+
+Set `RB_CEF_FILTER_LIST` to a trusted local UTF-8 regular file. The 8 MiB and
+200,000-line limits do not bound engine construction or matching work.
+Invalid or unreadable lists leave filtering disabled. For opaque initiators
+in a verified web frame tree, the matcher uses an empty source hostname and
+third-party semantics.
+
+Run `run_macos.py --native-smoke` with `RB_FILTER_SMOKE=off` and then
+`RB_FILTER_SMOKE=on`. The loopback probe checks a script and sandboxed
+iframe images against controls. WebSocket handshakes currently bypass this
+hook and should reach the server in both runs.

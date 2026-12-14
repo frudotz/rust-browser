@@ -210,6 +210,73 @@ fn ephemeral_never_opens_human_stores_or_restores_tabs() {
 }
 
 #[test]
+fn closing_tabs_keeps_a_selectable_shell_and_session_state_alive() {
+    let dir = tempdir().unwrap();
+    let mut app = boot(&dir);
+    app.download("keep.txt", "https://example.org/keep", &b"kept"[..])
+        .unwrap();
+    let src = candidate();
+    app.stage_extension("example", src.path()).unwrap();
+    let digest = app.extensions()[0].digest.to_owned();
+    assert_eq!(app.extensions()[0].status, "quarantined");
+
+    let first = app.active().id;
+    let second = app.open_tab("https://example.org/two").unwrap();
+    let third = app.open_tab("https://example.org/three").unwrap();
+
+    // Close the first (background) tab: the active tab is kept.
+    app.close(first).unwrap();
+    assert_eq!(app.active().id, third);
+    assert_eq!(app.shell().tabs().len(), 2);
+
+    // Close the active last tab: selection falls back to the previous tab.
+    app.close(third).unwrap();
+    assert_eq!(app.active().id, second);
+
+    // Close the active first-of-two tab: selection moves to its successor.
+    let fourth = app.open_tab("https://example.org/fourth").unwrap();
+    app.activate(second).unwrap();
+    app.close(second).unwrap();
+    assert_eq!(app.active().id, fourth);
+
+    // Rapid close: the same tab twice is refused without breaking the shell.
+    app.close(fourth).unwrap();
+    assert!(app.close(fourth).is_err());
+
+    // Closing the only tab leaves one selectable blank tab, and downloads
+    // plus the pending extension confirmation survive it.
+    assert_eq!(app.shell().tabs().len(), 1);
+    assert_eq!(app.active().url, BLANK);
+    assert_eq!(app.downloads.notices().count(), 1);
+    assert_eq!(app.downloads.open(0).unwrap(), "kept");
+    assert_eq!(app.extensions()[0].status, "quarantined");
+    assert_eq!(app.extensions()[0].digest, digest);
+
+    // The shell stays usable after the last-tab close.
+    app.navigate("https://example.org/after").unwrap();
+    assert_eq!(app.active().url, "https://example.org/after");
+    app.shutdown().unwrap();
+}
+
+#[test]
+fn rapid_close_of_every_tab_leaves_one_selectable_tab() {
+    let dir = tempdir().unwrap();
+    let mut app = boot(&dir);
+    let mut ids = vec![app.active().id];
+    for i in 0..8 {
+        ids.push(app.open_tab(&format!("https://example.org/{i}")).unwrap());
+    }
+    assert_eq!(app.shell().tabs().len(), 9);
+    for id in &ids {
+        app.close(*id).unwrap();
+    }
+    assert_eq!(app.shell().tabs().len(), 1);
+    assert_eq!(app.active().url, BLANK);
+    assert_ne!(app.active().id, ids[0]);
+    app.shutdown().unwrap();
+}
+
+#[test]
 fn download_preview_is_inert_and_verified_and_clear_keeps_the_file() {
     let dir = tempdir().unwrap();
     let mut app = boot(&dir);

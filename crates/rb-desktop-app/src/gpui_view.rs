@@ -5,6 +5,7 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
+    tab_strip::{StripShortcut, cycle_tab_id, nth_tab_id, strip_rows, strip_shortcut},
     ui_state::{AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, edit_key},
 };
 use gpui::{
@@ -28,7 +29,7 @@ struct Companion {
 enum Action {
     New,
     Select(u64),
-    Close,
+    CloseTab(u64),
     Pin,
     Control(Command<'static>),
     Edit,
@@ -75,8 +76,8 @@ impl Companion {
                     app.activate(*id)?;
                     self.edit = None;
                 }
-                Action::Close => {
-                    app.close(app.active().id)?;
+                Action::CloseTab(id) => {
+                    app.close(*id)?;
                     self.edit = None;
                 }
                 Action::Pin => app.pin()?,
@@ -171,15 +172,26 @@ impl Companion {
         self.approval.clear();
         let key = &event.keystroke;
         let platform = key.modifiers.platform;
+        // Tab-strip shortcuts (Cmd-T/W/Tab/1..9) resolve against the live tab
+        // list so they never act on a stale tab id.
+        let shortcut = strip_shortcut(
+            platform,
+            key.modifiers.control,
+            key.modifiers.shift,
+            &key.key,
+        );
         match (platform, key.key.as_str()) {
             // Cmd-L focuses the omnibox and selects the current address so the
             // first keystroke replaces it. A click (Action::Edit) only focuses.
             (true, "l") => self.begin_edit(true, cx),
-            (true, "t") => self.act(&Action::New, cx),
-            (true, "w") => self.act(&Action::Close, cx),
             (true, "q") => self.act(&Action::Quit, cx),
             (false, "enter") => self.act(&Action::Go, cx),
             (false, "escape") => self.edit = None,
+            _ if shortcut != StripShortcut::None => {
+                if let Some(action) = self.strip_action(shortcut) {
+                    self.act(&action, cx);
+                }
+            }
             _ => match edit_key(platform, key.key.as_str()) {
                 EditKey::Backspace => self.with_edit(|edit| edit.backspace()),
                 EditKey::Delete => self.with_edit(|edit| edit.delete_forward()),
@@ -211,6 +223,22 @@ impl Companion {
             },
         }
         cx.notify();
+    }
+
+    /// Resolve a strip shortcut to an action against the current shell state.
+    fn strip_action(&self, shortcut: StripShortcut) -> Option<Action> {
+        let guard = self.shell.borrow();
+        let app = guard.as_ref()?;
+        let ids: Vec<u64> = app.shell().tabs().iter().map(|tab| tab.id).collect();
+        let active = app.active().id;
+        match shortcut {
+            StripShortcut::NewTab => Some(Action::New),
+            StripShortcut::CloseTab => Some(Action::CloseTab(active)),
+            StripShortcut::NextTab => cycle_tab_id(&ids, active, true).map(Action::Select),
+            StripShortcut::PreviousTab => cycle_tab_id(&ids, active, false).map(Action::Select),
+            StripShortcut::SelectIndex(n) => nth_tab_id(&ids, n).map(Action::Select),
+            StripShortcut::None => None,
+        }
     }
 
     fn begin_edit(&mut self, select_all: bool, _: &mut Context<Self>) {
@@ -278,6 +306,80 @@ fn address_field(
     }
 }
 
+/// The tab strip: one cell per tab (title area + close button) with the
+/// active tab highlighted, followed by the new-tab button. Selection and
+/// close are sibling hit targets, so closing a tab never also selects it.
+/// Labels come from `tab_strip::strip_rows`; this function only draws.
+fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
+    let rows = strip_rows(app.shell().tabs(), app.active().id);
+    let mut strip = div()
+        .id("tab-strip")
+        .flex()
+        .items_center()
+        .gap_1()
+        .overflow_x_scroll();
+    for row in rows {
+        let close = div()
+            .id(("tab-close", row.id))
+            .cursor_pointer()
+            .rounded_md()
+            .px_1()
+            .text_color(rgb(0x9fb4c9))
+            .hover(|s| s.bg(rgb(0x365679)).text_color(rgb(0xe6edf6)))
+            .child("×")
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.act(&Action::CloseTab(row.id), cx);
+            }));
+        let select = div()
+            .id(("tab", row.id))
+            .cursor_pointer()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .max_w(px(180.))
+            .truncate()
+            .bg(if row.is_active {
+                rgb(0x365679)
+            } else {
+                rgb(0x24364b)
+            })
+            .hover(|s| s.bg(rgb(0x365679)))
+            .text_color(if row.is_active {
+                rgb(0xe6edf6)
+            } else {
+                rgb(0x9fb4c9)
+            })
+            .child(row.label)
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.act(&Action::Select(row.id), cx);
+            }));
+        strip = strip.child(
+            div()
+                .id(("tab-cell", row.id))
+                .flex()
+                .items_center()
+                .child(select)
+                .child(close),
+        );
+    }
+    strip
+        .child(
+            div()
+                .id("new-tab")
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .bg(rgb(0x24364b))
+                .hover(|s| s.bg(rgb(0x365679)))
+                .child("+")
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                    this.act(&Action::New, cx);
+                })),
+        )
+        .into_any_element()
+}
+
 impl Render for Companion {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let guard = self.shell.borrow();
@@ -299,6 +401,9 @@ impl Render for Companion {
         };
         let mut seq = 0usize;
         let address = address_field(self.edit.as_ref(), app.active().url.clone(), cx);
+        // Built before `button` (which borrows `cx`) so the strip can use
+        // click listeners too.
+        let strip = tab_strip(app, cx);
         let mut button = |label: String, action: Action| {
             seq += 1;
             div()
@@ -352,29 +457,8 @@ impl Render for Companion {
             );
         }
         let active = app.active();
-        let mut strip = row();
-        for t in app.shell().tabs() {
-            let label = format!(
-                "{}{}{} {}",
-                if t.id == active.id { "● " } else { "" },
-                if t.is_pinned { "★ " } else { "" },
-                if t.is_suspended {
-                    "Resume"
-                } else if t.is_loading {
-                    "Loading"
-                } else {
-                    ""
-                },
-                if t.title.is_empty() {
-                    t.url.chars().take(28).collect::<String>()
-                } else {
-                    t.title.chars().take(28).collect()
-                }
-            );
-            strip = strip.child(button(label, Action::Select(t.id)));
-        }
         page = page
-            .child(strip.child(button("+ Tab".into(), Action::New)))
+            .child(strip)
             .child(
                 row()
                     .child(button("Back".into(), Action::Control(Command::Back)))
@@ -385,14 +469,12 @@ impl Render for Companion {
                         if active.is_pinned { "Unpin" } else { "Pin" }.into(),
                         Action::Pin,
                     ))
-                    .child(button("Close".into(), Action::Close)),
+                    .child(button("Close".into(), Action::CloseTab(active.id))),
             )
             .child(address)
-            .child(
-                row()
-                    .child(button("Go".into(), Action::Go))
-                    .child("⌘L to enter an address • Return to go"),
-            );
+            .child(row().child(button("Go".into(), Action::Go)).child(
+                "⌘L to enter an address • Return to go • ⌘T new tab • ⌘W close • ⌘Tab cycle",
+            ));
         if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
             page = page.child(div().text_color(rgb(0xffca76)).child(reason));
         }
@@ -602,6 +684,7 @@ fn native_smoke(cx: &mut Context<Companion>) {
         .and_then(|s| s.parse::<u16>().ok());
     cx.spawn(async move |this, cx| {
         let mut step = 0;
+        let mut first_tab = 0u64;
         for _ in 0..200 {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
@@ -615,25 +698,50 @@ fn native_smoke(cx: &mut Context<Companion>) {
                         return false;
                     }
                     match step {
+                        // Tab-strip actions, exercised through the same
+                        // Action path the strip buttons use: two new tabs,
+                        // select the first tab, close the last (background)
+                        // tab, then close the active tab.
                         0 => {
-                            app.open_tab(BLANK).unwrap();
+                            first_tab = app.active().id;
+                            drop(guard);
+                            this.click(&Action::New, 1, cx);
                         }
-                        1 => app.close(app.active().id).unwrap(),
-                        2 if app.shell().tabs().len() != 1 => return false,
-                        2 if native_smoke_after_tab_close(app.launch().plan.profile_kind)
+                        1 => {
+                            drop(guard);
+                            this.click(&Action::New, 1, cx);
+                        }
+                        2 => {
+                            drop(guard);
+                            this.click(&Action::Select(first_tab), 1, cx);
+                        }
+                        3 => {
+                            let last = app.shell().tabs().last().unwrap().id;
+                            drop(guard);
+                            this.click(&Action::CloseTab(last), 1, cx);
+                        }
+                        4 if app.shell().tabs().len() != 2 || app.active().id != first_tab => {
+                            return false
+                        }
+                        4 => {
+                            drop(guard);
+                            this.click(&Action::CloseTab(first_tab), 1, cx);
+                        }
+                        5 if app.shell().tabs().len() != 1 => return false,
+                        5 if native_smoke_after_tab_close(app.launch().plan.profile_kind)
                             == NativeSmokeCompletion::CleanShutdown =>
                         {
                             println!("RB_NATIVE_TABS_OK");
                             cx.quit();
                             return true;
                         }
-                        2 if port.is_some()
+                        5 if port.is_some()
                             && app.launch().plan.profile_kind == ProfileKind::Human =>
                         {
                             app.navigate(&format!("http://127.0.0.1:{}/", port.unwrap()))
                                 .unwrap();
                         }
-                        3 => {
+                        6 => {
                             if app.active().title != "L1 fixture"
                                 || !app.active().url.starts_with("http://127.0.0.1:")
                             {
@@ -642,14 +750,14 @@ fn native_smoke(cx: &mut Context<Companion>) {
                             app.navigate(&format!("{}download", app.active().url))
                                 .unwrap();
                         }
-                        4 => {
+                        7 => {
                             if app.downloads.notices().next().is_none() {
                                 return false;
                             }
                             assert_eq!(app.downloads.open(0).unwrap(), "fixture");
                             println!("RB_NATIVE_NAV_DOWNLOAD_OK");
                         }
-                        5 if app.launch().plan.profile_kind == ProfileKind::Human && !app.safe_mode() => {
+                        8 if app.launch().plan.profile_kind == ProfileKind::Human && !app.safe_mode() => {
                             // run() always gives native smoke a fresh throwaway profile.
                             let src = tempfile::tempdir().unwrap();
                             std::fs::write(src.path().join("manifest.json"),

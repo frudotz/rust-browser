@@ -1,0 +1,11 @@
+! Title: N3 synthetic blocking fixture list (mechanism check only)
+! Description: Blocks exactly the three fake ad/tracker hosts used by the synthetic fixture.
+! Expires: never
+! Homepage: https://example.invalid/n3-synthetic-fixture
+!
+! This is NOT a real filter list. It carries no real-world rules and must not
+! be used to claim real-world savings. First-party publisher.test is never
+! matched by this list.
+||ads.example-ads.test^
+||track.example-metrics.test^
+||cdn.example-adnet.test^

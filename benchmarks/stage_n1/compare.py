@@ -11,7 +11,7 @@ Conservative rules:
 * missing or unknown controls make the pair ineligible;
 * invalid numbers, unsupported tab counts and duplicates are input errors;
 * unpaired samples never contribute to savings;
-* state loss (PID disappearance) on either side makes the pair ineligible for
+* state loss (lost tab state, counted by the producer) on either side makes the pair ineligible for
   equivalent-functionality savings; it is also reported separately and never
   used to adjust a saving.
 
@@ -351,8 +351,8 @@ def evaluate(samples):
         "thresholds": _threshold_block(savings),
         "by_tabs": by_tabs,
         "state_loss": {
-            "baseline_pid_loss_total": baseline_loss,
-            "candidate_pid_loss_total": candidate_loss,
+            "baseline_state_loss_total": baseline_loss,
+            "candidate_state_loss_total": candidate_loss,
             "eligible_pairs_with_loss": sum(
                 1 for item in eligible if item["baseline_state_loss"] or item["candidate_state_loss"]
             ),
@@ -406,10 +406,10 @@ def format_text(report):
         )
     loss = report["state_loss"]
     lines.append(
-        "state loss: baseline_pid_loss={} candidate_pid_loss={} "
+        "state loss: baseline_state_loss={} candidate_state_loss={} "
         "pairs_excluded_for_loss={} eligible_pairs_with_loss={}".format(
-            loss["baseline_pid_loss_total"],
-            loss["candidate_pid_loss_total"],
+            loss["baseline_state_loss_total"],
+            loss["candidate_state_loss_total"],
             loss["pairs_excluded_for_loss"],
             loss["eligible_pairs_with_loss"],
         )

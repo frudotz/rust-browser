@@ -111,8 +111,8 @@ class ValidPathTests(unittest.TestCase):
         self.assertEqual(report["totals"]["ineligible_pairs"], 1)
         self.assertIsNone(report["median_paired_saving_pct"])
         self.assertIn("state loss", " ".join(report["ineligible"][0]["reasons"]))
-        self.assertEqual(report["state_loss"]["baseline_pid_loss_total"], 3)
-        self.assertEqual(report["state_loss"]["candidate_pid_loss_total"], 1)
+        self.assertEqual(report["state_loss"]["baseline_state_loss_total"], 3)
+        self.assertEqual(report["state_loss"]["candidate_state_loss_total"], 1)
         self.assertEqual(report["state_loss"]["pairs_excluded_for_loss"], 1)
         self.assertEqual(report["state_loss"]["eligible_pairs_with_loss"], 0)
 
@@ -249,7 +249,7 @@ class StructuralTests(unittest.TestCase):
     def test_unpaired_loss_counts_in_totals_not_excluded_pairs(self):
         report = compare.evaluate(parsed(sample("baseline", state_loss=2)))
         self.assertEqual(report["totals"]["unpaired_pairs"], 1)
-        self.assertEqual(report["state_loss"]["baseline_pid_loss_total"], 2)
+        self.assertEqual(report["state_loss"]["baseline_state_loss_total"], 2)
         self.assertEqual(report["state_loss"]["pairs_excluded_for_loss"], 0)
 
     def test_by_tabs_groups_only_eligible(self):
@@ -272,7 +272,7 @@ class AdapterTests(unittest.TestCase):
             "version": adapt_challenge.EXPECTED_VERSION,
             "arm": "stock",
             "rep": "2",
-            "n": 20,
+            "n": 1,
             "prefs": {
                 "safebrowsing.enabled": [True, True],
                 "safebrowsing.enhanced": [False, False],
@@ -280,6 +280,7 @@ class AdapterTests(unittest.TestCase):
             "pressure": 20,
             "a": {"1": {}, "2": {}},
             "b": {"1": {"footprint": 1048576}, "3": {"footprint": 524288}},
+            "frames": [[1, "visible"]],
         }
         record.update(overrides)
         return record
@@ -288,9 +289,29 @@ class AdapterTests(unittest.TestCase):
         mapped = adapt_challenge.adapt_record(self.record(), "stock", "2")
         self.assertEqual(mapped["role"], "baseline")
         self.assertEqual(mapped["value_bytes"], 1572864)
-        self.assertEqual(mapped["state_loss"], 1)
-        self.assertEqual(mapped["pair_id"], "rep-2-tabs20")
-        self.assertEqual(mapped["tabs"], 20)
+        self.assertEqual(mapped["state_loss"], 0)
+        self.assertEqual(mapped["process_churn"], 1)
+        self.assertEqual(mapped["pair_id"], "rep-2-tabs1")
+        self.assertEqual(mapped["tabs"], 1)
+
+    def test_adapter_counts_tab_renderer_loss(self):
+        record = self.record(n=5, frames=[[1, "visible"], [2, "hidden"], [None, "hidden"]])
+        # pid 2 is gone in b, pid None is unmapped, and two tabs have no frame.
+        self.assertEqual(adapt_challenge.state_loss(record), 4)
+
+    def test_adapter_rejects_extra_frames_and_missing_snapshots(self):
+        with self.assertRaises(ValueError):
+            adapt_challenge.state_loss(self.record(frames=[[1, "v"], [1, "v"]]))
+        record = self.record()
+        del record["b"]
+        with self.assertRaises(ValueError):
+            adapt_challenge.state_loss(record)
+
+    def test_adapter_rejects_record_without_frames(self):
+        record = self.record()
+        del record["frames"]
+        with self.assertRaises(ValueError):
+            adapt_challenge.adapt_record(record, "stock", "2")
 
     def test_adapter_rejects_wrong_version(self):
         with self.assertRaises(ValueError):

@@ -18,16 +18,23 @@ blockers, provider routing and the next ready backlog.
 
 ## 2. Active Stage
 
-**Stage M2.1 and N1.1** — GPUI address editing and benchmark comparison tooling.
+**Stage M2/N1 follow-ups** — M2.1 and N1.1 are merged. Next: the 5-tab state-loss
+investigation, a live N1 benchmark run and the next M2 desktop slice.
 
 ## 3. Latest Checkpoint & Base Commit
 
+- **C26** — `develop@f58c215e` includes M2.1 GPUI address editing (#22) and the
+  N1.1 paired comparison tool (#23). Pairs with state loss on either side are
+  ineligible for equivalent-functionality savings. On existing Chrome evidence,
+  stock vs max gives a −0.133% median over 25 eligible pairs and reaches no
+  40/50/56/70% threshold. All 5-tab pairs are excluded for one-PID loss in every
+  repetition on both arms; the cause is an open hypothesis.
 - **C25** — `develop@91038f18` includes the Stage M1 extension confirmation flow.
 - The Stage L source tree passed 131 local tests including the live Chrome test,
   workspace Clippy, the repository contract and the 642-package license check.
   Native macOS navigation, download, tab and shutdown smoke checks passed.
   A macOS bundle permission warning remains under investigation.
-- **Next** — verify GPUI editing and confirm benchmark eligibility rules independently.
+- **Next** — explain the 5-tab PID loss, then run live N1 comparisons.
 - Public readiness remains conditional. See the [audit](docs/security/public-repository-readiness.md).
 
 ---
@@ -53,14 +60,18 @@ blockers, provider routing and the next ready backlog.
 | #15 | `c430fb4` | L3 | Renderer sandbox proof tooling (#14). Live parity remains open. |
 | #19 | `35f259df` | L2 | Agent workflow and daemon integration (#13) |
 | #16 | `fe6db2d8` | L1 | Desktop app shell (#12) |
+| #21 | `91038f18` | M1 | Version-bound extension confirmation |
+| #22 | `b2ab000` | M2.1 | GPUI address editing |
+| #23 | `f58c215e` | N1.1 | Paired benchmark comparison tool |
 
 ## 5. Active Tasks & GitHub Issues
 
 | Status | Stage | Work | Provider |
 | --- | --- | --- | --- |
 | DONE | M1 | Version-bound confirmation (#21) | Codex |
-| REVIEW | M2.1 | GPUI address editing (#22) | EVREN + Codex |
-| IN PROGRESS | N1.1 | Paired benchmark comparison | EVREN |
+| DONE | M2.1 | GPUI address editing (#22) | EVREN + Codex |
+| DONE | N1.1 | Paired benchmark comparison (#23) | EVREN + Codex + Claude |
+| READY | N1.2 | Explain 5-tab PID loss in challenge evidence | — |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
 
 ---

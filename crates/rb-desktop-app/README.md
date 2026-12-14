@@ -61,10 +61,17 @@ rules still apply. Requests fail open when FFI inputs exceed their limits
 in UTF-16 code units (16,384 for the URL, 2,048 for the initiator and 64 for
 the method). For opaque initiators
 in a verified web frame tree, the matcher uses an empty source hostname and
-third-party semantics.
+third-party semantics. CEF copies the entire frame URL even for a prefix
+check. Across all tabs, opaque ancestry checks share 32 frame URL reads
+per rolling second, charging each ancestor before the copy. Exhaustion
+leaves ancestry unverified and allows the request. Bursts can therefore
+reduce ad blocking even in another tab. No classification survives a
+request, and privileged schemes remain exempt.
 
 Run `run_macos.py --native-smoke` with `RB_FILTER_SMOKE=off` and then
 `RB_FILTER_SMOKE=on`. The loopback probe checks a script and sandboxed
-iframe images against controls, including repeated requests from a padded
-`data:` frame. WebSocket handshakes currently bypass this
+iframe images against controls, including a burst from a padded `data:` frame.
+`RB_FRAME_READS` reports full reads of URLs at least 1 Mi UTF-16 units long
+and denied reads. The enabled probe expects both blocking and fail-open
+results within the burst. WebSocket handshakes currently bypass this
 hook and should reach the server in both runs.

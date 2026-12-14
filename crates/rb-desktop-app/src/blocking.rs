@@ -7,7 +7,60 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
+
+// Charge each ancestor separately. A process-wide window also bounds bursts
+// spread across many frames, without retaining frame identities or decisions.
+const READ_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct FrameReads {
+    timestamps: [Option<Instant>; READ_LIMIT],
+    oldest: usize,
+}
+
+impl FrameReads {
+    fn permit(&mut self, now: Instant) -> bool {
+        let slot = &mut self.timestamps[self.oldest];
+        if slot.is_some_and(|then| now.duration_since(then) < Duration::from_secs(1)) {
+            return false;
+        }
+        *slot = Some(now);
+        self.oldest = (self.oldest + 1) % READ_LIMIT;
+        true
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rb_permit_frame_read() -> i32 {
+    static READS: OnceLock<std::sync::Mutex<FrameReads>> = OnceLock::new();
+    i32::from(
+        READS
+            .get_or_init(Default::default)
+            .try_lock()
+            .is_ok_and(|mut reads| reads.permit(Instant::now())),
+    )
+}
+
+#[test]
+fn frame_reads_expire_individually_without_extending_on_denial() {
+    let mut reads = FrameReads::default();
+    let start = Instant::now();
+    assert!(reads.permit(start));
+    for _ in 1..32 {
+        assert!(reads.permit(start + Duration::from_millis(500)));
+    }
+    for _ in 0..1000 {
+        assert!(!reads.permit(start + Duration::from_millis(999)));
+    }
+    assert!(reads.permit(start + Duration::from_secs(1)));
+    assert!(!reads.permit(start + Duration::from_secs(1)));
+    for _ in 1..32 {
+        assert!(reads.permit(start + Duration::from_millis(1500)));
+    }
+    assert!(!reads.permit(start + Duration::from_millis(1500)));
+}
 
 static FILTER: OnceLock<ContentFilter> = OnceLock::new();
 static BLOCKED: AtomicU64 = AtomicU64::new(0);

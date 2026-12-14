@@ -2,6 +2,7 @@
 import http.server
 import threading
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -36,7 +37,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 <script>
                 const frame = document.createElement("iframe");
                 let html = "<!--" + "x".repeat(1024 * 1024) + "-->";
-                for (let i = 0; i < 8; i++) {
+                for (let i = 0; i < 32; i++) {
                     for (const name of ["ad", "control"]) {
                         html += `<img src="${location.origin}/rb-${name}.png?${i}">`;
                     }
@@ -94,11 +95,19 @@ with tempfile.TemporaryDirectory(prefix="rb-bundle-") as tmp:
                     sys.exit("Unexpected script or control coverage")
                 if "/rb-control.png" not in hits or ("/rb-ad.png" in hits) != (probe == "off"):
                     sys.exit("Unexpected sandboxed image coverage")
-                for i in range(8):
-                    if f"/rb-control.png?{i}" not in hits or (
-                        f"/rb-ad.png?{i}" in hits
-                    ) != (probe == "off"):
-                        sys.exit(f"Unexpected padded data frame coverage at {i}")
+                counts = re.search(r"RB_FRAME_READS (\d+) (\d+)", result.stderr)
+                if not counts:
+                    sys.exit("Missing padded URL read and budget denial counters")
+                padded, denied = map(int, counts.groups())
+                if any(f"/rb-control.png?{i}" not in hits for i in range(32)):
+                    sys.exit("Missing padded frame controls")
+                ads = sum(f"/rb-ad.png?{i}" in hits for i in range(32))
+                if probe == "on":
+                    # A burst must both reach matching and exhaust the budget.
+                    if not (0 < padded <= 32 and denied and 0 < ads < 32):
+                        sys.exit(f"Unexpected padded reads={padded}, denied={denied}, ads={ads}")
+                elif padded or denied or ads != 32:
+                    sys.exit("Filtering active in disabled probe")
                 # CEF currently bypasses this hook for WebSocket handshakes.
                 if "/rb-ws" not in hits:
                     sys.exit("Expected WebSocket handshake in both modes")

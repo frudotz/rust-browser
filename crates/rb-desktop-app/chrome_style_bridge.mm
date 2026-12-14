@@ -7,6 +7,7 @@
 #include "include/capi/cef_resource_request_handler_capi.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <string_view>
@@ -15,6 +16,7 @@
 
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
 extern "C" int rb_filter_enabled();
+extern "C" int rb_permit_frame_read();
 extern "C" int rb_filter_request(const char16_t*, size_t, const char16_t*, size_t,
                                  const char16_t*, size_t, int);
 extern "C" int rb_allowed(const char* url);
@@ -94,6 +96,9 @@ std::string take(cef_string_userfree_t str) {
   if (str) cef_string_userfree_free(str);
   return copy;
 }
+// IO thread only until cef_shutdown joins it.
+uint64_t padded_reads = 0, denied_reads = 0;
+
 // Opaque initiators carry no site information. Check the CEF frame chain
 // without borrowing a parent URL as the request source. Reject privileged
 // schemes anywhere in the chain and require a web main frame.
@@ -101,8 +106,14 @@ bool opaque_web_frame(cef_frame_t* frame) {
   constexpr unsigned kMaxFrames = 64;
   auto* current = frame;
   for (unsigned depth = 0; current && depth < kMaxFrames; ++depth) {
-    // Inspect only the longest allowed prefix, even for large data URLs.
+    // CEF copies the entire URL before we can inspect its prefix.
+    if (!rb_permit_frame_read()) {
+      ++denied_reads;
+      if (depth) release(current);
+      return false;
+    }
     auto* url = current->get_url(current);
+    if (url && url->length >= 1024 * 1024) ++padded_reads;
     std::u16string_view prefix;
     if (url && url->str)
       prefix = {url->str, std::min<size_t>(url->length, 8)};
@@ -622,6 +633,8 @@ extern "C" int rb_shutdown() {
   }
   if (pending()) return 0;
   cef_shutdown();
+  if (std::getenv("RB_FILTER_SMOKE"))
+    fprintf(stderr, "RB_FRAME_READS %llu %llu\n", padded_reads, denied_reads);
   cleanup_staging();
   stopped = true;
   return 1;

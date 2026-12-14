@@ -44,7 +44,11 @@ def state_loss(record):
     frames = record.get("frames")
     if not isinstance(frames, list):
         raise ValueError("record has no frames tab-to-PID mapping")
-    a, b = record["a"], record["b"]
+    if len(frames) > record["n"]:
+        raise ValueError("frames has more entries than tabs")
+    a, b = record.get("a"), record.get("b")
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        raise ValueError("record is missing snapshot a or b")
     lost = max(record["n"] - len(frames), 0)
     for frame in frames:
         pid = frame[0] if isinstance(frame, list) and frame else None

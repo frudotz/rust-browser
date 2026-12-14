@@ -299,6 +299,14 @@ class AdapterTests(unittest.TestCase):
         # pid 2 is gone in b, pid None is unmapped, and two tabs have no frame.
         self.assertEqual(adapt_challenge.state_loss(record), 4)
 
+    def test_adapter_rejects_extra_frames_and_missing_snapshots(self):
+        with self.assertRaises(ValueError):
+            adapt_challenge.state_loss(self.record(frames=[[1, "v"], [1, "v"]]))
+        record = self.record()
+        del record["b"]
+        with self.assertRaises(ValueError):
+            adapt_challenge.state_loss(record)
+
     def test_adapter_rejects_record_without_frames(self):
         record = self.record()
         del record["frames"]

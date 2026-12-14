@@ -162,7 +162,10 @@ but gone in `b` as state loss. That excluded all 5-tab pairs, because in every
 Checked against the driver's `frames` tab-to-PID mapping (verified facts, all
 78 published records):
 
-- every tab's renderer PID is present in both `a` and `b` in all 78 records;
+- every tab's renderer PID is present in both `a` and `b` in all 78 records.
+  `frames` is captured by a trace taken *after* `b`, so continuity is inferred
+  from that PID being present in both snapshots together with the driver's
+  post-`b` marker check below;
 - the 10 disappearing PIDs (5-tab, stock and max) are never mapped to a tab.
   Each is a 12–14 MiB renderer whose PID is just above the last tab's PID
   (+1 in 9 records, +3 in one), and `b` instead holds a new ~12 MiB renderer

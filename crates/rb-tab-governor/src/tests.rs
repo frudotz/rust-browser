@@ -145,6 +145,19 @@ fn thresholds_and_ranking() {
 }
 
 #[test]
+fn exact_ties_break_on_id_not_input_order() {
+    let forward: Vec<_> = (0..300).map(|id| tab(id, State::Background)).collect();
+    let reversed: Vec<_> = forward.iter().rev().copied().collect();
+    for pressure in LEVELS {
+        for cap in [1, 7, 64, usize::MAX] {
+            let hints = plan(&forward, pressure, Mode::Normal, cap).unwrap();
+            assert_eq!(hints, plan(&reversed, pressure, Mode::Normal, cap).unwrap());
+            assert!(hints.windows(2).all(|pair| pair[0].id < pair[1].id));
+        }
+    }
+}
+
+#[test]
 fn conflicting_ids_fail_closed_even_past_cap() {
     assert_eq!(
         plan(

@@ -47,6 +47,52 @@ python3 benchmarks/n3_blocking/test_n3_fixture.py
 
 The browser runner is a separate task and is intentionally not included.
 
+## A/B orchestration
+
+`run_ab.py` drives the whole synthetic A/B through one local enforcement proxy.
+For every repetition and every tab count it runs the `off` arm (proxy started
+with `--disable-filter`) and the `on` arm (same proxy, frozen list active)
+against the same fixture. The arm that runs first alternates with the
+repetition, each arm gets a fresh browser profile, and each pair gets a fresh
+request log and proxy stats file. Raw records are appended one JSON object per
+line in the schema documented and validated by `adapt_n3.py`.
+
+```sh
+python3 benchmarks/n3_blocking/run_ab.py --reps 5
+```
+
+That is the full ladder (1/5/10/20/50/100 tabs) × 2 arms × 5 reps = 60 runs and
+takes roughly 30–60 minutes on a laptop. `--reps N` sets the repetition count
+and `--tabs 1,20` restricts the ladder; `--raw PATH` picks the output file
+(it must not already exist).
+
+Prerequisites:
+
+- `node` on `PATH` and a local Chrome (or set `--browser-bin` / `TEST_BROWSER`).
+- macOS `memory_pressure`; every run is gated on `memory_pressure >= 20`.
+- The enforcement proxy example. `run_ab.py` builds it once with
+  `cargo build --release -p rb-net-proxy --example n3_proxy` and then runs each
+  arm with
+  `--listen 127.0.0.1:<port> --list benchmarks/n3_blocking/lists/frozen.txt
+  [--disable-filter] --allow-loopback-upstream 127.0.0.1:<fixture-port>
+  --stats-file <stats.json>`.
+- The fixture manifest must verify (`verify_manifest.py` runs first).
+
+If the proxy example is missing, the runner **fails closed**: it exits
+non-zero, names the `cargo run -p rb-net-proxy --example n3_proxy` hook as
+missing, and writes no records. It never fabricates blocking numbers.
+
+Recorded fields: `arm`, `rep`, `n`, `prefs`, `a`, `b`, `frames`,
+`first_party_ok`, `requests_total`, `requests_blocked` (proxy stats),
+`bytes_transferred` (fixture log), `load_ms`, `pressure`.
+
+Unit tests for the orchestration logic (no browser and no proxy are launched):
+
+```sh
+python3 benchmarks/n3_blocking/test_run_ab.py
+python3 benchmarks/n3_blocking/test_adapt_n3.py
+```
+
 ## Limits
 
 - Synthetic request mix and sizes: no assertion about real pages, bytes saved,

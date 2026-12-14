@@ -91,7 +91,10 @@ impl Companion {
                 }
                 Action::Go => {
                     if let Some(edit) = &self.edit {
-                        app.navigate(edit.text())?;
+                        let Ok(address) = edit.submission() else {
+                            return Ok(());
+                        };
+                        app.navigate(address)?;
                         self.edit = None;
                     }
                 }
@@ -184,9 +187,12 @@ impl Companion {
                 EditKey::Right => self.with_edit(|edit| edit.move_right()),
                 EditKey::Home => self.with_edit(|edit| edit.move_home()),
                 EditKey::End => self.with_edit(|edit| edit.move_end()),
-                EditKey::SelectAll => self.with_edit(|edit| edit.select_all_now()),
+                EditKey::SelectAll => self.begin_edit(true, cx),
                 EditKey::Paste => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        if self.edit.is_none() {
+                            self.begin_edit(true, cx);
+                        }
                         self.with_edit(|edit| edit.insert(&text));
                     }
                 }
@@ -388,7 +394,9 @@ impl Render for Companion {
                     .child(button("Go".into(), Action::Go))
                     .child("⌘L to enter an address • Return to go"),
             );
-        if !self.message.is_empty() || app.notice.is_some() {
+        if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
+            page = page.child(div().text_color(rgb(0xffca76)).child(reason));
+        } else if !self.message.is_empty() || app.notice.is_some() {
             page = page.child(
                 div()
                     .text_color(rgb(0xffca76))

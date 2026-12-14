@@ -26,7 +26,7 @@ python3 crates/rb-desktop-app/run_macos.py --native-smoke --ephemeral
 python3 crates/rb-desktop-app/run_macos.py --profile-root "$HOME/.rb-desktop"
 ```
 
-The GPUI companion and active CEF Views content window are separate. Use Command-L to enter a full address, Command-V to paste, Return to navigate, Escape to cancel, and Command-T or Command-W to open or close tabs with the companion focused. Address editing supports replacement and backspace. It lacks full selection, cursor movement and IME support. Switching profile or choosing **Resume Normal Session** completes shutdown and restarts the process. CEF only initializes once in each process.
+The GPUI companion and active CEF Views content window are separate. Use Command-L to enter a full address, Command-V to paste, Return to navigate, Escape to cancel, and Command-T or Command-W to open or close tabs with the companion focused. Command-L or Command-A selects the address. Arrow keys, Home, End, Backspace and Delete operate on Unicode scalar boundaries. Control characters and edits exceeding the byte limit are rejected as a whole. Edit again or press Escape to clear the warning. IME composition, pointer selection and grapheme-cluster movement remain unsupported. Switching profile or choosing **Resume Normal Session** completes shutdown and restarts the process. CEF only initializes once in each process.
 
 ## Ownership and security boundaries
 

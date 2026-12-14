@@ -18,17 +18,16 @@ blockers, provider routing and the next ready backlog.
 
 ## 2. Active Stage
 
-**Stage M** — desktop extension review in the GPUI companion.
+**Stage M2.1 and N1.1** — GPUI address editing and benchmark comparison tooling.
 
 ## 3. Latest Checkpoint & Base Commit
 
-- **C22** — `develop@fe6db2d8` integrates L3, L2 and L1.
-- The integrated source tree passed 131 local tests including the live Chrome test,
+- **C25** — `develop@91038f18` includes the Stage M1 extension confirmation flow.
+- The Stage L source tree passed 131 local tests including the live Chrome test,
   workspace Clippy, the repository contract and the 642-package license check.
   Native macOS navigation, download, tab and shutdown smoke checks passed.
   A macOS bundle permission warning remains under investigation.
-- **Next** — validate cancellation and version-specific confirmation on
-  `feat/stage-m-extension-confirmation`. Keep the registry as the authority for activation.
+- **Next** — verify GPUI editing and confirm benchmark eligibility rules independently.
 - Public readiness remains conditional. See the [audit](docs/security/public-repository-readiness.md).
 
 ---
@@ -59,7 +58,9 @@ blockers, provider routing and the next ready backlog.
 
 | Status | Stage | Work | Provider |
 | --- | --- | --- | --- |
-| REVIEW | M | Confirm one reviewed extension version at a time | Codex |
+| DONE | M1 | Version-bound confirmation (#21) | Codex |
+| REVIEW | M2.1 | GPUI address editing (#22) | EVREN + Codex |
+| IN PROGRESS | N1.1 | Paired benchmark comparison | EVREN |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
 
 ---
@@ -116,7 +117,7 @@ This checkpoint did not measure CRI or token efficiency.
 
 ## 8. Quota-Aware Provider Routing
 
-Codex only for development and independent reviews. No automatic fallback.
+EVREN handles implementation and tests. Codex handles critical fixes and independent reviews. No automatic fallback.
 
 ---
 

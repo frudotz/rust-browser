@@ -106,6 +106,7 @@ pub struct AddressEdit {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
+    rejected: bool,
 }
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
@@ -117,6 +118,7 @@ impl AddressEdit {
             text,
             cursor,
             anchor: None,
+            rejected: false,
         }
     }
 
@@ -127,6 +129,7 @@ impl AddressEdit {
             text,
             cursor,
             anchor: Some(0),
+            rejected: false,
         }
     }
 
@@ -192,29 +195,38 @@ impl AddressEdit {
         self.replace(start, end, "");
     }
 
-    /// Replace any selection with `input`, drop control characters, and keep the
-    /// address within the same byte budget the navigator enforces.
+    /// Reject the entire edit rather than navigating to a modified address.
     pub fn insert(&mut self, input: &str) {
-        let clean: String = input.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
+        if input.is_empty() {
             return;
         }
         let (start, end) = self.selection().unwrap_or((self.cursor, self.cursor));
-        self.replace(start, end, &clean);
+        let retained = self.text.len() - (end - start);
+        if input.len() > MAX_ADDRESS_INPUT_BYTES.saturating_sub(retained)
+            || input.chars().any(char::is_control)
+        {
+            self.rejected = true;
+            return;
+        }
+        self.replace(start, end, input);
+    }
+
+    pub fn submission(&self) -> Result<&str, &'static str> {
+        if self.rejected {
+            Err("Input rejected. Edit the address or press Escape before navigating.")
+        } else {
+            Ok(self.text())
+        }
     }
 
     fn replace(&mut self, start: usize, end: usize, replacement: &str) {
-        let mut next = String::with_capacity(self.text.len() + replacement.len());
-        next.push_str(&self.text[..start]);
-        next.push_str(replacement);
-        let after_insert = next.len();
-        next.push_str(&self.text[end..]);
-        if next.len() > MAX_ADDRESS_INPUT_BYTES {
-            next.truncate(floor_boundary(&next, MAX_ADDRESS_INPUT_BYTES));
+        if start == end && replacement.is_empty() {
+            return;
         }
-        self.cursor = after_insert.min(next.len());
+        self.text.replace_range(start..end, replacement);
+        self.cursor = start + replacement.len();
         self.anchor = None;
-        self.text = next;
+        self.rejected = false;
     }
 
     /// Split the field into selected/unselected text with one caret span.
@@ -383,15 +395,17 @@ fn typed_text_replaces_the_selection() {
 }
 
 #[test]
-fn control_characters_are_stripped_but_unicode_text_is_kept() {
-    let mut edit = AddressEdit::caret_at_end(String::new());
-    edit.insert("a\nb\tc");
-    assert_eq!(edit.text(), "abc");
-
-    let mut empty = AddressEdit::caret_at_end(String::new());
-    empty.insert("\r\n\t");
-    assert_eq!(empty.text(), "");
-    assert_eq!(empty.cursor(), 0);
+fn rejected_paste_preserves_selection_and_blocks_stale_submission() {
+    let mut edit = AddressEdit::select_all("https://old.example/".into());
+    let selected = edit.selection();
+    for invalid in ["https://exa\nmple.org", "https://example.org/\t", "\r\n"] {
+        edit.insert(invalid);
+        assert_eq!(edit.text(), "https://old.example/");
+        assert_eq!(edit.selection(), selected);
+        assert!(edit.submission().is_err());
+    }
+    edit.insert("https://example.org/東");
+    assert_eq!(edit.submission(), Ok("https://example.org/東"));
 }
 
 #[test]
@@ -446,7 +460,17 @@ fn backspace_deletes_a_selection_instead_of_one_character() {
 fn input_never_exceeds_the_navigator_byte_budget() {
     let mut edit = AddressEdit::caret_at_end(String::new());
     edit.insert(&"東".repeat(2000));
-    assert!(edit.text().len() <= MAX_ADDRESS_INPUT_BYTES);
+    assert!(edit.submission().is_err());
+    assert_eq!(edit.text(), "");
+    edit.insert(&"x".repeat(MAX_ADDRESS_INPUT_BYTES - 3));
+    edit.move_home();
+    edit.insert("東");
+    assert_eq!(edit.submission().unwrap().len(), MAX_ADDRESS_INPUT_BYTES);
+    let before = edit.text().to_owned();
+    edit.insert("z");
+    assert!(edit.submission().is_err());
+    assert_eq!(edit.text(), before);
+    assert_eq!(edit.cursor(), 3);
     assert!(edit.text().is_char_boundary(edit.cursor()));
 }
 

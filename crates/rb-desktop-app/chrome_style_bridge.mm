@@ -471,9 +471,10 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
       t.window->show(t.window);
       break;
     case 8:
-      // Discard must never take the user-close download cancellation path.
-      if (rb_pending_download(id) || !t.window) return 0;
-      t.window->close(t.window);
+      // CanClose is the last veto point. A download can still start before
+      // OnBeforeClose, where teardown is irreversible. Until CEF provides
+      // an atomic discard, decline without touching the window or downloads.
+      rb_event(id, 6, "", 0);
       break;
     case 3: {
       if (defer_download_close(id)) break;

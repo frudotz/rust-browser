@@ -25,6 +25,7 @@ pub enum Event {
         forward: bool,
     },
     Closed,
+    DiscardCancelled,
     Blocked,
     InvalidNavigation,
     QueueOverflow,
@@ -303,6 +304,7 @@ pub(crate) mod native {
             3 => Event::Closed,
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
+            6 => Event::DiscardCancelled,
             _ => Event::Blocked,
         };
         push_event(tab, event);
@@ -429,6 +431,7 @@ pub(crate) mod native {
             success(unsafe { rb_command(tab, op, url.as_ptr()) })
         }
         fn pending_download(&self, tab: u64) -> bool {
+            // SAFETY: Called on the CEF UI thread with a scalar ID. The bridge checks membership.
             unsafe { rb_pending_download(tab) != 0 }
         }
         fn drain(&mut self) -> Vec<(u64, Event)> {

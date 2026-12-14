@@ -15,7 +15,8 @@ impl Pressure for SystemPressure {
     fn read(&self) -> Option<MemoryPressure> {
         let mut level: libc::c_int = 0;
         let mut size = size_of_val(&level);
-        // SAFETY: The kernel writes at most size bytes into this live integer.
+        // SAFETY: The name is NUL-terminated, both output pointers remain valid
+        // for the call, and a null input with length zero requests a read.
         let result = unsafe {
             libc::sysctlbyname(
                 c"kern.memorystatus_vm_pressure_level".as_ptr(),
@@ -48,7 +49,10 @@ pub(crate) struct Lifecycle {
     last_sample: Option<Instant>,
     active: Option<u64>,
     background_since: HashMap<u64, Instant>,
-    pub closing: Option<u64>,
+    pub closing: Option<(u64, Instant)>,
+    pub user_close: bool,
+    #[cfg(test)]
+    pub observed_inactive: bool,
     pub discarded: HashSet<u64>,
 }
 
@@ -112,6 +116,10 @@ impl Lifecycle {
         } else {
             0
         };
+        #[cfg(test)]
+        let unknown = !self.observed_inactive;
+        #[cfg(not(test))]
+        let unknown = true;
         Tab {
             id: tab.id,
             state,
@@ -123,14 +131,14 @@ impl Lifecycle {
                 pending_download,
                 extension_confirmation,
                 agent_session_in_use: agent,
-                security_prompt: true,
+                security_prompt: unknown,
                 // Native dialogs and safe reload metadata remain unknown.
-                unknown_signal: true,
-                media_playing: true,
-                capture: true,
-                web_rtc: true,
-                pending_upload: true,
-                unsaved_input: true,
+                unknown_signal: unknown,
+                media_playing: unknown,
+                capture: unknown,
+                web_rtc: unknown,
+                pending_upload: unknown,
+                unsaved_input: unknown,
                 user_exempt: tab.is_dirty_protected,
             },
         }

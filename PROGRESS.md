@@ -18,11 +18,15 @@ blockers, provider routing and the next ready backlog.
 
 ## 2. Active Stage
 
-**Stage M2/N1 follow-ups** — M2.1 and N1.1 are merged. Next: the 5-tab state-loss
-investigation, a live N1 benchmark run and the next M2 desktop slice.
+**Stage M2/N1 follow-ups** — M2.1, N1.1 and N1.2 are merged. Next: a live N1
+benchmark run and the next M2 desktop slice.
 
 ## 3. Latest Checkpoint & Base Commit
 
+- **C27** — N1.2 (#25): state loss is counted per tab via the driver's
+  tab-to-PID mapping. The 5-tab PID loss was a non-tab renderer being replaced
+  (verified on all 78 records); every tab renderer survived. Stock vs max: 30/30
+  eligible pairs, −0.148% median, no threshold met.
 - **C26** — `develop@f58c215e` includes M2.1 GPUI address editing (#22) and the
   N1.1 paired comparison tool (#23). Pairs with state loss on either side are
   ineligible for equivalent-functionality savings. On existing Chrome evidence,
@@ -34,7 +38,7 @@ investigation, a live N1 benchmark run and the next M2 desktop slice.
   workspace Clippy, the repository contract and the 642-package license check.
   Native macOS navigation, download, tab and shutdown smoke checks passed.
   A macOS bundle permission warning remains under investigation.
-- **Next** — explain the 5-tab PID loss, then run live N1 comparisons.
+- **Next** — run live N1 comparisons with the tab-level state-loss rule.
 - Public readiness remains conditional. See the [audit](docs/security/public-repository-readiness.md).
 
 ---
@@ -63,6 +67,7 @@ investigation, a live N1 benchmark run and the next M2 desktop slice.
 | #21 | `91038f18` | M1 | Version-bound extension confirmation |
 | #22 | `b2ab000` | M2.1 | GPUI address editing |
 | #23 | `f58c215e` | N1.1 | Paired benchmark comparison tool |
+| #25 | `af8ed500` | N1.2 | Tab-level benchmark state loss |
 
 ## 5. Active Tasks & GitHub Issues
 
@@ -71,7 +76,7 @@ investigation, a live N1 benchmark run and the next M2 desktop slice.
 | DONE | M1 | Version-bound confirmation (#21) | Codex |
 | DONE | M2.1 | GPUI address editing (#22) | EVREN + Codex |
 | DONE | N1.1 | Paired benchmark comparison (#23) | EVREN + Codex + Claude |
-| READY | N1.2 | Explain 5-tab PID loss in challenge evidence | — |
+| DONE | N1.2 | Tab-level state loss (#25) | Claude + EVREN review |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
 
 ---

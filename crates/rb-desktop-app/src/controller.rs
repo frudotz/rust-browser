@@ -3,6 +3,7 @@ use crate::cef_host::{BrowserEngineAdapter, Command, Event};
 use crate::downloads::DownloadManager;
 use crate::ephemeral::EphemeralSessionDir;
 use crate::lifecycle::{Lifecycle, Pressure, SystemPressure};
+use crate::suggest::{MAX_SUGGESTIONS, Suggestion, suggest};
 use crate::ui_state::{BLANK, ExtensionRow, normalize_address};
 use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_desktop::launch::{
@@ -14,8 +15,14 @@ use rb_extensions::registry::{ExtensionRegistry, InstallState};
 use rb_net_proxy::{LocalEnforcementProxy, ProxyConfig, filter::ContentFilter};
 use rb_storage::session::{MAX_SESSION_TABS, MAX_TAB_TITLE_BYTES, RecoveryMode};
 use rb_storage::vault::ProfileKeyFileProvider;
+use rb_storage::{
+    bookmarks::{Bookmark, BookmarkStore},
+    history::{HistoryStore, Visit},
+    settings::{Settings, SettingsStore},
+};
 use rb_tab_governor::{Action, MemoryPressure, Tab, background_discard};
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{io::Read, path::Path, sync::Arc};
 
 enum Session {
@@ -42,6 +49,61 @@ impl Session {
     }
 }
 
+/// Open the profile's persistent stores. Ephemeral profiles get in-memory/no-op stores so
+/// nothing is ever written to disk. A store that fails to open is logged and left absent;
+/// boot continues so the browser still works.
+fn open_stores(
+    kind: ProfileKind,
+    profile_dir: &Path,
+) -> (
+    Option<HistoryStore>,
+    Option<BookmarkStore>,
+    Option<SettingsStore>,
+) {
+    if kind == ProfileKind::Ephemeral {
+        return (
+            Some(HistoryStore::ephemeral()),
+            None,
+            Some(SettingsStore::ephemeral()),
+        );
+    }
+    let history = match HistoryStore::open(profile_dir) {
+        Ok(store) => Some(store),
+        Err(err) => {
+            eprintln!("could not open history store: {err}");
+            None
+        }
+    };
+    let bookmarks = match BookmarkStore::open(profile_dir) {
+        Ok(store) => Some(store),
+        Err(err) => {
+            eprintln!("could not open bookmark store: {err}");
+            None
+        }
+    };
+    let settings_store = match SettingsStore::open(profile_dir) {
+        Ok(store) => Some(store),
+        Err(err) => {
+            eprintln!("could not open settings store: {err}");
+            None
+        }
+    };
+    (history, bookmarks, settings_store)
+}
+
+/// History only tracks real web pages, never blank or `about:` documents.
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Commit timestamp for a history visit, in whole seconds since the Unix epoch.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Owns the engine until shutdown, keeping its launch lease or ephemeral proxy alive.
 pub struct Controller<E: BrowserEngineAdapter> {
     engine: E,
@@ -49,6 +111,11 @@ pub struct Controller<E: BrowserEngineAdapter> {
     session: Session,
     pub notice: Option<String>,
     pub downloads: DownloadManager,
+    history: Option<HistoryStore>,
+    bookmarks: Option<BookmarkStore>,
+    settings_store: Option<SettingsStore>,
+    /// Last URL recorded to history for each tab, so a page is recorded once per commit.
+    recorded: HashMap<u64, String>,
 }
 
 impl<E: BrowserEngineAdapter> Controller<E> {
@@ -99,12 +166,18 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             session.launch().cleanup()?;
             return Err(err.into());
         }
+        let profile_dir = session.launch().plan.user_data_dir.clone();
+        let (history, bookmarks, settings_store) = open_stores(kind, &profile_dir);
         let mut app = Self {
             session,
             engine,
             lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
             downloads: DownloadManager::default(),
+            history,
+            bookmarks,
+            settings_store,
+            recorded: HashMap::new(),
         };
         if let Err(err) = app.restore() {
             app.engine.shutdown()?;
@@ -145,6 +218,80 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         self.shell()
             .active_tab()
             .expect("shell always has an active tab")
+    }
+
+    /// Toggle a bookmark for the active tab. Returns whether the page is now bookmarked;
+    /// non-web pages are a no-op returning `Ok(false)`.
+    pub fn toggle_bookmark(&mut self) -> Result<bool> {
+        let url = self.active().url.clone();
+        let title = self.active().title.clone();
+        if !is_web_url(&url) {
+            return Ok(false);
+        }
+        let Some(store) = self.bookmarks.as_mut() else {
+            return Ok(false);
+        };
+        let existing = store
+            .find(&url)
+            .into_iter()
+            .find(|bookmark| bookmark.url == url)
+            .map(|bookmark| bookmark.id);
+        match existing {
+            Some(id) => {
+                store.remove(id)?;
+                Ok(false)
+            }
+            None => {
+                store.add(&url, &title, "")?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether the active tab's URL is currently bookmarked.
+    pub fn is_bookmarked(&self) -> bool {
+        let url = self.active().url.as_str();
+        self.bookmarks
+            .as_ref()
+            .is_some_and(|store| store.find(url).iter().any(|bookmark| bookmark.url == url))
+    }
+
+    /// Ranked omnibox suggestions for `query`, capped at [`MAX_SUGGESTIONS`]. Missing stores
+    /// simply contribute nothing.
+    pub fn suggestions(&self, query: &str) -> Vec<Suggestion> {
+        let bookmarks: Vec<Bookmark> = self
+            .bookmarks
+            .as_ref()
+            .map(|store| {
+                store
+                    .find("")
+                    .into_iter()
+                    .take(crate::suggest::MAX_SCAN_ITEMS)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let visits: Vec<Visit> = self
+            .history
+            .as_ref()
+            .map(|store| {
+                store
+                    .list_recent(crate::suggest::MAX_SCAN_ITEMS)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        suggest(query, &bookmarks, &visits, MAX_SUGGESTIONS)
+    }
+
+    /// Current settings, or factory defaults when the store could not be opened. Settings are
+    /// exposed only; nothing here acts on them.
+    pub fn settings(&self) -> Settings {
+        self.settings_store
+            .as_ref()
+            .map(|store| store.get().clone())
+            .unwrap_or_default()
     }
 
     fn address(&mut self, input: &str) -> Result<String> {
@@ -384,6 +531,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let mut persist = false;
         let mut state_removed = false;
         let mut errors = Vec::new();
+        // (tab, url, title) for each committed address, recorded after the event loop so the
+        // history store is not borrowed while the tab shell is.
+        let mut visits: Vec<(u64, String, String)> = Vec::new();
 
         // Preserve completion-before-close order. Collect errors so a bad
         // download cannot suppress a later close or state reconciliation.
@@ -540,13 +690,31 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                     if address == BLANK {
                         tab.awaiting_safe_reset = false;
                     }
-                    if address != BLANK
-                        && let Session::Human(rt) = &self.session
-                        && let Err(err) = rt.browsing_state().record_visit(&address, "")
-                    {
-                        errors.push(format!("tab {id}: could not record visit: {err}"));
-                    }
+                    visits.push((id, address.clone(), tab.title.clone()));
                     persist = true;
+                }
+            }
+        }
+
+        // Record one history visit per (tab, url) commit. Title-only updates and repeat
+        // addresses for the same tab are skipped, and recording failures never fail poll.
+        let open_ids: Vec<u64> = self.shell().tabs().iter().map(|tab| tab.id).collect();
+        self.recorded.retain(|id, _| open_ids.contains(id));
+        if let Some(history) = self.history.as_mut() {
+            let now = unix_now();
+            for (id, url, title) in visits {
+                if !is_web_url(&url) || self.recorded.get(&id) == Some(&url) {
+                    continue;
+                }
+                match history.record_visit(&url, &title, now) {
+                    Ok(()) => {
+                        self.recorded.insert(id, url);
+                    }
+                    Err(err) => {
+                        // History is best-effort: a failed write must never fail the poll or
+                        // drop the remaining visits.
+                        eprintln!("tab {id}: could not record visit: {err}");
+                    }
                 }
             }
         }
@@ -1078,6 +1246,309 @@ mod tests {
                 .all(|tab| tab.id != second && tab.id != third)
         );
         assert!(app.shell().tabs().iter().any(|tab| tab.id == first));
+        app.shutdown().unwrap();
+    }
+
+    fn human(root: &std::path::Path) -> Controller<ScriptedEngine> {
+        Controller::boot(root, ProfileKind::Human, false, ScriptedEngine::default()).unwrap()
+    }
+
+    fn visit_count(app: &Controller<ScriptedEngine>, url: &str) -> u64 {
+        app.history
+            .as_ref()
+            .unwrap()
+            .list_recent(100)
+            .into_iter()
+            .find(|visit| visit.url == url)
+            .map(|visit| visit.visit_count)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn history_records_web_visit_on_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        assert_eq!(app.history.as_ref().unwrap().len(), 1);
+        assert_eq!(visit_count(&app, "https://example.com/a"), 1);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_dedupes_repeat_commit_same_url() {
+        // Mutation proof: dropping the per-tab dedupe makes visit_count 2.
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/a").unwrap();
+        app.engine
+            .events
+            .push_back((id, Event::Address("https://example.com/a".into())));
+        app.poll().unwrap();
+        assert_eq!(app.history.as_ref().unwrap().len(), 1);
+        assert_eq!(visit_count(&app, "https://example.com/a"), 1);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_dedupes_title_only_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/a").unwrap();
+        app.engine
+            .events
+            .push_back((id, Event::Title("A page".into())));
+        app.poll().unwrap();
+        assert_eq!(visit_count(&app, "https://example.com/a"), 1);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_records_new_url_in_same_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        app.navigate("https://example.com/b").unwrap();
+        assert_eq!(app.history.as_ref().unwrap().len(), 2);
+        assert_eq!(visit_count(&app, "https://example.com/a"), 1);
+        assert_eq!(visit_count(&app, "https://example.com/b"), 1);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_skips_blank_and_about_pages() {
+        // Mutation proof: removing the web-URL gate records `about:blank`.
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.active().id;
+        app.engine
+            .events
+            .push_back((id, Event::Address(BLANK.into())));
+        app.open_tab(BLANK).unwrap();
+        assert!(app.history.as_ref().unwrap().is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_counts_one_visit_per_tab_for_the_same_url() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        app.open_tab("https://example.com/a").unwrap();
+        assert_eq!(visit_count(&app, "https://example.com/a"), 2);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn history_skips_suspended_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app
+            .session
+            .shell_mut()
+            .open_tab("https://example.com/a", "Suspended");
+        app.session.shell_mut().tab_mut(id).unwrap().is_suspended = true;
+        app.engine
+            .events
+            .push_back((id, Event::Address("https://example.com/a".into())));
+        app.poll().unwrap();
+        assert!(app.history.as_ref().unwrap().is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn human_history_survives_reboot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        let history = app.history.as_ref().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.list_recent(10)[0].url, "https://example.com/a");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn ephemeral_profile_writes_no_stores_to_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Ephemeral,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        assert!(app.history.as_ref().unwrap().path().is_none());
+        assert!(app.bookmarks.is_none());
+        assert!(app.settings_store.as_ref().unwrap().is_ephemeral());
+        app.open_tab("https://example.com/a").unwrap();
+        // Ephemeral history is memory-only and deliberately records nothing.
+        assert!(app.history.as_ref().unwrap().is_empty());
+        assert_eq!(visit_count(&app, "https://example.com/a"), 0);
+        for name in ["history.json", "bookmarks.json", "settings.json"] {
+            assert!(!app.engine.storage.join(name).exists(), "{name} written");
+        }
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn open_stores_tolerates_unreadable_profile_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let (history, bookmarks, settings) = open_stores(ProfileKind::Human, &file);
+        assert!(history.is_none());
+        assert!(bookmarks.is_none());
+        assert!(settings.is_none());
+    }
+
+    #[test]
+    fn ephemeral_open_stores_are_memory_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, bookmarks, settings) = open_stores(ProfileKind::Ephemeral, root.path());
+        assert!(history.unwrap().path().is_none());
+        assert!(bookmarks.is_none());
+        assert!(settings.unwrap().is_ephemeral());
+    }
+
+    #[test]
+    fn toggle_bookmark_adds_then_removes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        assert!(!app.is_bookmarked());
+        assert!(app.toggle_bookmark().unwrap());
+        assert!(app.is_bookmarked());
+        assert_eq!(app.bookmarks.as_ref().unwrap().len(), 1);
+        assert!(!app.toggle_bookmark().unwrap());
+        assert!(!app.is_bookmarked());
+        assert!(app.bookmarks.as_ref().unwrap().is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn toggle_bookmark_ignores_non_web_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        assert_eq!(app.active().url, BLANK);
+        assert!(!app.toggle_bookmark().unwrap());
+        assert!(app.bookmarks.as_ref().unwrap().is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn toggle_bookmark_without_store_is_a_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Ephemeral,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        app.open_tab("https://example.com/a").unwrap();
+        assert!(!app.toggle_bookmark().unwrap());
+        assert!(!app.is_bookmarked());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn bookmarks_survive_reboot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/a").unwrap();
+        assert!(app.toggle_bookmark().unwrap());
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        assert_eq!(app.bookmarks.as_ref().unwrap().len(), 1);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn suggestions_include_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/rust").unwrap();
+        app.engine
+            .events
+            .push_back((id, Event::Title("Rust docs".into())));
+        app.poll().unwrap();
+        let suggestions = app.suggestions("rust");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].url, "https://example.com/rust");
+        assert_eq!(suggestions[0].kind, crate::suggest::SuggestionKind::History);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn suggestions_prefer_bookmarks_over_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/rust").unwrap();
+        assert!(app.toggle_bookmark().unwrap());
+        let suggestions = app.suggestions("rust");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(
+            suggestions[0].kind,
+            crate::suggest::SuggestionKind::Bookmark
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn suggestions_are_capped() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        {
+            let store = app.bookmarks.as_mut().unwrap();
+            for index in 0..(MAX_SUGGESTIONS + 4) {
+                store
+                    .add(&format!("https://example.com/{index}"), "Example", "")
+                    .unwrap();
+            }
+        }
+        assert_eq!(app.suggestions("example").len(), MAX_SUGGESTIONS);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn suggestions_are_empty_without_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Ephemeral,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        app.open_tab("https://example.com/rust").unwrap();
+        assert!(app.suggestions("rust").is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn settings_default_for_a_fresh_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let app = human(root.path());
+        assert_eq!(app.settings(), Settings::default());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn settings_survive_reboot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.settings_store
+            .as_mut()
+            .unwrap()
+            .update(|settings| settings.homepage = "https://example.com/home".into())
+            .unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        assert_eq!(app.settings().homepage, "https://example.com/home");
         app.shutdown().unwrap();
     }
 }

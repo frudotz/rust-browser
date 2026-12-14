@@ -392,6 +392,10 @@ pub(crate) mod native {
                 path
             };
             let temp = CString::new(staging.as_os_str().as_encoded_bytes())?;
+            #[cfg(feature = "download-survival")]
+            if self.smoke {
+                println!("RB_STAGING {}", staging.display());
+            }
             STAGING.set(Some(staging));
             let (port, user, pass) = launch
                 .bound_proxy()

@@ -16,7 +16,11 @@ pub fn build_bridge() {
     let lib_a = out_dir.join("libchrome_style_bridge.a");
 
     let compile = |src: &str, out: &PathBuf, extra: &[&str]| {
-        let st = Command::new("clang++")
+        let mut compiler = Command::new("clang++");
+        if std::env::var_os("CARGO_FEATURE_DOWNLOAD_SURVIVAL").is_some() {
+            compiler.arg("-DRB_DOWNLOAD_SURVIVAL");
+        }
+        let st = compiler
             .args([
                 "-I",
                 cef_dir.to_str().unwrap(),

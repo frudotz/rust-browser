@@ -2,6 +2,7 @@
 //! external authorization policy, and authenticated capability-scoped IPC.
 
 pub mod crypto;
+pub mod engine_router;
 pub mod ipc;
 pub mod net_policy;
 pub mod policy;

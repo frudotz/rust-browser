@@ -913,6 +913,7 @@ mod tests {
     /// Mutation proof #2: flipping `allow_blitz` to `true` (policy) must fail a
     /// test, and Tier 1 must stay unavailable.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // constants are the subject under test
     fn engine_route_constants_keep_blitz_disabled() {
         assert!(!ENGINE_ROUTE_POLICY.allow_blitz);
         assert!(!ENGINE_ROUTE_AVAILABILITY.tier1);

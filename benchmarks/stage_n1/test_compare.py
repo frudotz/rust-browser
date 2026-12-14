@@ -200,6 +200,120 @@ class IneligibleTests(unittest.TestCase):
         self.assertIn("measurement window mismatch or unknown", reasons)
 
 
+class TreatmentTests(unittest.TestCase):
+    def test_declared_adblock_treatment_pair_is_eligible(self):
+        report = compare.evaluate(
+            parsed(
+                sample("baseline", treatment="adblock", adblock=False, value_bytes=1000.0),
+                sample("candidate", treatment="adblock", adblock=True, value_bytes=500.0),
+            )
+        )
+        self.assertEqual(report["totals"]["eligible_pairs"], 1)
+        self.assertEqual(report["totals"]["ineligible_pairs"], 0)
+        self.assertEqual(report["median_paired_saving_pct"], 50.0)
+
+    def test_equal_adblock_stays_eligible_without_treatment(self):
+        report = compare.evaluate(
+            parsed(
+                sample("baseline", adblock=True, value_bytes=1000.0),
+                sample("candidate", adblock=True, value_bytes=500.0),
+            )
+        )
+        self.assertEqual(report["totals"]["eligible_pairs"], 1)
+
+    def test_equal_adblock_stays_eligible_with_treatment(self):
+        report = compare.evaluate(
+            parsed(
+                sample("baseline", treatment="adblock", adblock=False, value_bytes=1000.0),
+                sample("candidate", treatment="adblock", adblock=False, value_bytes=500.0),
+            )
+        )
+        self.assertEqual(report["totals"]["eligible_pairs"], 1)
+
+    def assert_pair_ineligible(self, baseline, candidate):
+        report = compare.evaluate(parsed(baseline, candidate))
+        self.assertEqual(report["totals"]["eligible_pairs"], 0)
+        self.assertEqual(report["totals"]["ineligible_pairs"], 1)
+        return report["ineligible"][0]["reasons"]
+
+    def assert_adblock_ineligible(self, baseline, candidate):
+        reasons = self.assert_pair_ineligible(baseline, candidate)
+        self.assertIn("adblock mismatch", reasons)
+        return reasons
+
+    def test_missing_treatment_on_both_sides_stays_ineligible(self):
+        self.assert_adblock_ineligible(
+            sample("baseline", adblock=False), sample("candidate", adblock=True)
+        )
+
+    def test_treatment_on_baseline_only_stays_ineligible(self):
+        self.assert_adblock_ineligible(
+            sample("baseline", treatment="adblock", adblock=False),
+            sample("candidate", adblock=True),
+        )
+
+    def test_treatment_on_candidate_only_stays_ineligible(self):
+        self.assert_adblock_ineligible(
+            sample("baseline", adblock=False),
+            sample("candidate", treatment="adblock", adblock=True),
+        )
+
+    def test_unknown_treatment_on_either_side_is_rejected(self):
+        with self.assertRaises(compare.InputError):
+            parsed(
+                sample("baseline", treatment="adblock", adblock=False),
+                sample("candidate", treatment="other-treatment", adblock=True),
+            )
+
+    def test_reversed_adblock_roles_stay_ineligible(self):
+        self.assert_adblock_ineligible(
+            sample("baseline", treatment="adblock", adblock=True),
+            sample("candidate", treatment="adblock", adblock=False),
+        )
+
+    def test_declared_treatment_still_requires_matching_extensions(self):
+        reasons = self.assert_pair_ineligible(
+            sample("baseline", treatment="adblock", adblock=False, extensions=[]),
+            sample("candidate", treatment="adblock", adblock=True, extensions=["ublock"]),
+        )
+        self.assertIn("extensions mismatch", reasons)
+        self.assertNotIn("adblock mismatch", reasons)
+
+    def test_declared_treatment_still_requires_matching_security(self):
+        reasons = self.assert_pair_ineligible(
+            sample("baseline", treatment="adblock", adblock=False, security="secure-a"),
+            sample("candidate", treatment="adblock", adblock=True, security="secure-b"),
+        )
+        self.assertIn("security mismatch", reasons)
+        self.assertNotIn("adblock mismatch", reasons)
+
+    def test_declared_treatment_does_not_relax_other_controls(self):
+        reasons = self.assert_pair_ineligible(
+            sample("baseline", treatment="adblock", adblock=False),
+            sample(
+                "candidate",
+                treatment="adblock",
+                adblock=True,
+                functional_equivalence=False,
+            ),
+        )
+        self.assertIn("functional equivalence not confirmed on both sides", reasons)
+        self.assertNotIn("adblock mismatch", reasons)
+
+    def test_unknown_treatment_value_is_rejected(self):
+        with self.assertRaises(compare.InputError):
+            compare.parse_sample(sample("baseline", treatment="modules"), 1)
+
+    def test_non_string_treatment_is_rejected(self):
+        with self.assertRaises(compare.InputError):
+            compare.parse_sample(sample("baseline", treatment=True), 1)
+        with self.assertRaises(compare.InputError):
+            compare.parse_sample(sample("baseline", treatment="unknown"), 1)
+
+    def test_absent_treatment_is_normalized_to_none(self):
+        self.assertIsNone(compare.parse_sample(sample("baseline"), 1)["treatment"])
+
+
 class StructuralTests(unittest.TestCase):
     def test_invalid_number_is_rejected(self):
         with self.assertRaises(compare.InputError):

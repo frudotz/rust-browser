@@ -13,7 +13,9 @@ Conservative rules:
 * unpaired samples never contribute to savings;
 * state loss (lost tab state, counted by the producer) on either side makes the pair ineligible for
   equivalent-functionality savings; it is also reported separately and never
-  used to adjust a saving.
+  used to adjust a saving;
+* ``adblock`` is a control and must match, except for the one explicit
+  treatment pairing described below.
 
 No benchmark is executed. No network, profile or system setting is touched.
 """
@@ -31,6 +33,7 @@ from pathlib import Path
 TAB_LADDER = (1, 5, 10, 20, 50, 100)
 THRESHOLDS = (40, 50, 56, 70)
 ROLES = ("baseline", "candidate")
+TREATMENTS = ("adblock",)
 UNKNOWN_TEXT = {"", "unknown", "n/a", "na", "none", "null", "?"}
 
 
@@ -116,6 +119,16 @@ def parse_sample(raw, index):
     if not isinstance(adblock, bool):
         issues.append("adblock missing or not boolean")
 
+    treatment = raw.get("treatment")
+    if treatment is not None:
+        if not isinstance(treatment, str) or not known(treatment):
+            raise InputError("{}: treatment must be a known string when present".format(sid))
+        treatment = treatment.strip()
+        if treatment not in TREATMENTS:
+            raise InputError(
+                "{}: treatment must be one of {} or absent".format(sid, TREATMENTS)
+            )
+
     extensions = []
     if not isinstance(raw.get("extensions"), list):
         issues.append("extensions missing or not a list")
@@ -159,6 +172,7 @@ def parse_sample(raw, index):
         "websites": websites,
         "tabs": tabs if isinstance(tabs, int) and not isinstance(tabs, bool) else None,
         "adblock": adblock if isinstance(adblock, bool) else None,
+        "treatment": treatment if isinstance(treatment, str) and known(treatment) else None,
         "extensions": extensions,
         "security": security if isinstance(security, str) else None,
         "measurement_basis": measurement_basis if isinstance(measurement_basis, str) else None,
@@ -228,16 +242,37 @@ def _same_identity(a, b):
     return None
 
 
+def _adblock_is_declared_treatment(a, b):
+    """True only for the explicit pairing where adblock IS the treatment.
+
+    ``adblock`` is normally a control that must match. The single exception is a
+    pair where both samples declare ``treatment == "adblock"``, the baseline has
+    ``adblock`` false and the candidate has ``adblock`` true. Anything else
+    (missing or one-sided declaration, differing values, reversed roles, equal
+    adblock) keeps the mismatch check and the normal eligibility rules.
+    """
+    return (
+        a["treatment"] == "adblock"
+        and b["treatment"] == "adblock"
+        and a["role"] == "baseline"
+        and b["role"] == "candidate"
+        and a["adblock"] is False
+        and b["adblock"] is True
+    )
+
+
 def _pair_reasons(a, b):
     reasons = []
     reasons.extend(a["issues"])
     reasons.extend(b["issues"])
 
+    adblock_mismatch = a["adblock"] != b["adblock"] and not _adblock_is_declared_treatment(a, b)
+
     checks = (
         ("scenario mismatch", a["scenario"] != b["scenario"]),
         ("websites mismatch", sorted(a["websites"]) != sorted(b["websites"])),
         ("tab count mismatch", a["tabs"] != b["tabs"]),
-        ("adblock mismatch", a["adblock"] != b["adblock"]),
+        ("adblock mismatch", adblock_mismatch),
         ("extensions mismatch", sorted(a["extensions"]) != sorted(b["extensions"])),
         ("security mismatch", a["security"] != b["security"]),
         ("measurement basis mismatch", a["measurement_basis"] != b["measurement_basis"]),

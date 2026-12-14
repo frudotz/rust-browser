@@ -18,10 +18,44 @@ blockers, provider routing and the next ready backlog.
 
 ## 2. Active Stage
 
-**Stage N2.3** — safe discard/freeze mechanism research and measurement design.
+**N3 follow-ups and honest re-baselining of the RAM goal.**
 
 ## 3. Latest Checkpoint & Base Commit
 
+- **C29** — `develop@a703e831` includes the N2.3–N2.6 safety research and the N3
+  synthetic content-blocking measurement chain (#33–#43).
+- **N2.3 (#33)** — research doc
+  `docs/research/n2-safe-discard-freeze.md`.
+- **N2.4 (#34)** — feature-gated, test-only download-survival fixture (CEF
+  158.0.7 macOS): a download started in a tab does **not** survive closing that
+  tab (0/10 closed during transfer, 0/10 closed at start); closing a sibling tab
+  keeps it (10/10).
+- **N2.5 (#35)** — the native discard veto is **RETAINED**: a zero-downloads gate
+  at the final close decision could not be shown race-free (Chrome-style
+  `CanClose` cannot atomically exclude pending download starts; `OnBeforeClose`
+  is irreversible).
+- **N2.6 (#36)** — ADR-0009 (**PROPOSED**): download ownership for tab discard;
+  the veto relaxes only once a race-free mechanism exists.
+- **N3.1 (#37)** — research doc
+  `docs/research/n3-native-content-blocking.md`.
+- **N3.2a (#38)** — synthetic fixture server plus frozen URL list.
+  **N3.2b-1 (#39)** — `adapt_n3.py` adapter; **N3.2b-2 (#41)** — `run_ab.py`
+  orchestrator; **N3.2c (#42)** — `treatment: adblock` rule in `compare.py`.
+- **N3.3 (#40)** — `rb-net-proxy` example `n3_proxy`, independently
+  security-reviewed and approved.
+- **N3 results (#43)** — 5 reps x tabs 1/5/10/20/50/100 on Chrome 158.0.8127.108:
+  30/30 pairs eligible, 0 state loss. Median paired footprint difference
+  **+1.218%** (per tab count 0.42%–1.40%); 0/30 pairs reach 40/50/56/70%. Bytes
+  fell ~88% by construction of the fixture. This is a **synthetic mechanism
+  check only**, not a real-world claim. The owner's daily Chrome was open
+  (uncontrolled noise).
+- **Measured mechanisms so far** — Chrome built-in memory saver ~0% (−0.148%),
+  freeze ~0% (−0.563%), native discard disabled for download safety, synthetic
+  blocking ~1%. The 50% daily RAM goal is **NOT** validated and no measured path
+  to it exists yet; it stays a research target.
+- **Next** — N3.4 real-page recorded replay (fidelity unknown) and N3.5 CEF
+  resource-request-handler feasibility in our fork, plus an upstream CEF request
+  for atomic discard / context-level download callbacks.
 - **C28** — `develop@b0ebfc26` includes N1.3 (#27), provider policy docs (#28),
   the N2.1 tab governor core (#29), the M2.2 GPUI tab strip (#30) and N2.2
   desktop wiring (#31).
@@ -96,6 +130,17 @@ blockers, provider routing and the next ready backlog.
 | #29 | `48ff8e8e` | N2.1 | `rb-tab-governor` deterministic tab lifecycle policy core |
 | #30 | `37e46367` | M2.2 | GPUI tab strip with keyboard shortcuts |
 | #31 | `b0ebfc26` | N2.2 | Tab governor wired into desktop app (observe-only; native discard vetoed) |
+| #33 | `92cc46e1` | N2.3 | Research doc: safe discard/freeze mechanisms for CEF 158 |
+| #34 | `5f7c6a99` | N2.4 | Download-survival fixture (feature-gated, test-only) |
+| #35 | `7cce04f2` | N2.5 | Native discard veto retained; no race-free zero-downloads gate |
+| #36 | `2cee9f45` | N2.6 | ADR-0009 (proposed): download ownership for tab discard |
+| #37 | `1225b29e` | N3.1 | Research doc: native content-blocking feasibility |
+| #38 | `32fd4352` | N3.2a | Synthetic fixture server and frozen URL list |
+| #39 | `2518070a` | N3.2b-1 | `adapt_n3.py` blocking adapter |
+| #40 | `1a923a8c` | N3.3 | `rb-net-proxy` example `n3_proxy` (security-reviewed, approved) |
+| #41 | `74e8b9be` | N3.2b-2 | `run_ab.py` synthetic A/B orchestrator |
+| #42 | `086574c7` | N3.2c | `treatment: adblock` rule in `compare.py` |
+| #43 | `a703e831` | N3 | First N3 synthetic content-blocking results |
 
 ## 5. Active Tasks & GitHub Issues
 
@@ -105,10 +150,21 @@ blockers, provider routing and the next ready backlog.
 | DONE | M2.1 | GPUI address editing (#22) | EVREN + Codex |
 | DONE | N1.1 | Paired benchmark comparison (#23) | EVREN + Codex + Claude |
 | DONE | N1.2 | Tab-level state loss (#25) | Claude + EVREN review |
-| DONE | M2.2 | GPUI tab strip (#30) | EVREN + Codex |
+| DONE | M2.2 | GPUI tab strip (#30) | EVREN (orchestrator ran the native smoke) |
 | DONE | N2.1 | Tab lifecycle governor core (#29) | EVREN + Codex |
 | DONE | N2.2 | Desktop governor wiring; native discard vetoed (#31) | EVREN + Codex |
-| READY | N2.3 | Safe discard/freeze mechanism research and measurement design | — |
+| DONE | N2.3 | Safe discard/freeze mechanism research (#33) | — |
+| DONE | N2.4 | Download-survival fixture (#34) | — |
+| DONE | N2.5 | Native discard veto retained (#35) | — |
+| DONE | N2.6 | ADR-0009 download ownership, proposed (#36) | — |
+| DONE | N3.1 | Native content-blocking feasibility research (#37) | — |
+| DONE | N3.2 | Synthetic fixture server, adapter, orchestrator, comparison rule (#38, #39, #41, #42) | — |
+| DONE | N3.3 | `n3_proxy` example, security-reviewed (#40) | — |
+| DONE | N3 | First synthetic results, no real-world claim (#43) | — |
+| READY | N3.4 | Real-page recorded replay (fidelity unknown) | — |
+| READY | N3.5 | CEF resource-request-handler feasibility in our fork | — |
+| READY | N3 follow-up | Upstream CEF request for atomic discard / context-level download callbacks | — |
+| READY | N3 nits | Example port-comparison mutation test; wildcard listener bind test; DNS-before-filter ordering test; stats-file overwrite guard | — |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
 
 ---
@@ -167,13 +223,18 @@ This checkpoint did not measure CRI or token efficiency.
 
 EVREN-first. Codex takes complex Rust/FFI/IPC and mandatory security reviews while quota allows; automatic fallback to EVREN when its limit is hit (see knowledge/13 - Resource Usage/Providers.md). Claude coordinates only.
 
+Current observations: EVREN glm-5.3 timed out repeatedly on multi-file tasks; deepseek-v4.1-flash is reliable on small tasks; Codex is used for CEF/SSRF-sensitive work with independent review.
+
 ---
 
 ## 9. Next Ready Backlog (Stage M+ — Auto-prioritized)
 
 | Status | Item |
 | --- | --- |
-| `READY` | N2.3: safe discard/freeze mechanism research and measurement design |
+| `READY` | N3.4: real-page recorded replay (fidelity unknown) |
+| `READY` | N3.5: CEF resource-request-handler feasibility in our fork |
+| `READY` | Upstream CEF request for atomic discard / context-level download callbacks |
+| `READY` | N3 nits: example port-comparison mutation test, wildcard listener bind test, DNS-before-filter ordering test, stats-file overwrite guard |
 | `READY` | End-to-end GPUI desktop UX polish & extension store quarantine flow |
 | `BACKLOG` | Download-state handoff or alternative so discard can be enabled |
 | `BACKLOG` | Adaptive engine memory/RAM benchmark harness (50% daily / 70% research target validation) |

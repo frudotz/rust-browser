@@ -404,6 +404,13 @@ extern "C" int rb_start(int argc, char** argv, const char* cache, const char* te
   return 1;
 }
 
+extern "C" int rb_pending_download(uint64_t id) {
+  auto it = tabs.find(id);
+  return it == tabs.end() || it->second.pending_close_for_download ||
+      std::any_of(active_downloads.begin(), active_downloads.end(),
+                  [id](const auto& entry) { return entry.second.tab == id; });
+}
+
 extern "C" int rb_command(uint64_t id, int op, const char* url) {
   if (stopped || (terminating && op != 3)) return 0;
   if (op == 0) {
@@ -462,6 +469,11 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
       for (auto& [key,other] : tabs)
         if (key != id && other.window) other.window->hide(other.window);
       t.window->show(t.window);
+      break;
+    case 8:
+      // Discard must never take the user-close download cancellation path.
+      if (rb_pending_download(id) || !t.window) return 0;
+      t.window->close(t.window);
       break;
     case 3: {
       if (defer_download_close(id)) break;

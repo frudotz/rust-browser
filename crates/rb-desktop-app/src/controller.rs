@@ -2,6 +2,7 @@ use crate::Result;
 use crate::cef_host::{BrowserEngineAdapter, Command, Event};
 use crate::downloads::DownloadManager;
 use crate::ephemeral::EphemeralSessionDir;
+use crate::lifecycle::{Lifecycle, Pressure, SystemPressure};
 use crate::ui_state::{BLANK, ExtensionRow, normalize_address};
 use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_desktop::launch::{
@@ -13,6 +14,8 @@ use rb_extensions::registry::{ExtensionRegistry, InstallState};
 use rb_net_proxy::{LocalEnforcementProxy, ProxyConfig, filter::ContentFilter};
 use rb_storage::session::{MAX_SESSION_TABS, MAX_TAB_TITLE_BYTES, RecoveryMode};
 use rb_storage::vault::ProfileKeyFileProvider;
+use rb_tab_governor::{Action, MemoryPressure, Tab, background_discard};
+use std::time::Instant;
 use std::{io::Read, path::Path, sync::Arc};
 
 enum Session {
@@ -42,6 +45,7 @@ impl Session {
 /// Owns the engine until shutdown, keeping its launch lease or ephemeral proxy alive.
 pub struct Controller<E: BrowserEngineAdapter> {
     engine: E,
+    lifecycle: Lifecycle,
     session: Session,
     pub notice: Option<String>,
     pub downloads: DownloadManager,
@@ -98,6 +102,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let mut app = Self {
             session,
             engine,
+            lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
             downloads: DownloadManager::default(),
         };
@@ -182,11 +187,15 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         } else {
             self.engine.send(id, Command::Focus)?;
         }
+        self.lifecycle.discarded.remove(&id);
         self.session.shell_mut().activate_tab(id);
         self.poll()?;
         Ok(())
     }
     fn focus_active(&mut self) -> Result<()> {
+        if self.is_discarded(self.active().id) {
+            return self.activate(self.active().id);
+        }
         if !self.active().is_suspended {
             self.engine.send(self.active().id, Command::Focus)?;
         }
@@ -202,12 +211,16 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if tab.is_suspended {
             return self.remove(id);
         }
+        if self.lifecycle.closing == Some(id) {
+            self.lifecycle.closing = None;
+        }
         // A page may cancel a native close. Keep it until CEF acknowledges closure.
         self.engine.send(id, Command::Close)?;
         self.poll()?;
         Ok(())
     }
     fn remove(&mut self, id: u64) -> Result<()> {
+        self.lifecycle.forget(id);
         self.session.shell_mut().close_tab(id);
         if self.shell().tabs().is_empty() {
             if let Err(err) = self.open_tab(BLANK) {
@@ -263,6 +276,88 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         Ok(())
     }
 
+    pub fn is_discarded(&self, id: u64) -> bool {
+        self.lifecycle.discarded.contains(&id)
+    }
+
+    fn observe(&mut self, now: Instant, source: &impl Pressure) -> Result<()> {
+        self.lifecycle.focus(self.active().id, now);
+        let Some(level) = self.lifecycle.sample(now, source) else {
+            return Ok(());
+        };
+        let confirmation = match &self.session {
+            Session::Human(rt) => rt
+                .extensions()
+                .entries()
+                .values()
+                .any(|e| matches!(e.state, InstallState::QuarantinedPendingHumanApproval(_))),
+            Session::Ephemeral { .. } => false,
+        };
+        let agent = self.launch().plan.profile_kind == ProfileKind::Agent;
+        let active = self.active().id;
+        for tab in self.shell().tabs().to_vec() {
+            let snapshot = self.lifecycle.snapshot(
+                &tab,
+                active,
+                now,
+                self.engine.pending_download(tab.id),
+                confirmation,
+                agent,
+            );
+            self.apply_discard(snapshot, level)?;
+        }
+        Ok(())
+    }
+
+    fn apply_discard(&mut self, snapshot: Tab, level: MemoryPressure) -> Result<()> {
+        if !self.lifecycle.enabled || self.lifecycle.closing.is_some() {
+            return Ok(());
+        }
+        let Some(hint) = background_discard(&snapshot, level) else {
+            return Ok(());
+        };
+        let id = hint.id;
+        if hint.action != Action::Discard
+            || self.active().id == id
+            || self.engine.pending_download(id)
+        {
+            return Ok(());
+        }
+        let Some(tab) = self.shell().tabs().iter().find(|tab| tab.id == id) else {
+            return Ok(());
+        };
+        if tab.is_suspended
+            || tab.is_pinned
+            || tab.is_loading
+            || tab.awaiting_safe_reset
+            || tab.is_dirty_protected
+            || tab.can_go_back
+            || tab.can_go_forward
+            || normalize_address(&tab.url).is_err()
+        {
+            return Ok(());
+        }
+        self.engine.send(id, Command::Discard)?;
+        self.lifecycle.closing = Some(id);
+        Ok(())
+    }
+
+    // Only CEF acknowledgement (or an authoritative overflow reconciliation)
+    // turns a requested discard into a suspended shell entry.
+    fn browser_closed(&mut self, id: u64) -> bool {
+        if self.lifecycle.closing == Some(id) {
+            self.lifecycle.closing = None;
+            if let Some(tab) = self.session.shell_mut().tab_mut(id) {
+                tab.is_suspended = true;
+                tab.is_loading = false;
+                self.lifecycle.discarded.insert(id);
+            }
+            return false;
+        }
+        self.lifecycle.forget(id);
+        self.session.shell_mut().close_tab(id)
+    }
+
     pub fn poll(&mut self) -> Result<bool> {
         let events = self.engine.drain();
         let changed = !events.is_empty();
@@ -276,7 +371,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         for (id, event) in events {
             match event {
                 Event::Closed => {
-                    if self.session.shell_mut().close_tab(id) {
+                    if self.browser_closed(id) {
                         state_removed = true;
                         persist = true;
                     }
@@ -308,7 +403,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                             .map(|tab| tab.id)
                             .collect();
                         for stale_id in stale {
-                            state_removed |= self.session.shell_mut().close_tab(stale_id);
+                            state_removed |= self.browser_closed(stale_id);
                             persist = true;
                         }
                         let awaiting_reset: Vec<u64> = self
@@ -453,6 +548,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             self.notice = Some(message.clone());
             return Err(message.into());
         }
+        if changed && self.is_discarded(self.active().id) {
+            self.activate(self.active().id)?;
+        }
+        self.observe(Instant::now(), &SystemPressure)?;
         Ok(changed)
     }
 
@@ -532,9 +631,13 @@ mod tests {
         events: VecDeque<(u64, Event)>,
         open: Vec<u64>,
         fail_navigate: bool,
+        downloading: bool,
     }
 
     impl BrowserEngineAdapter for ScriptedEngine {
+        fn pending_download(&self, _: u64) -> bool {
+            self.downloading
+        }
         fn start(&mut self, _: &PreparedCefLaunch) -> io::Result<()> {
             Ok(())
         }
@@ -553,7 +656,7 @@ mod tests {
                     }
                     self.events.push_back((tab, Event::Address(url.into())));
                 }
-                Command::Close => {
+                Command::Close | Command::Discard => {
                     self.open.retain(|open_tab| *open_tab != tab);
                     self.events.push_back((tab, Event::Closed));
                 }
@@ -573,6 +676,91 @@ mod tests {
         fn shutdown(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn discard_waits_for_close_and_restores_in_original_profile() {
+        for kind in [ProfileKind::Human, ProfileKind::Ephemeral] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app =
+                Controller::boot(root.path(), kind, false, ScriptedEngine::default()).unwrap();
+            let plan = app.launch().plan.clone();
+            let id = app.open_tab("https://example.org/path").unwrap();
+            let tab = app.session.shell_mut().tab_mut(id).unwrap();
+            tab.title = "Keep me".into();
+            tab.is_loading = false;
+            let original = tab.clone();
+            let active = app.open_tab(BLANK).unwrap();
+            let mut snapshot =
+                app.lifecycle
+                    .snapshot(&original, active, Instant::now(), false, false, false);
+            snapshot.idle_seconds = 4000;
+            // Only the test supplies complete observations.
+            snapshot.protections = Default::default();
+            app.lifecycle.enabled = false;
+            app.apply_discard(snapshot, MemoryPressure::Critical)
+                .unwrap();
+            assert!(app.engine.open.contains(&id));
+            app.lifecycle.enabled = true;
+            app.engine.downloading = true;
+            app.apply_discard(snapshot, MemoryPressure::Critical)
+                .unwrap();
+            assert!(app.engine.open.contains(&id));
+            app.engine.downloading = false;
+            app.apply_discard(snapshot, MemoryPressure::Critical)
+                .unwrap();
+            assert!(!app.engine.open.contains(&id));
+            assert!(!app.is_discarded(id));
+            app.poll().unwrap();
+            assert!(app.is_discarded(id));
+            assert_eq!(app.active().id, active);
+            app.activate(id).unwrap();
+            assert!(!app.is_discarded(id));
+            assert!(app.engine.open.contains(&id));
+            assert_eq!(app.active().id, id);
+            assert_eq!(app.active().title, original.title);
+            assert_eq!(app.active().url, original.url);
+            assert_eq!(app.launch().plan, plan);
+            app.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn observation_preserves_pending_review_and_download() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Example","version":"1","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        app.stage_extension("example", src.path()).unwrap();
+        let digest = app.extensions()[0].digest.to_owned();
+        let id = app.active().id;
+        app.open_tab(BLANK).unwrap();
+        app.engine.downloading = true;
+        app.lifecycle = Lifecycle::new(true);
+        struct Critical;
+        impl Pressure for Critical {
+            fn read(&self) -> Option<MemoryPressure> {
+                Some(MemoryPressure::Critical)
+            }
+        }
+        let now = Instant::now();
+        app.observe(now, &Critical).unwrap();
+        app.observe(now + std::time::Duration::from_secs(4000), &Critical)
+            .unwrap();
+        assert!(app.engine.open.contains(&id));
+        assert_eq!(app.extensions()[0].status, "quarantined");
+        assert_eq!(app.extensions()[0].digest, digest);
+        app.shutdown().unwrap();
     }
 
     #[test]

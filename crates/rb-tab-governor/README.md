@@ -47,3 +47,8 @@ Freeze should retain the live document. Discard destroys the renderer document,
 including its JS heap, DOM edits, timers and live connections. Reload may
 return different content. Unsaved input must veto discard. No persistence,
 reload, browser signal collection or isolation enforcement is implemented here.
+
+The separate `background_discard` API supports hosts without freeze. It
+checks the Normal mode discard threshold and all protections directly on
+Background. It leaves the staged planner and transition rules unchanged.
+See the [desktop integration](../rb-desktop-app/README.md) for signal gaps.

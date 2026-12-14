@@ -169,3 +169,21 @@ fn conflicting_ids_fail_closed_even_past_cap() {
         Err(DuplicateId(1))
     );
 }
+
+#[test]
+fn direct_discard_requires_idle_unprotected_background() {
+    for (level, seconds) in LEVELS.into_iter().zip([3600, 1200, 360]) {
+        for state in STATES {
+            let mut t = tab(1, state);
+            t.idle_seconds = seconds - 1;
+            assert!(background_discard(&t, level).is_none());
+            t.idle_seconds += 1;
+            assert_eq!(
+                background_discard(&t, level).map(|h| h.action),
+                (state == State::Background).then_some(Action::Discard)
+            );
+            t.protections.unknown_signal = true;
+            assert!(background_discard(&t, level).is_none());
+        }
+    }
+}

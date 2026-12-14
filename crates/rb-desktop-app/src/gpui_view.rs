@@ -349,7 +349,11 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             } else {
                 rgb(0x9fb4c9)
             })
-            .child(row.label)
+            .child(if app.is_discarded(row.id) {
+                format!("Discarded · {}", row.label)
+            } else {
+                row.label
+            })
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                 this.act(&Action::Select(row.id), cx);
             }));

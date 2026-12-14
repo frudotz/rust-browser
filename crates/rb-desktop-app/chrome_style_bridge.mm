@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <cstdio>
 
@@ -97,15 +98,25 @@ std::string take(cef_string_userfree_t str) {
 // without borrowing a parent URL as the request source. Reject privileged
 // schemes anywhere in the chain and require a web main frame.
 bool opaque_web_frame(cef_frame_t* frame) {
+  constexpr unsigned kMaxFrames = 64;
   auto* current = frame;
-  while (current) {
-    auto url = take(current->get_url(current));
-    bool web = url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
+  for (unsigned depth = 0; current && depth < kMaxFrames; ++depth) {
+    // Inspect only the longest allowed prefix, even for large data URLs.
+    auto* url = current->get_url(current);
+    std::u16string_view prefix;
+    if (url && url->str)
+      prefix = {url->str, std::min<size_t>(url->length, 8)};
+    auto starts = [prefix](std::u16string_view scheme) {
+      return prefix.substr(0, scheme.size()) == scheme;
+    };
+    bool web = starts(u"https://") || starts(u"http://");
+    bool child = web || prefix.empty() || starts(u"about:") ||
+                 starts(u"data:") || starts(u"blob:");
+    if (url) cef_string_userfree_free(url);
     bool main = current->is_main(current);
-    bool child = web || url.empty() || url.rfind("about:", 0) == 0 ||
-                 url.rfind("data:", 0) == 0 || url.rfind("blob:", 0) == 0;
-    auto* parent = !main && child ? current->get_parent(current) : nullptr;
-    if (current != frame) release(current);
+    auto* parent = !main && child && depth + 1 < kMaxFrames
+                       ? current->get_parent(current) : nullptr;
+    if (depth) release(current);  // Only the initial frame is borrowed.
     if (main) return web;
     current = parent;
   }

@@ -34,6 +34,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"""<script src="/rb-ad.js"></script>
                 <iframe sandbox srcdoc="<img src='/rb-ad.png'><img src='/rb-control.png'>"></iframe>
                 <script>
+                const frame = document.createElement("iframe");
+                let html = "<!--" + "x".repeat(1024 * 1024) + "-->";
+                for (let i = 0; i < 8; i++) {
+                    for (const name of ["ad", "control"]) {
+                        html += `<img src="${location.origin}/rb-${name}.png?${i}">`;
+                    }
+                }
+                frame.src = "data:text/html," + encodeURIComponent(html);
+                document.body.append(frame);
                 const socket = new WebSocket("ws://" + location.host + "/rb-ws");
                 const closed = new Promise(resolve => socket.onclose = resolve);
                 window.onload = async () => {
@@ -85,6 +94,11 @@ with tempfile.TemporaryDirectory(prefix="rb-bundle-") as tmp:
                     sys.exit("Unexpected script or control coverage")
                 if "/rb-control.png" not in hits or ("/rb-ad.png" in hits) != (probe == "off"):
                     sys.exit("Unexpected sandboxed image coverage")
+                for i in range(8):
+                    if f"/rb-control.png?{i}" not in hits or (
+                        f"/rb-ad.png?{i}" in hits
+                    ) != (probe == "off"):
+                        sys.exit(f"Unexpected padded data frame coverage at {i}")
                 # CEF currently bypasses this hook for WebSocket handshakes.
                 if "/rb-ws" not in hits:
                     sys.exit("Expected WebSocket handshake in both modes")

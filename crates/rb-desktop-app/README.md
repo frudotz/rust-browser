@@ -54,11 +54,17 @@ independent of the closing browser.
 
 Set `RB_CEF_FILTER_LIST` to a trusted local UTF-8 regular file. The 8 MiB and
 200,000-line limits do not bound engine construction or matching work.
-Invalid or unreadable lists leave filtering disabled. For opaque initiators
+Unreadable, non-regular, empty, whitespace-only, non-UTF-8 or over-limit
+files leave filtering disabled. `ContentFilter::from_rules` ignores parse
+diagnostics, so malformed or unsupported rules may be skipped while other
+rules still apply. Requests fail open when FFI inputs exceed their limits
+in UTF-16 code units (16,384 for the URL, 2,048 for the initiator and 64 for
+the method). For opaque initiators
 in a verified web frame tree, the matcher uses an empty source hostname and
 third-party semantics.
 
 Run `run_macos.py --native-smoke` with `RB_FILTER_SMOKE=off` and then
 `RB_FILTER_SMOKE=on`. The loopback probe checks a script and sandboxed
-iframe images against controls. WebSocket handshakes currently bypass this
+iframe images against controls, including repeated requests from a padded
+`data:` frame. WebSocket handshakes currently bypass this
 hook and should reach the server in both runs.

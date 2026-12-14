@@ -158,7 +158,28 @@ impl Default for ProxyConfig {
     }
 }
 
+// Private to this crate. The N3 example compiles this source as a module
+// with its own crate root. No Cargo feature or runtime setting can replace
+// the production endpoint.
+pub(crate) struct Endpoint;
+
+impl Endpoint {
+    pub(crate) fn bind() -> io::Result<(Self, TcpListener)> {
+        Ok((Self, TcpListener::bind("127.0.0.1:0")?))
+    }
+
+    pub(crate) fn authorized(
+        &self,
+        creds: &ProxyCredentials,
+        header: Option<&str>,
+        _method: &str,
+    ) -> bool {
+        header.is_some_and(|value| creds.verify_header(value))
+    }
+}
+
 struct ProxyRuntime {
+    endpoint: crate::Endpoint,
     cfg: ProxyConfig,
     creds: Arc<ProxyCredentials>,
     filter: ContentFilter,
@@ -488,11 +509,12 @@ pub struct LocalEnforcementProxy {
 impl LocalEnforcementProxy {
     /// Start the local enforcement proxy bound strictly to `127.0.0.1:0`.
     pub fn start(cfg: ProxyConfig, filter: ContentFilter) -> Result<Self, ProxyError> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let (endpoint, listener) = crate::Endpoint::bind()?;
         let addr = listener.local_addr()?;
         let creds = Arc::new(ProxyCredentials::generate()?);
         let stats = Arc::new(ProxyStats::default());
         let runtime = Arc::new(ProxyRuntime {
+            endpoint,
             cfg,
             creds: Arc::clone(&creds),
             filter,
@@ -903,12 +925,11 @@ fn handle_client(stream: TcpStream, rt: &ProxyRuntime) {
     };
 
     // 1. Constant-time Proxy-Authorization check BEFORE ANY DNS or outbound socket work!
-    let Some(proxy_auth) = find_header(&parsed.headers, "proxy-authorization") else {
-        rt.stats.blocked_auth.fetch_add(1, Ordering::Relaxed);
-        let _ = write_proxy_auth_required(&mut writer_stream);
-        return;
-    };
-    if !rt.creds.verify_header(proxy_auth) {
+    if !rt.endpoint.authorized(
+        &rt.creds,
+        find_header(&parsed.headers, "proxy-authorization"),
+        &parsed.method,
+    ) {
         rt.stats.blocked_auth.fetch_add(1, Ordering::Relaxed);
         let _ = write_proxy_auth_required(&mut writer_stream);
         return;
@@ -1044,10 +1065,11 @@ fn enforce_loopback_port_restriction(ip: IpAddr, port: u16, cfg: &ProxyConfig) -
 
 fn resolve_and_pin_url(
     raw_url: &str,
-    cfg: &ProxyConfig,
+    rt: &ProxyRuntime,
     deadline: Instant,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(Url, Vec<SocketAddr>), u16> {
+    let cfg = &rt.cfg;
     if shutdown.load(Ordering::Acquire) {
         return Err(503);
     }
@@ -1060,6 +1082,29 @@ fn resolve_and_pin_url(
         .map_err(|_| 403u16)?;
     let port = url.port_or_known_default().ok_or(403u16)?;
 
+    rt.endpoint.resolve(url, port, cfg, deadline, shutdown)
+}
+
+impl Endpoint {
+    pub(crate) fn resolve(
+        &self,
+        url: Url,
+        port: u16,
+        cfg: &ProxyConfig,
+        deadline: Instant,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(Url, Vec<SocketAddr>), u16> {
+        resolve_standard(url, port, cfg, deadline, shutdown)
+    }
+}
+
+fn resolve_standard(
+    url: Url,
+    port: u16,
+    cfg: &ProxyConfig,
+    deadline: Instant,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(Url, Vec<SocketAddr>), u16> {
     match url.host() {
         Some(Host::Ipv4(v4)) => {
             if !enforce_loopback_port_restriction(IpAddr::V4(v4), port, cfg) {
@@ -1193,7 +1238,7 @@ fn handle_connect(
 
     // 2. NetworkPolicy syntax + DNS + all-IP validation + pinned IP dial!
     let (_url, pinned_addrs) =
-        match resolve_and_pin_url(&synthetic_url, &rt.cfg, deadline, Arc::clone(&rt.shutdown)) {
+        match resolve_and_pin_url(&synthetic_url, rt, deadline, Arc::clone(&rt.shutdown)) {
             Ok(v) => v,
             Err(code) => {
                 if code == 403 {
@@ -1606,21 +1651,17 @@ fn handle_http_forward(
     }
 
     // 3. Resolve DNS ONCE, validate ALL IPs + loopback port policy, and connect to pinned IP!
-    let (url, pinned_addrs) = match resolve_and_pin_url(
-        parsed_url.as_str(),
-        &rt.cfg,
-        deadline,
-        Arc::clone(&rt.shutdown),
-    ) {
-        Ok(v) => v,
-        Err(code) => {
-            if code == 403 {
-                rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+    let (url, pinned_addrs) =
+        match resolve_and_pin_url(parsed_url.as_str(), rt, deadline, Arc::clone(&rt.shutdown)) {
+            Ok(v) => v,
+            Err(code) => {
+                if code == 403 {
+                    rt.stats.blocked_policy.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
+                return;
             }
-            let _ = write_error_response(client_writer, code, "Forbidden", Some("net-policy"));
-            return;
-        }
-    };
+        };
 
     // Read exact declared client request body length (reject truncated EOF!).
     let mut req_body = vec![0u8; body_len];
@@ -1797,13 +1838,8 @@ fn handle_http_forward(
                 let _ = write_error_response(client_writer, 403, "Forbidden", Some("adblock"));
                 return;
             }
-            if resolve_and_pin_url(
-                next_url.as_str(),
-                &rt.cfg,
-                deadline,
-                Arc::clone(&rt.shutdown),
-            )
-            .is_err()
+            if resolve_and_pin_url(next_url.as_str(), rt, deadline, Arc::clone(&rt.shutdown))
+                .is_err()
             {
                 rt.stats.blocked_redirect.fetch_add(1, Ordering::Relaxed);
                 let _ =

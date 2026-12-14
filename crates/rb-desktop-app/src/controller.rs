@@ -2,6 +2,7 @@ use crate::Result;
 use crate::cef_host::{BrowserEngineAdapter, Command, Event};
 use crate::downloads::DownloadManager;
 use crate::ephemeral::EphemeralSessionDir;
+use crate::lifecycle::{Lifecycle, Pressure, SystemPressure};
 use crate::ui_state::{BLANK, ExtensionRow, normalize_address};
 use rb_core::profile::{ProfileKind, ProfileManager};
 use rb_desktop::launch::{
@@ -13,6 +14,8 @@ use rb_extensions::registry::{ExtensionRegistry, InstallState};
 use rb_net_proxy::{LocalEnforcementProxy, ProxyConfig, filter::ContentFilter};
 use rb_storage::session::{MAX_SESSION_TABS, MAX_TAB_TITLE_BYTES, RecoveryMode};
 use rb_storage::vault::ProfileKeyFileProvider;
+use rb_tab_governor::{Action, MemoryPressure, Tab, background_discard};
+use std::time::Instant;
 use std::{io::Read, path::Path, sync::Arc};
 
 enum Session {
@@ -42,6 +45,7 @@ impl Session {
 /// Owns the engine until shutdown, keeping its launch lease or ephemeral proxy alive.
 pub struct Controller<E: BrowserEngineAdapter> {
     engine: E,
+    lifecycle: Lifecycle,
     session: Session,
     pub notice: Option<String>,
     pub downloads: DownloadManager,
@@ -98,6 +102,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let mut app = Self {
             session,
             engine,
+            lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
             downloads: DownloadManager::default(),
         };
@@ -182,11 +187,15 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         } else {
             self.engine.send(id, Command::Focus)?;
         }
+        self.lifecycle.discarded.remove(&id);
         self.session.shell_mut().activate_tab(id);
         self.poll()?;
         Ok(())
     }
     fn focus_active(&mut self) -> Result<()> {
+        if self.is_discarded(self.active().id) {
+            return self.activate(self.active().id);
+        }
         if !self.active().is_suspended {
             self.engine.send(self.active().id, Command::Focus)?;
         }
@@ -202,12 +211,17 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if tab.is_suspended {
             return self.remove(id);
         }
+        if self.lifecycle.discard_outstanding(id) {
+            self.lifecycle.user_close.insert(id);
+            return Ok(());
+        }
         // A page may cancel a native close. Keep it until CEF acknowledges closure.
         self.engine.send(id, Command::Close)?;
         self.poll()?;
         Ok(())
     }
     fn remove(&mut self, id: u64) -> Result<()> {
+        self.lifecycle.forget(id);
         self.session.shell_mut().close_tab(id);
         if self.shell().tabs().is_empty() {
             if let Err(err) = self.open_tab(BLANK) {
@@ -263,6 +277,107 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         Ok(())
     }
 
+    pub fn is_discarded(&self, id: u64) -> bool {
+        self.lifecycle.discarded.contains(&id)
+    }
+
+    fn observe(&mut self, now: Instant, source: &impl Pressure) -> Result<()> {
+        if let Some((id, started)) = self.lifecycle.closing
+            && now.duration_since(started) >= std::time::Duration::from_secs(10)
+        {
+            // Timeout does not cancel the engine operation. Keep ownership of a late ack.
+            self.lifecycle.closing = None;
+            self.lifecycle.wedged.insert(id);
+            return Ok(());
+        }
+        self.lifecycle.focus(self.active().id, now);
+        let Some(level) = self.lifecycle.sample(now, source) else {
+            return Ok(());
+        };
+        let confirmation = match &self.session {
+            Session::Human(rt) => rt
+                .extensions()
+                .entries()
+                .values()
+                .any(|e| matches!(e.state, InstallState::QuarantinedPendingHumanApproval(_))),
+            Session::Ephemeral { .. } => false,
+        };
+        let agent = self.launch().plan.profile_kind == ProfileKind::Agent;
+        let active = self.active().id;
+        for tab in self.shell().tabs().to_vec() {
+            let snapshot = self.lifecycle.snapshot(
+                &tab,
+                active,
+                now,
+                self.engine.pending_download(tab.id),
+                confirmation,
+                agent,
+            );
+            self.apply_discard(snapshot, level, now)?;
+        }
+        Ok(())
+    }
+
+    fn apply_discard(&mut self, snapshot: Tab, level: MemoryPressure, now: Instant) -> Result<()> {
+        if !self.lifecycle.enabled || self.lifecycle.closing.is_some() {
+            return Ok(());
+        }
+        let Some(hint) = background_discard(&snapshot, level) else {
+            return Ok(());
+        };
+        let id = hint.id;
+        if hint.action != Action::Discard
+            || self.lifecycle.wedged.contains(&id)
+            || self.active().id == id
+            || self.engine.pending_download(id)
+        {
+            return Ok(());
+        }
+        let Some(tab) = self.shell().tabs().iter().find(|tab| tab.id == id) else {
+            return Ok(());
+        };
+        if tab.is_suspended
+            || tab.is_pinned
+            || tab.is_loading
+            || tab.awaiting_safe_reset
+            || tab.is_dirty_protected
+            || tab.can_go_back
+            || tab.can_go_forward
+            || normalize_address(&tab.url).is_err()
+        {
+            return Ok(());
+        }
+        self.engine.send(id, Command::Discard)?;
+        self.lifecycle.closing = Some((id, now));
+        Ok(())
+    }
+
+    fn cancel_discard(&mut self, id: u64) -> Result<()> {
+        if self.lifecycle.finish_discard(id) && self.lifecycle.user_close.remove(&id) {
+            self.engine.send(id, Command::Close)?;
+        }
+        Ok(())
+    }
+
+    // Only CEF acknowledgement (or an authoritative overflow reconciliation)
+    // turns a requested discard into a suspended shell entry.
+    fn browser_closed(&mut self, id: u64) -> bool {
+        if self.lifecycle.finish_discard(id) {
+            if self.lifecycle.user_close.remove(&id) {
+                self.lifecycle.forget(id);
+                return self.session.shell_mut().close_tab(id);
+            }
+            if let Some(tab) = self.session.shell_mut().tab_mut(id) {
+                tab.is_suspended = true;
+                tab.is_loading = false;
+                self.lifecycle.discarded.insert(id);
+            }
+            return false;
+        }
+        self.lifecycle.forget(id);
+        self.session.shell_mut().close_tab(id)
+    }
+
     pub fn poll(&mut self) -> Result<bool> {
         let events = self.engine.drain();
         let changed = !events.is_empty();
@@ -275,8 +390,13 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let mut deferred = Vec::new();
         for (id, event) in events {
             match event {
+                Event::DiscardCancelled => {
+                    if let Err(err) = self.cancel_discard(id) {
+                        errors.push(err.to_string());
+                    }
+                }
                 Event::Closed => {
-                    if self.session.shell_mut().close_tab(id) {
+                    if self.browser_closed(id) {
                         state_removed = true;
                         persist = true;
                     }
@@ -308,7 +428,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                             .map(|tab| tab.id)
                             .collect();
                         for stale_id in stale {
-                            state_removed |= self.session.shell_mut().close_tab(stale_id);
+                            state_removed |= self.browser_closed(stale_id);
                             persist = true;
                         }
                         let awaiting_reset: Vec<u64> = self
@@ -359,7 +479,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 continue;
             }
             match event {
-                Event::Closed => unreachable!("closed events are handled in the first pass"),
+                Event::Closed | Event::DiscardCancelled => {
+                    unreachable!("closed events are handled in the first pass")
+                }
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
                 Event::InvalidNavigation => {
                     tab.url = BLANK.into();
@@ -453,6 +575,10 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             self.notice = Some(message.clone());
             return Err(message.into());
         }
+        if changed && self.is_discarded(self.active().id) {
+            self.activate(self.active().id)?;
+        }
+        self.observe(Instant::now(), &SystemPressure)?;
         Ok(changed)
     }
 
@@ -532,16 +658,29 @@ mod tests {
         events: VecDeque<(u64, Event)>,
         open: Vec<u64>,
         fail_navigate: bool,
+        downloading: bool,
+        hold_discard: bool,
+        pending: Option<u64>,
+        download_checks: std::cell::Cell<usize>,
+        requests: usize,
+        storage: std::path::PathBuf,
+        opened_in: Vec<(u64, std::path::PathBuf)>,
     }
 
     impl BrowserEngineAdapter for ScriptedEngine {
-        fn start(&mut self, _: &PreparedCefLaunch) -> io::Result<()> {
+        fn pending_download(&self, _: u64) -> bool {
+            self.download_checks.set(self.download_checks.get() + 1);
+            self.downloading
+        }
+        fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()> {
+            self.storage = launch.plan.user_data_dir.canonicalize()?;
             Ok(())
         }
 
         fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
             match command {
                 Command::Open(url) => {
+                    self.opened_in.push((tab, self.storage.clone()));
                     if !self.open.contains(&tab) {
                         self.open.push(tab);
                     }
@@ -553,7 +692,12 @@ mod tests {
                     }
                     self.events.push_back((tab, Event::Address(url.into())));
                 }
-                Command::Close => {
+                Command::Close | Command::Discard => {
+                    self.requests += 1;
+                    if matches!(command, Command::Discard) && self.hold_discard {
+                        self.pending = Some(tab);
+                        return Ok(());
+                    }
                     self.open.retain(|open_tab| *open_tab != tab);
                     self.events.push_back((tab, Event::Closed));
                 }
@@ -563,6 +707,11 @@ mod tests {
         }
 
         fn drain(&mut self) -> Vec<(u64, Event)> {
+            if self.downloading
+                && let Some(id) = self.pending.take()
+            {
+                self.events.push_back((id, Event::DiscardCancelled));
+            }
             self.events.drain(..).collect()
         }
 
@@ -573,6 +722,222 @@ mod tests {
         fn shutdown(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn discard_waits_for_close_and_restores_in_original_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut partitions = std::collections::HashSet::new();
+        for kind in [ProfileKind::Human, ProfileKind::Ephemeral] {
+            let mut app =
+                Controller::boot(root.path(), kind, false, ScriptedEngine::default()).unwrap();
+            let id = app.open_tab("https://example.org/path").unwrap();
+            let (opened_id, storage) = app.engine.opened_in.last().unwrap().clone();
+            assert_eq!(opened_id, id);
+            assert!(partitions.insert(storage.clone()), "profiles share storage");
+            let tab = app.session.shell_mut().tab_mut(id).unwrap();
+            tab.title = "Keep me".into();
+            tab.is_loading = false;
+            let original = tab.clone();
+            let active = app.open_tab(BLANK).unwrap();
+            let mut snapshot =
+                app.lifecycle
+                    .snapshot(&original, active, Instant::now(), false, false, false);
+            snapshot.idle_seconds = 4000;
+            // Only the test supplies complete observations.
+            snapshot.protections = Default::default();
+            app.lifecycle.enabled = false;
+            app.apply_discard(snapshot, MemoryPressure::Critical, Instant::now())
+                .unwrap();
+            assert!(app.engine.open.contains(&id));
+            app.lifecycle.enabled = true;
+            app.engine.downloading = true;
+            app.apply_discard(snapshot, MemoryPressure::Critical, Instant::now())
+                .unwrap();
+            assert!(app.engine.open.contains(&id));
+            app.engine.downloading = false;
+            app.apply_discard(snapshot, MemoryPressure::Critical, Instant::now())
+                .unwrap();
+            assert!(!app.engine.open.contains(&id));
+            assert!(!app.is_discarded(id));
+            app.poll().unwrap();
+            assert!(app.is_discarded(id));
+            assert_eq!(app.active().id, active);
+            app.activate(id).unwrap();
+            assert!(!app.is_discarded(id));
+            assert!(app.engine.open.contains(&id));
+            assert_eq!(app.active().id, id);
+            assert_eq!(app.active().title, original.title);
+            assert_eq!(app.active().url, original.url);
+            let opens: Vec<_> = app
+                .engine
+                .opened_in
+                .iter()
+                .filter(|(tab, _)| *tab == id)
+                .cloned()
+                .collect();
+            assert_eq!(opens, [(id, storage.clone()), (id, storage)]);
+            app.shutdown().unwrap();
+        }
+    }
+
+    struct Critical;
+    impl Pressure for Critical {
+        fn read(&self) -> Option<MemoryPressure> {
+            Some(MemoryPressure::Critical)
+        }
+    }
+
+    fn candidate(root: &std::path::Path) -> (Controller<ScriptedEngine>, u64, Instant) {
+        let mut app =
+            Controller::boot(root, ProfileKind::Human, false, ScriptedEngine::default()).unwrap();
+        let id = app.open_tab("https://example.org/").unwrap();
+        app.open_tab(BLANK).unwrap();
+        app.session.shell_mut().tab_mut(id).unwrap().is_loading = false;
+        app.lifecycle = Lifecycle::new(true);
+        app.lifecycle.observed_inactive = true;
+        let now = Instant::now();
+        app.observe(now, &Critical).unwrap();
+        (app, id, now + std::time::Duration::from_secs(4000))
+    }
+
+    #[test]
+    fn download_alone_blocks_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        app.engine.downloading = true;
+        app.engine.download_checks.set(0);
+        app.observe(now, &Critical).unwrap();
+        // The snapshot alone must veto, before the final bridge recheck.
+        assert_eq!(app.engine.download_checks.get(), app.shell().tabs().len());
+        assert_eq!(app.engine.requests, 0);
+        assert!(app.engine.open.contains(&id));
+        app.engine.downloading = false;
+        app.observe(now + std::time::Duration::from_secs(6), &Critical)
+            .unwrap();
+        assert_eq!(app.engine.requests, 1);
+    }
+
+    #[test]
+    fn download_during_discard_cancels_and_allows_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        app.engine.hold_discard = true;
+        app.observe(now, &Critical).unwrap();
+        assert_eq!(app.engine.requests, 1);
+        app.engine.downloading = true;
+        app.poll().unwrap();
+        assert!(app.lifecycle.closing.is_none());
+        assert!(app.engine.downloading && app.engine.open.contains(&id));
+        assert!(!app.is_discarded(id));
+        app.engine.downloading = false;
+        app.observe(now + std::time::Duration::from_secs(6), &Critical)
+            .unwrap();
+        assert_eq!(app.engine.requests, 2);
+    }
+
+    #[test]
+    fn late_ack_preserves_discarded_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        let original = app
+            .shell()
+            .tabs()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .clone();
+        app.engine.hold_discard = true;
+        app.observe(now, &Critical).unwrap();
+        app.observe(now + std::time::Duration::from_secs(10), &Critical)
+            .unwrap();
+        assert!(app.lifecycle.wedged.contains(&id));
+        app.observe(now + std::time::Duration::from_secs(20), &Critical)
+            .unwrap();
+        assert_eq!(app.engine.requests, 1);
+        assert_eq!(app.engine.pending.take(), Some(id));
+        app.engine.open.retain(|tab| *tab != id);
+        app.engine.events.push_back((id, Event::Closed));
+        app.poll().unwrap();
+        assert!(app.is_discarded(id));
+        app.activate(id).unwrap();
+        assert_eq!(app.active().id, id);
+        assert_eq!(app.active().url, original.url);
+        assert_eq!(app.active().title, original.title);
+        assert_eq!(app.engine.opened_in.last().unwrap().1, app.engine.storage);
+    }
+
+    #[test]
+    fn pending_user_close_coalesces_across_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        app.engine.hold_discard = true;
+        app.observe(now, &Critical).unwrap();
+        app.close(id).unwrap();
+        app.observe(now + std::time::Duration::from_secs(10), &Critical)
+            .unwrap();
+        app.close(id).unwrap();
+        assert_eq!(app.engine.requests, 1);
+        assert_eq!(app.engine.pending.take(), Some(id));
+        app.engine.open.retain(|tab| *tab != id);
+        app.engine.events.push_back((id, Event::Closed));
+        app.poll().unwrap();
+        assert!(!app.shell().tabs().iter().any(|tab| tab.id == id));
+    }
+
+    #[test]
+    fn restore_refuses_unsafe_or_invalid_urls() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        app.observe(now, &Critical).unwrap();
+        app.poll().unwrap();
+        assert!(app.is_discarded(id));
+        let opens = app.engine.opened_in.len();
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/plain,x",
+            "https://[",
+        ] {
+            app.session.shell_mut().tab_mut(id).unwrap().url = url.into();
+            assert!(app.activate(id).is_err(), "{url}");
+            assert!(app.is_discarded(id));
+            assert_eq!(app.engine.opened_in.len(), opens);
+        }
+    }
+
+    #[test]
+    fn pending_review_alone_blocks_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Example","version":"1","permissions":["storage"]}"#,
+        )
+        .unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        app.stage_extension("example", src.path()).unwrap();
+        let digest = app.extensions()[0].digest.to_owned();
+        let id = app.active().id;
+        app.open_tab(BLANK).unwrap();
+        app.session.shell_mut().tab_mut(id).unwrap().is_loading = false;
+        app.lifecycle = Lifecycle::new(true);
+        app.lifecycle.observed_inactive = true;
+        let now = Instant::now();
+        app.observe(now, &Critical).unwrap();
+        app.observe(now + std::time::Duration::from_secs(4000), &Critical)
+            .unwrap();
+        assert!(app.engine.open.contains(&id));
+        assert_eq!(app.engine.requests, 0);
+        assert_eq!(app.extensions()[0].status, "quarantined");
+        assert_eq!(app.extensions()[0].digest, digest);
+        app.shutdown().unwrap();
     }
 
     #[test]

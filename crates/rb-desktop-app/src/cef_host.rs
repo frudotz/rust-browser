@@ -9,6 +9,7 @@ pub enum Command<'a> {
     Navigate(&'a str),
     Focus,
     Close,
+    Discard,
     Back,
     Forward,
     Reload,
@@ -24,6 +25,7 @@ pub enum Event {
         forward: bool,
     },
     Closed,
+    DiscardCancelled,
     Blocked,
     InvalidNavigation,
     QueueOverflow,
@@ -37,6 +39,9 @@ pub enum Event {
 pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
+    fn pending_download(&self, _tab: u64) -> bool {
+        true
+    }
     fn drain(&mut self) -> Vec<(u64, Event)>;
     fn list_open_tabs(&mut self) -> io::Result<Vec<u64>> {
         Err(io::Error::other("authoritative tab listing unavailable"))
@@ -203,7 +208,7 @@ impl BrowserEngineAdapter for MockEngineAdapter {
             Command::Back if h.cursor > 0 => h.cursor -= 1,
             Command::Forward if h.cursor + 1 < h.entries.len() => h.cursor += 1,
             Command::Reload | Command::Stop => {}
-            Command::Close => {
+            Command::Close | Command::Discard => {
                 self.history.remove(&tab);
                 self.events.push((tab, Event::Closed));
                 return Ok(());
@@ -255,6 +260,7 @@ pub(crate) mod native {
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
     unsafe extern "C" {
+        fn rb_pending_download(tab: u64) -> i32;
         fn rb_terminating() -> i32;
         fn rb_start(
             argc: i32,
@@ -298,6 +304,7 @@ pub(crate) mod native {
             3 => Event::Closed,
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
+            6 => Event::DiscardCancelled,
             _ => Event::Blocked,
         };
         push_event(tab, event);
@@ -414,6 +421,7 @@ pub(crate) mod native {
                 Command::Navigate(url) => (1, url),
                 Command::Focus => (2, ""),
                 Command::Close => (3, ""),
+                Command::Discard => (8, ""),
                 Command::Back => (4, ""),
                 Command::Forward => (5, ""),
                 Command::Reload => (6, ""),
@@ -421,6 +429,10 @@ pub(crate) mod native {
             };
             let url = CString::new(url)?;
             success(unsafe { rb_command(tab, op, url.as_ptr()) })
+        }
+        fn pending_download(&self, tab: u64) -> bool {
+            // SAFETY: Called on the CEF UI thread with a scalar ID. The bridge checks membership.
+            unsafe { rb_pending_download(tab) != 0 }
         }
         fn drain(&mut self) -> Vec<(u64, Event)> {
             if unsafe { rb_terminating() } != 0 {

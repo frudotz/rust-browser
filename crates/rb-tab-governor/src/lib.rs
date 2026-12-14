@@ -85,6 +85,29 @@ const LEVELS: [MemoryPressure; 3] = [
     MemoryPressure::Critical,
 ];
 
+const DISCARD_SECONDS: u64 = 3600;
+
+/// A host without freeze support can request a direct discard in Normal mode.
+/// Keep this separate from the staged planner and its transition contract.
+pub fn background_discard(tab: &Tab, pressure: MemoryPressure) -> Option<Hint> {
+    (tab.state == State::Background
+        && tab.protections == Protections::default()
+        && tab.idle_seconds >= DISCARD_SECONDS / pressure_factor(pressure))
+    .then_some(Hint {
+        id: tab.id,
+        action: Action::Discard,
+        reason: "background discard threshold reached",
+    })
+}
+
+fn pressure_factor(pressure: MemoryPressure) -> u64 {
+    match pressure {
+        MemoryPressure::Normal => 1,
+        MemoryPressure::Warn => 3,
+        MemoryPressure::Critical => 10,
+    }
+}
+
 fn candidate(tab: &Tab, mode: Mode) -> Option<(MemoryPressure, Hint)> {
     let (action, reason, base_seconds) = match tab.state {
         State::Active => return None,
@@ -95,7 +118,7 @@ fn candidate(tab: &Tab, mode: Mode) -> Option<(MemoryPressure, Hint)> {
         State::Frozen => (
             Action::Discard,
             "frozen tab reached discard threshold",
-            3600,
+            DISCARD_SECONDS,
         ),
         State::Discarded => return None,
     };
@@ -106,11 +129,7 @@ fn candidate(tab: &Tab, mode: Mode) -> Option<(MemoryPressure, Hint)> {
         Mode::Gaming => 4,
     };
     let minimum = LEVELS.into_iter().find(|pressure| {
-        let factor = match pressure {
-            MemoryPressure::Normal => 1,
-            MemoryPressure::Warn => 3,
-            MemoryPressure::Critical => 10,
-        };
+        let factor = pressure_factor(*pressure);
         tab.idle_seconds >= base_seconds / (divisor * factor)
     })?;
     Some((

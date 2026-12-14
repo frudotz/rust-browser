@@ -4185,6 +4185,7 @@ dependencies = [
  "rb-extensions",
  "rb-net-proxy",
  "rb-storage",
+ "rb-tab-governor",
  "serde",
  "serde_json",
  "tempfile",

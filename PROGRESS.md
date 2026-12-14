@@ -18,11 +18,33 @@ blockers, provider routing and the next ready backlog.
 
 ## 2. Active Stage
 
-**Stage M2/N1 follow-ups** — M2.1, N1.1 and N1.2 are merged. Next: a live N1
-benchmark run and the next M2 desktop slice.
+**Stage N2.3** — safe discard/freeze mechanism research and measurement design.
 
 ## 3. Latest Checkpoint & Base Commit
 
+- **C28** — `develop@b0ebfc26` includes N1.3 (#27), provider policy docs (#28),
+  the N2.1 tab governor core (#29), the M2.2 GPUI tab strip (#30) and N2.2
+  desktop wiring (#31).
+- **N1.3 (#27)** — Brave reps 1–2 could not be measured; rep 1 hung at
+  `Target.getTargets` across two unsandboxed attempts (cause unknown). Stock vs
+  Brave stays exploratory at 3/5 reps: 18 pairs, +12.173% median, 0/18 reach
+  40/50/56/70%. Chrome stock vs max remains 30/30 pairs, −0.148% median, no
+  threshold met.
+- **N2.1 (#29)** — new `rb-tab-governor` crate provides a deterministic tab
+  lifecycle policy core with 6 tests and protections for media, capture,
+  downloads, unsaved input, prompts, agent sessions and pinned tabs. It was
+  independently reviewed. Memory savings remain unmeasured.
+- **M2.2 (#30)** — GPUI tab strip with Cmd/Ctrl+T/W/Tab/1–9 shortcuts, 29 lib
+  and 12 integration tests; native macOS smoke passed.
+- **N2.2 (#31)** — the governor is wired into `rb-desktop-app` behind an opt-in
+  setting (default OFF). The adapter treats every unobserved protection signal
+  as PROTECTED, and native discard is currently vetoed unconditionally in the
+  CEF bridge (fail closed, because CEF cannot guarantee download survival), so
+  no memory saving exists yet. Three independent Codex review rounds, 50 tests,
+  native smoke passed.
+- **Known open items** — the macOS bundle permission warning, Linux/Windows
+  live renderer evidence, physical mouse extension confirmation and branch
+  protection remain open.
 - **C27** — N1.2 (#25): state loss is counted per tab via the driver's
   tab-to-PID mapping. The 5-tab PID loss was a non-tab renderer being replaced
   (verified on all 78 records); every tab renderer survived. Stock vs max: 30/30
@@ -38,7 +60,8 @@ benchmark run and the next M2 desktop slice.
   workspace Clippy, the repository contract and the 642-package license check.
   Native macOS navigation, download, tab and shutdown smoke checks passed.
   A macOS bundle permission warning remains under investigation.
-- **Next** — run live N1 comparisons with the tab-level state-loss rule.
+- **Next** — research and design the N2.3 safe discard/freeze mechanism; the tab
+  governor currently provides no measured memory saving.
 - Public readiness remains conditional. See the [audit](docs/security/public-repository-readiness.md).
 
 ---
@@ -68,6 +91,11 @@ benchmark run and the next M2 desktop slice.
 | #22 | `b2ab000` | M2.1 | GPUI address editing |
 | #23 | `f58c215e` | N1.1 | Paired benchmark comparison tool |
 | #25 | `af8ed500` | N1.2 | Tab-level benchmark state loss |
+| #27 | `662e3442` | N1.3 | Brave memory challenge reps (exploratory) |
+| #28 | `2770af66` | — | Provider policy docs |
+| #29 | `48ff8e8e` | N2.1 | `rb-tab-governor` deterministic tab lifecycle policy core |
+| #30 | `37e46367` | M2.2 | GPUI tab strip with keyboard shortcuts |
+| #31 | `b0ebfc26` | N2.2 | Tab governor wired into desktop app (observe-only; native discard vetoed) |
 
 ## 5. Active Tasks & GitHub Issues
 
@@ -77,6 +105,10 @@ benchmark run and the next M2 desktop slice.
 | DONE | M2.1 | GPUI address editing (#22) | EVREN + Codex |
 | DONE | N1.1 | Paired benchmark comparison (#23) | EVREN + Codex + Claude |
 | DONE | N1.2 | Tab-level state loss (#25) | Claude + EVREN review |
+| DONE | M2.2 | GPUI tab strip (#30) | EVREN + Codex |
+| DONE | N2.1 | Tab lifecycle governor core (#29) | EVREN + Codex |
+| DONE | N2.2 | Desktop governor wiring; native discard vetoed (#31) | EVREN + Codex |
+| READY | N2.3 | Safe discard/freeze mechanism research and measurement design | — |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
 
 ---
@@ -141,7 +173,9 @@ EVREN-first. Codex takes complex Rust/FFI/IPC and mandatory security reviews whi
 
 | Status | Item |
 | --- | --- |
+| `READY` | N2.3: safe discard/freeze mechanism research and measurement design |
 | `READY` | End-to-end GPUI desktop UX polish & extension store quarantine flow |
+| `BACKLOG` | Download-state handoff or alternative so discard can be enabled |
 | `BACKLOG` | Adaptive engine memory/RAM benchmark harness (50% daily / 70% research target validation) |
 | `BACKLOG` | Packaged release artifacts & signed updater live end-to-end rollout test |
 

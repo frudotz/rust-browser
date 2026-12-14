@@ -4,6 +4,7 @@ pub mod controller;
 pub mod downloads;
 pub mod driver;
 pub mod ephemeral;
+pub mod tab_strip;
 pub mod ui_state;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

@@ -64,6 +64,7 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(sample["websites"], ["publisher.test"])
         self.assertEqual(sample["tabs"], 10)
         self.assertTrue(sample["adblock"])
+        self.assertEqual(sample["treatment"], "adblock")
         self.assertEqual(sample["extensions"], [])
         self.assertEqual(sample["measurement_basis"], "b-total-footprint")
         self.assertTrue(sample["functional_equivalence"])
@@ -75,6 +76,7 @@ class MappingTest(unittest.TestCase):
         sample = adapt_n3.adapt_record(make_record(arm="off", rep=2, n=5))
         self.assertEqual(sample["role"], "baseline")
         self.assertFalse(sample["adblock"])
+        self.assertEqual(sample["treatment"], "adblock")
 
 
 class ControlDifferenceTest(unittest.TestCase):
@@ -102,9 +104,6 @@ class ControlDifferenceTest(unittest.TestCase):
         self.assertNotEqual(off["adblock"], on["adblock"])
 
     def test_arms_differ_only_in_adblock_and_role(self):
-        # compare.py itself requires adblock to match, so eligibility is checked
-        # in FunctionalEquivalenceTest with adblock held constant; here we assert
-        # the adapter's contract that adblock is the sole differing control.
         off = adapt_n3.adapt_record(make_record(arm="off"))
         on = adapt_n3.adapt_record(make_record(arm="on"))
         differing = {
@@ -114,6 +113,15 @@ class ControlDifferenceTest(unittest.TestCase):
             and off[key] != on[key]
         }
         self.assertEqual(differing, {"adblock"})
+
+    def test_declared_treatment_makes_off_on_pair_eligible(self):
+        # Both arms declare treatment "adblock", so compare.py accepts the
+        # off/on pair without holding adblock constant.
+        samples = as_samples(make_record(arm="off"), make_record(arm="on"))
+        report = compare.evaluate(samples)
+        self.assertEqual(report["totals"]["eligible_pairs"], 1)
+        self.assertEqual(report["totals"]["ineligible_pairs"], 0)
+        self.assertIsNotNone(report["median_paired_saving_pct"])
 
 
 class StateLossTest(unittest.TestCase):
@@ -144,10 +152,7 @@ class FunctionalEquivalenceTest(unittest.TestCase):
             make_record(arm="off"),
             make_record(arm="on", first_party_ok=False),
         )
-        # compare.py treats adblock as a control that must match; hold it
-        # constant so this test isolates functional equivalence.
-        for sample in samples:
-            sample["adblock"] = False
+        # The declared adblock treatment does not relax functional equivalence.
         report = compare.evaluate(samples)
         self.assertEqual(report["totals"]["eligible_pairs"], 0)
         self.assertEqual(report["totals"]["ineligible_pairs"], 1)

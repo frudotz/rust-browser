@@ -31,6 +31,7 @@ One JSON object per line:
   "websites": ["benchmarks/fixtures/load.html"],
   "tabs": 20,
   "adblock": false,
+  "treatment": "adblock",
   "extensions": [],
   "security": "safebrowsing-enabled;enhanced-off;...",
   "measurement_basis": "b-total-footprint",
@@ -53,13 +54,23 @@ to be intact (see the adapter section). Process churn is not state loss.
 `measurement_window` is optional. If either side of a pair declares it, both
 must declare the same value.
 
+`treatment` is optional and names the one intentional difference between the
+arms. The only known value is `adblock`. When **both** sides of a pair declare
+`treatment: "adblock"`, `baseline.adblock` is `false` and `candidate.adblock`
+is `true`, the adblock-mismatch control check is skipped (the N3 blocking
+experiment treats adblock as its treatment). In every other case — field
+absent, declared on one side only, an unknown value, equal adblock values or
+reversed roles — adblock remains a mandatory control that must match. All other
+controls stay mandatory regardless of `treatment`.
+
 ## Eligibility rules
 
 A pair is scored only when **all** of the following hold:
 
 - both `baseline` and `candidate` samples exist for the same `pair_id`;
 - `scenario`, `websites`, `tabs`, `adblock`, `extensions`, `security` and
-  `measurement_basis` match;
+  `measurement_basis` match (see `treatment` above for the only adblock
+  exception);
 - `measurement_time` is known (and `measurement_window` matches, if declared);
 - `functional_equivalence` is explicitly `true` on both sides;
 - browser identity matches on `product` + `version` + `platform`, **or** both

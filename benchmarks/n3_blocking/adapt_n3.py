@@ -38,6 +38,9 @@ One normalized line per input record, matching ``benchmarks/stage_n1/compare.py`
 * ``adblock`` is the only control that differs between the arms (``False`` for
   ``off``, ``True`` for ``on``); scenario, websites, extensions, security and
   measurement basis are identical;
+* ``treatment`` is ``"adblock"`` on both arms, which is exactly the declared
+  pairing ``compare.py`` accepts in place of the default adblock-must-match
+  control rule;
 * ``value_bytes`` is the sum of the ``footprint`` of every process in snapshot
   ``b`` (``measurement_basis`` ``b-total-footprint``);
 * ``state_loss`` is the per-tab count from
@@ -189,6 +192,7 @@ def adapt_record(record):
         "websites": list(WEBSITES),
         "tabs": n,
         "adblock": arm == "on",
+        "treatment": "adblock",
         "extensions": [],
         "security": SECURITY,
         "measurement_basis": MEASUREMENT_BASIS,

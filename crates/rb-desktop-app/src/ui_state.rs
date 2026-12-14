@@ -211,6 +211,17 @@ impl AddressEdit {
         self.replace(start, end, input);
     }
 
+    #[cfg(all(feature = "gpui-window", target_os = "macos"))]
+    pub(crate) fn paste(&mut self, item: Option<&gpui::ClipboardItem>) {
+        // ClipboardItem::text can synthesize text from non-text entries.
+        match item.map(gpui::ClipboardItem::entries) {
+            Some([gpui::ClipboardEntry::String(value)]) if !value.text().is_empty() => {
+                self.insert(value.text());
+            }
+            _ => self.rejected = true,
+        }
+    }
+
     pub fn submission(&self) -> Result<&str, &'static str> {
         if self.rejected {
             Err("Input rejected. Edit the address or press Escape before navigating.")
@@ -518,4 +529,27 @@ fn edit_keys_leave_tab_and_window_shortcuts_alone() {
     assert_eq!(edit_key(false, "enter"), EditKey::None);
     assert_eq!(edit_key(false, "escape"), EditKey::None);
     assert_eq!(edit_key(false, "a"), EditKey::None);
+}
+
+#[cfg(all(test, feature = "gpui-window", target_os = "macos"))]
+#[test]
+fn only_single_text_clipboard_entries_can_be_submitted() {
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+    let paths = ClipboardEntry::ExternalPaths(ExternalPaths(
+        [std::path::PathBuf::from("fixture")].into_iter().collect(),
+    ));
+    let text = ClipboardEntry::from(String::from("ok"));
+    for entries in [
+        vec![paths.clone()],
+        vec![text.clone(), paths],
+        vec![text.clone(), text],
+        vec![],
+    ] {
+        let mut edit = AddressEdit::caret_at_end("https://example.org/".into());
+        edit.paste(Some(&ClipboardItem { entries }));
+        assert_eq!(edit.text(), "https://example.org/");
+        assert!(edit.submission().is_err());
+        edit.paste(Some(&ClipboardItem::new_string("valid".into())));
+        assert_eq!(edit.submission(), Ok("https://example.org/valid"));
+    }
 }

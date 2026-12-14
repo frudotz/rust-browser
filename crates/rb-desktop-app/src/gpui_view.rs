@@ -189,12 +189,11 @@ impl Companion {
                 EditKey::End => self.with_edit(|edit| edit.move_end()),
                 EditKey::SelectAll => self.begin_edit(true, cx),
                 EditKey::Paste => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        if self.edit.is_none() {
-                            self.begin_edit(true, cx);
-                        }
-                        self.with_edit(|edit| edit.insert(&text));
+                    let item = cx.read_from_clipboard();
+                    if self.edit.is_none() {
+                        self.begin_edit(true, cx);
                     }
+                    self.with_edit(|edit| edit.paste(item.as_ref()));
                 }
                 EditKey::None => {
                     if !platform
@@ -396,7 +395,8 @@ impl Render for Companion {
             );
         if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
             page = page.child(div().text_color(rgb(0xffca76)).child(reason));
-        } else if !self.message.is_empty() || app.notice.is_some() {
+        }
+        if !self.message.is_empty() || app.notice.is_some() {
             page = page.child(
                 div()
                     .text_color(rgb(0xffca76))

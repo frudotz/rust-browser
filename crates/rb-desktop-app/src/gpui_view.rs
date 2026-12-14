@@ -686,6 +686,10 @@ fn native_smoke(cx: &mut Context<Companion>) {
     let port = std::env::var("RB_FIXTURE_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok());
+    #[cfg(feature = "download-survival")]
+    if let Ok(mode) = std::env::var("RB_SURVIVAL") {
+        return survival(cx, port.unwrap(), mode);
+    }
     cx.spawn(async move |this, cx| {
         let mut step = 0;
         let mut first_tab = 0u64;
@@ -798,6 +802,67 @@ fn native_smoke(cx: &mut Context<Companion>) {
             }
         }
         panic!("Native CEF smoke timed out at step {step}");
+    })
+    .detach();
+}
+
+#[cfg(feature = "download-survival")]
+fn survival(cx: &mut Context<Companion>, port: u16, mode: String) {
+    unsafe extern "C" {
+        fn rb_probe_start(owner: u64, target: u64, port: i32, immediate: i32);
+        fn rb_probe_finish();
+    }
+    cx.spawn(async move |this, cx| {
+        let mut sibling = 0;
+        let mut owner = 0;
+        let mut started = false;
+        let ack = PathBuf::from(std::env::var_os("RB_INSPECTED").unwrap());
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let done = this
+                .update(cx, |this, cx| {
+                    let mut guard = this.shell.borrow_mut();
+                    let app = guard.as_mut().unwrap();
+                    app.poll().unwrap();
+                    if started {
+                        if ack.exists() {
+                            println!("RB_NOTICES {}", app.downloads.notices().count());
+                            unsafe { rb_probe_finish() };
+                            cx.quit();
+                            return true;
+                        }
+                    } else if !app.active().is_loading {
+                        if sibling == 0 {
+                            sibling = app.active().id;
+                            drop(guard);
+                            this.click(&Action::New, 1, cx);
+                        } else if owner == 0 {
+                            owner = app.active().id;
+                            assert_ne!(owner, sibling);
+                            drop(guard);
+                            this.click(&Action::Select(sibling), 1, cx);
+                        } else {
+                            assert_eq!(app.active().id, sibling);
+                            let target = if mode == "sibling" { sibling } else { owner };
+                            println!(
+                                "RB_DEST {}",
+                                app.launch().plan.user_data_dir.join("Downloads").display()
+                            );
+                            unsafe {
+                                rb_probe_start(owner, target, port.into(), (mode == "start").into())
+                            };
+                            started = true;
+                        }
+                    }
+                    false
+                })
+                .unwrap();
+            if done {
+                return;
+            }
+        }
     })
     .detach();
 }

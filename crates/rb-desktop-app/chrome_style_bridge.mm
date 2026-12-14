@@ -95,6 +95,14 @@ void discard_download(std::map<unsigned, ActiveDownload>::iterator it, bool remo
   if (download.callback) release(download.callback);
   active_downloads.erase(it);
 }
+struct Text {
+  cef_string_t value{};
+  explicit Text(const std::string& s) { cef_string_utf8_to_utf16(s.data(), s.size(), &value); }
+  ~Text() { cef_string_utf16_clear(&value); }
+};
+#ifdef RB_DOWNLOAD_SURVIVAL
+#include "download_survival.inc"
+#endif
 bool has_download_waiting_for_first_update(uint64_t tab) {
   return std::any_of(active_downloads.begin(), active_downloads.end(),
       [tab](const auto& entry) {
@@ -131,6 +139,9 @@ void cancel_tab_downloads(uint64_t tab) {
 // Chrome Style can bypass LifeSpanHandler::DoClose on native window close.
 // Keep the owner alive until the first update supplies a cancellation handle.
 bool defer_download_close(uint64_t id) {
+#ifdef RB_DOWNLOAD_SURVIVAL
+  if (probe_requested && id == probe_target) return false;
+#endif
   auto it = tabs.find(id);
   if (it == tabs.end() || !has_download_waiting_for_first_update(id)) return false;
   if (!it->second.pending_close_for_download) {
@@ -157,11 +168,6 @@ void cleanup_staging() {
   }
   if (ec) fprintf(stderr, "Could not enumerate CEF download staging: %s\n", ec.message().c_str());
 }
-struct Text {
-  cef_string_t value{};
-  explicit Text(const std::string& s) { cef_string_utf8_to_utf16(s.data(), s.size(), &value); }
-  ~Text() { cef_string_utf16_clear(&value); }
-};
 
 uint64_t lookup(cef_browser_t* browser) {
   if (browser) {
@@ -198,7 +204,15 @@ void init_handlers() {
     if (id) {
       auto t = tabs.at(id);
       tabs.erase(id);
-      cancel_tab_downloads(id);
+#ifdef RB_DOWNLOAD_SURVIVAL
+      if (probe_requested && id == probe_target) {
+        printf("RB_CLOSED %llu %zu\n", id, tabs.size());
+        fflush(stdout);
+      } else
+#endif
+      {
+        cancel_tab_downloads(id);
+      }
       release(t.browser);
       release(t.window);
       release(t.view);
@@ -296,7 +310,16 @@ void init_handlers() {
       active_downloads[download_id] =
           ActiveDownload{owner_tab, utf8(name), path, source, nullptr, false, 0};
       Text target(path);
+#ifdef RB_DOWNLOAD_SURVIVAL
+      if (probe_owner && owner_tab == probe_owner) {
+        probe_item = download_id;
+        printf("RB_ITEM %llu %u\n", owner_tab, download_id);
+      }
+#endif
       cb->cont(cb, &target.value, 0);
+#ifdef RB_DOWNLOAD_SURVIVAL
+      if (probe_immediate && item->is_in_progress(item)) probe_close(download_id, 0);
+#endif
     }
     release(cb); release(item); release(b);
     return 1;
@@ -326,6 +349,10 @@ void init_handlers() {
           }
           staged_bytes = next_total;
           download.received = received;
+#ifdef RB_DOWNLOAD_SURVIVAL
+          if (probe_owner && !probe_immediate && received > 0 && item->is_in_progress(item))
+            probe_close(id, received);
+#endif
           if (item->is_complete(item)) {
             rb_download(download.tab, id, download.name.c_str(), download.source.c_str());
           }

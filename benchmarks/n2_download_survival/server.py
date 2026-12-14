@@ -19,7 +19,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         start = time.monotonic()
         for i in range(0, len(body), 16384):
             time.sleep(max(0, start + i / self.server.rate - time.monotonic()))
-            self.wfile.write(body[i:i + 16384])
+            try:
+                self.wfile.write(body[i:i + 16384])
+            except OSError as error:
+                self.server.error = repr(error)
+                return
+            self.server.sent = min(i + 16384, len(body))
 
 
 def serve(size, rate):

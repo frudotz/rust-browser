@@ -182,9 +182,13 @@ from `a` or `b`) and emits PID churn as a separate, informational
 published pair has state loss.
 
 Exploratory Brave comparison (`stock,brave`) has only 3 valid repetitions
-(reps 3, 4 and 5; reps 1 and 2 timed out and are excluded). Each valid rep covers
-all six tab counts, giving 18 eligible pairs. This is **not** a full result because
-the protocol requires 5 repetitions. The eligible pairs yield medians of
+(reps 3, 4 and 5; reps 1 and 2 timed out and are excluded). A 2026-12-14
+re-attempt of rep 1 (attempts 6–7, unsandboxed orchestrator shell, verified
+binary) failed twice at the same `Target.getTargets` stage and rep 2 was not
+re-attempted, so the section below is unchanged; see
+`benchmarks/challenge/attempts.csv` and the challenge README error log. Each
+valid rep covers all six tab counts, giving 18 eligible pairs. This is **not**
+a full result because the protocol requires 5 repetitions. The eligible pairs yield medians of
 +17.937% (1 tab), +15.494% (5), +13.219% (10), +9.193% (20), +5.360% (50),
 +4.183% (100), and 0/18 pairs at every threshold. The 12 missing
 candidate pairs are reported as unpaired, not scored.

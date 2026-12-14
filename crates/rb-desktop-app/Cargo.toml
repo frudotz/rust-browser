@@ -16,6 +16,7 @@ default = []
 gpui-window = ["dep:gpui", "dep:gpui_platform"]
 
 [dependencies]
+rb-tab-governor = { path = "../rb-tab-governor" }
 rb-net-proxy.workspace = true
 url.workspace = true
 tempfile.workspace = true

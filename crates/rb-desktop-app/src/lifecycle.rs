@@ -50,7 +50,8 @@ pub(crate) struct Lifecycle {
     active: Option<u64>,
     background_since: HashMap<u64, Instant>,
     pub closing: Option<(u64, Instant)>,
-    pub user_close: bool,
+    pub wedged: HashSet<u64>,
+    pub user_close: HashSet<u64>,
     #[cfg(test)]
     pub observed_inactive: bool,
     pub discarded: HashSet<u64>,
@@ -84,6 +85,19 @@ impl Lifecycle {
             self.background_since.insert(previous, now);
         }
         self.background_since.remove(&id);
+    }
+
+    pub fn discard_outstanding(&self, id: u64) -> bool {
+        self.closing.is_some_and(|(pending, _)| pending == id) || self.wedged.contains(&id)
+    }
+
+    pub fn finish_discard(&mut self, id: u64) -> bool {
+        if self.wedged.remove(&id) {
+            return true;
+        }
+        self.closing
+            .take_if(|(pending, _)| *pending == id)
+            .is_some()
     }
 
     pub fn forget(&mut self, id: u64) {

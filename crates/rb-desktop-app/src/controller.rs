@@ -211,12 +211,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if tab.is_suspended {
             return self.remove(id);
         }
-        if self
-            .lifecycle
-            .closing
-            .is_some_and(|(pending, _)| pending == id)
-        {
-            self.lifecycle.user_close = true;
+        if self.lifecycle.discard_outstanding(id) {
+            self.lifecycle.user_close.insert(id);
             return Ok(());
         }
         // A page may cancel a native close. Keep it until CEF acknowledges closure.
@@ -289,7 +285,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if let Some((id, started)) = self.lifecycle.closing
             && now.duration_since(started) >= std::time::Duration::from_secs(10)
         {
-            self.cancel_discard(id)?;
+            // Timeout does not cancel the engine operation. Keep ownership of a late ack.
+            self.lifecycle.closing = None;
+            self.lifecycle.wedged.insert(id);
             return Ok(());
         }
         self.lifecycle.focus(self.active().id, now);
@@ -329,6 +327,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         };
         let id = hint.id;
         if hint.action != Action::Discard
+            || self.lifecycle.wedged.contains(&id)
             || self.active().id == id
             || self.engine.pending_download(id)
         {
@@ -354,15 +353,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     }
 
     fn cancel_discard(&mut self, id: u64) -> Result<()> {
-        if self
-            .lifecycle
-            .closing
-            .is_some_and(|(pending, _)| pending == id)
-        {
-            self.lifecycle.closing = None;
-            if std::mem::take(&mut self.lifecycle.user_close) {
-                self.engine.send(id, Command::Close)?;
-            }
+        if self.lifecycle.finish_discard(id) && self.lifecycle.user_close.remove(&id) {
+            self.engine.send(id, Command::Close)?;
         }
         Ok(())
     }
@@ -370,13 +362,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     // Only CEF acknowledgement (or an authoritative overflow reconciliation)
     // turns a requested discard into a suspended shell entry.
     fn browser_closed(&mut self, id: u64) -> bool {
-        if self
-            .lifecycle
-            .closing
-            .is_some_and(|(pending, _)| pending == id)
-        {
-            self.lifecycle.closing = None;
-            if std::mem::take(&mut self.lifecycle.user_close) {
+        if self.lifecycle.finish_discard(id) {
+            if self.lifecycle.user_close.remove(&id) {
                 self.lifecycle.forget(id);
                 return self.session.shell_mut().close_tab(id);
             }
@@ -739,12 +726,15 @@ mod tests {
 
     #[test]
     fn discard_waits_for_close_and_restores_in_original_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut partitions = std::collections::HashSet::new();
         for kind in [ProfileKind::Human, ProfileKind::Ephemeral] {
-            let root = tempfile::tempdir().unwrap();
             let mut app =
                 Controller::boot(root.path(), kind, false, ScriptedEngine::default()).unwrap();
-            let storage = app.launch().plan.user_data_dir.canonicalize().unwrap();
             let id = app.open_tab("https://example.org/path").unwrap();
+            let (opened_id, storage) = app.engine.opened_in.last().unwrap().clone();
+            assert_eq!(opened_id, id);
+            assert!(partitions.insert(storage.clone()), "profiles share storage");
             let tab = app.session.shell_mut().tab_mut(id).unwrap();
             tab.title = "Keep me".into();
             tab.is_loading = false;
@@ -847,20 +837,48 @@ mod tests {
     }
 
     #[test]
-    fn missing_ack_times_out_and_user_close_coalesces() {
+    fn late_ack_preserves_discarded_tab() {
         let root = tempfile::tempdir().unwrap();
         let (mut app, id, now) = candidate(root.path());
+        let original = app
+            .shell()
+            .tabs()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .clone();
         app.engine.hold_discard = true;
         app.observe(now, &Critical).unwrap();
         app.observe(now + std::time::Duration::from_secs(10), &Critical)
             .unwrap();
-        assert!(app.lifecycle.closing.is_none());
-        assert!(app.engine.open.contains(&id));
-        app.observe(now + std::time::Duration::from_secs(11), &Critical)
+        assert!(app.lifecycle.wedged.contains(&id));
+        app.observe(now + std::time::Duration::from_secs(20), &Critical)
+            .unwrap();
+        assert_eq!(app.engine.requests, 1);
+        assert_eq!(app.engine.pending.take(), Some(id));
+        app.engine.open.retain(|tab| *tab != id);
+        app.engine.events.push_back((id, Event::Closed));
+        app.poll().unwrap();
+        assert!(app.is_discarded(id));
+        app.activate(id).unwrap();
+        assert_eq!(app.active().id, id);
+        assert_eq!(app.active().url, original.url);
+        assert_eq!(app.active().title, original.title);
+        assert_eq!(app.engine.opened_in.last().unwrap().1, app.engine.storage);
+    }
+
+    #[test]
+    fn pending_user_close_coalesces_across_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, id, now) = candidate(root.path());
+        app.engine.hold_discard = true;
+        app.observe(now, &Critical).unwrap();
+        app.close(id).unwrap();
+        app.observe(now + std::time::Duration::from_secs(10), &Critical)
             .unwrap();
         app.close(id).unwrap();
-        app.close(id).unwrap();
-        assert_eq!(app.engine.requests, 2);
+        assert_eq!(app.engine.requests, 1);
+        assert_eq!(app.engine.pending.take(), Some(id));
         app.engine.open.retain(|tab| *tab != id);
         app.engine.events.push_back((id, Event::Closed));
         app.poll().unwrap();

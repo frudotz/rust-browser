@@ -1,9 +1,10 @@
 // CEF 158 Chrome Style Views share GPUI's NSApplication. All tab operations and
-// event callbacks are on the main thread. Only proxy auth runs on the IO thread.
+// event callbacks are on the main thread. Proxy auth and content filtering run on the IO thread.
 #include "../../poc/stage-d-chrome-style/gpui_cef_common.h"
 #include "include/capi/cef_command_handler_capi.h"
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
+#include "include/capi/cef_resource_request_handler_capi.h"
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,9 @@
 #include <cstdio>
 
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
+extern "C" int rb_filter_enabled();
+extern "C" int rb_filter_request(const char16_t*, size_t, const char16_t*, size_t,
+                                 const char16_t*, size_t, int);
 extern "C" int rb_allowed(const char* url);
 extern "C" void rb_download(uint64_t tab, unsigned id, const char* name, const char* url);
 
@@ -34,6 +38,7 @@ cef_display_handler_t display;
 cef_life_span_handler_t life;
 cef_load_handler_t load;
 cef_request_handler_t request;
+cef_resource_request_handler_t cancel_resource;
 cef_command_handler_t commands;
 cef_download_handler_t downloads;
 cef_browser_view_delegate_t views;
@@ -262,6 +267,32 @@ void init_handlers() {
     release(b);
   };
   init_base(&request.base, sizeof(request));
+  if (rb_filter_enabled()) {
+    // Decide while the initiator is available. Only matches receive this
+    // immutable, process-lifetime handler. No request map or tab access on IO.
+    init_base(&cancel_resource.base, sizeof(cancel_resource));
+    cancel_resource.on_before_resource_load = [](auto*, cef_browser_t* b, cef_frame_t* f,
+                                                 cef_request_t* req, cef_callback_t* cb) {
+      release(cb); release(req); release(f); release(b);
+      return RV_CANCEL;
+    };
+    request.get_resource_request_handler = [](auto*, cef_browser_t* b, cef_frame_t* f,
+        cef_request_t* req, int navigation, int, const cef_string_t* origin, int*) {
+      bool block = false;
+      if (req && origin && origin->length && (!navigation || (f && !f->is_main(f)))) {
+        auto url = req->get_url(req);
+        auto method = req->get_method(req);
+        block = rb_filter_request(url ? url->str : nullptr, url ? url->length : 0,
+                                  origin->str, origin->length,
+                                  method ? method->str : nullptr, method ? method->length : 0,
+                                  req->get_resource_type(req));
+        if (method) cef_string_userfree_free(method);
+        if (url) cef_string_userfree_free(url);
+      }
+      release(req); release(f); release(b);
+      return block ? &cancel_resource : nullptr;
+    };
+  }
   request.on_before_browse = [](auto*, cef_browser_t* b, cef_frame_t* f, cef_request_t* req, int, int) {
     bool block = f && f->is_main(f) && !rb_allowed(take(req->get_url(req)).c_str());
     if (block) rb_event(lookup(b), 4, "", 0);

@@ -403,6 +403,11 @@ impl Render for Companion {
         let Some(app) = guard.as_ref() else {
             return page;
         };
+        if let Some((blocked, allowed)) = crate::blocking::counts() {
+            page = page.child(format!(
+                "Content filter · {blocked} blocked · {allowed} allowed"
+            ));
+        }
         let mut seq = 0usize;
         let address = address_field(self.edit.as_ref(), app.active().url.clone(), cx);
         // Built before `button` (which borrows `cx`) so the strip can use
@@ -754,6 +759,9 @@ fn native_smoke(cx: &mut Context<Companion>) {
                                 || !app.active().url.starts_with("http://127.0.0.1:")
                             {
                                 return false;
+                            }
+                            if let Some((blocked, allowed)) = crate::blocking::counts() {
+                                println!("RB_FILTER blocked={blocked} allowed={allowed}");
                             }
                             app.navigate(&format!("{}download", app.active().url))
                                 .unwrap();

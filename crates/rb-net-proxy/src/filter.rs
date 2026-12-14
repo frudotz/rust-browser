@@ -48,13 +48,23 @@ impl ContentFilter {
         request_type: &str,
         method: &str,
     ) -> bool {
+        self.try_is_blocked(url, source_url, request_type, method)
+            .unwrap_or(true)
+    }
+
+    /// Let callers with a different error policy distinguish invalid requests.
+    pub fn try_is_blocked(
+        &self,
+        url: &str,
+        source_url: &str,
+        request_type: &str,
+        method: &str,
+    ) -> Result<bool, adblock::request::RequestError> {
         if self.rule_count == 0 {
-            return false;
+            return Ok(false);
         }
-        let Ok(req) = Request::new(url, source_url, request_type, method) else {
-            return true;
-        };
-        self.engine.check_network_request(&req).should_block()
+        let req = Request::new(url, source_url, request_type, method)?;
+        Ok(self.engine.check_network_request(&req).should_block())
     }
 }
 

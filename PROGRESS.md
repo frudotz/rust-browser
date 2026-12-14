@@ -128,7 +128,7 @@ This checkpoint did not measure CRI or token efficiency.
 
 ## 8. Quota-Aware Provider Routing
 
-EVREN handles implementation and tests. Codex handles critical fixes and independent reviews. No automatic fallback.
+EVREN-first. Codex takes complex Rust/FFI/IPC and mandatory security reviews while quota allows; automatic fallback to EVREN when its limit is hit (see knowledge/13 - Resource Usage/Providers.md). Claude coordinates only.
 
 ---
 

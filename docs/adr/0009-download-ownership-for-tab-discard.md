@@ -169,23 +169,66 @@ keeper narrows the veto, it cannot remove it. **[H]**.
 2. **Ship freeze-only first** as instrumentation with an explicit ~0% RAM
    expectation (Option 3's measured ceiling), behind `RB_TAB_DISCARD=1`,
    fail-closed, per N2.3 §5(c). **[V]/[H]**.
-3. **Then relax the veto to a gate:** discard only when `active_downloads` is
-   empty for the **whole bridge** at the final veto point (all tabs share one
-   request context, so any download anywhere blocks — conservative and
-   simple), re-check at `OnBeforeClose`, let a slipped-in download continue
-   silently and reconcile via a Rust-side staging watcher (rename/size/SHA-256
-   → notice). This is N2.3 §5(a) and the first credible RAM win; it does not
-   need a keeper. **[C]** (design) / **[H]** (safety of the residual race must
-   be proven by fixture).
-4. **Defer the keeper (Option 1)** until (3)'s silently-continued downloads
-   prove unacceptable in use; if built, scope it to re-issuable GET downloads
-   only and keep the veto for everything else. It is the only option that
-   gives downloads an observable owner that outlives any tab, but it is
-   fidelity-limited, highest-cost, and adds a long-lived renderer. **[H]**.
+3. **Relax the veto only after a race-free ownership mechanism exists.**
+   The unconditional decline may be replaced only if **one** of the following
+   is established first: (a) an upstream CEF race-free primitive — an atomic
+   discard / in-place `WebContents::Discard` exposure, or browser-context-level
+   download callbacks with teardown accounting — or (b) a verified
+   keeper-browser hand-off with its
+   [fidelity matrix](#4-keeper-hand-off-fidelity-matrix) measured. Either must
+   be proven by `benchmarks/n2_download_survival` with new variants in which a
+   download start races the final close decision, **N ≥ 20** per variant, and
+   `downloads_lost = 0` (published SHA-256, quarantine xattr, one notice, no
+   extras, clean shutdown). A zero-`active_downloads` gate at the final veto
+   point plus a Rust staging watcher is **explicitly not sufficient** on its
+   own: N2.5 shows the check cannot atomically exclude a pending start and
+   `OnBeforeClose` is irreversible. **[V]** (N2.5) / **[H]** (no such
+   mechanism or proof exists yet).
+4. **Defer the keeper (Option 1)** unless it is the mechanism used to satisfy
+   (3); if built, scope it to re-issuable GET downloads only and keep the veto
+   for everything else. It is the only option that gives downloads an
+   observable owner that outlives any tab, but it is fidelity-limited,
+   highest-cost, and adds a long-lived renderer. **[H]**.
 5. **File the CEF upstream ask** for (i) an atomic discard / in-place
    `WebContents::Discard` exposure, (ii) browser-context-level download
    callbacks or item re-parenting, with the N2.3 §3.2 evidence and the N2.4
    0/20 measurement attached. **[H]**.
+
+## Update after N2.5
+
+The merged N2.5 note (PR #35) — see the
+[`crates/rb-desktop-app` README, "Why native discard stays disabled (N2.5)"](../../crates/rb-desktop-app/README.md#why-native-discard-stays-disabled-n25)
+and the [N2.4 survival fixture README](../../benchmarks/n2_download_survival/README.md)
+— corrects the original step 3 and its gate:
+
+- CEF 158.0.7 Chrome-style `CanClose` cannot atomically exclude pending
+  download starts. UI-thread serialization orders callbacks but does not
+  guarantee that a pending attachment response has already produced its
+  callback when the window is checked. **[V]** (N2.5 note).
+- `OnBeforeClose` only reports already-irreversible teardown, so it cannot
+  restore a live tab or serve as a post-check repair point. **[V]** (N2.5
+  note).
+- Tracking unresolved `OnBeforeDownload` calls misses the interval between the
+  final check and teardown; download updates can precede or follow
+  `OnBeforeDownload`, and `StartDownload` skips `CanDownload`. **[V]** (N2.5
+  note).
+- Download ownership follows the item's associated WebContents, so a popup
+  opened via `window.open` or an action in another tab cannot be classified by
+  the initiating tab alone, and there is no earlier barrier for `blob:` or
+  `data:` URLs. **[V]** (N2.5 note).
+- Measured cost: closing the owner with `CloseBrowser(true)` yielded 0/10
+  successful downloads after progress and 0/10 immediately after continuing
+  `OnBeforeDownload`; closing a sibling yielded 10/10. The note concludes that
+  the veto must stay until the host can atomically exclude new starts and
+  account for pending and active downloads through teardown, or guarantee safe
+  completion independent of the closing browser. **[V]** (N2.5 note and
+  fixture README).
+
+Consequence: a zero-`active_downloads` check at the final veto point plus a
+Rust staging watcher could **not** be shown to be race-free, and the veto was
+retained. §5 step 3 is rewritten accordingly; the gate alone is explicitly
+not a sufficient exit condition. **[V]** (N2.5) / **[H]** (any replacement
+mechanism remains to be built and proven).
 
 ## 6. Risks
 
@@ -220,7 +263,8 @@ xattr + one notice + no extras + clean shutdown). New variants:
    Metrics: `downloads_lost` (target 0), `notices_missing`, `bytes_mismatched`.
 3. **`gate`** — zero downloads at the veto point, discard proceeds; plus the
    staging-watcher reconciliation case (a silently-continued download must
-   become a notice).
+   become a notice). Diagnostic only: the gate cannot satisfy the exit criteria
+   on its own. **[V]** (N2.5).
 4. **`fidelity`** — POST-triggered download (expect: hand-off declined, tab
    protected), redirect chain, `Content-Disposition` filename equality,
    cookie-required loopback URL, `blob:` URL (expect: hand-off declined).
@@ -236,8 +280,13 @@ xattr + one notice + no extras + clean shutdown). New variants:
 
 The unconditional op-8 decline may be replaced only when **all** hold:
 
+0. A race-free mechanism from §5 step 3 exists (an upstream CEF primitive or a
+   keeper hand-off with measured fidelity). The zero-`active_downloads` gate
+   plus staging watcher alone does **not** qualify. **[V]** (N2.5 facts) /
+   **[H]** (mechanism still to be built).
 1. `downloads_lost = 0` across every variant above **including `race`**
-   (survival rate 1.0), `notices_missing = 0`, `bytes_mismatched = 0`.
+   (survival rate 1.0, N ≥ 20 for the final-close race), `notices_missing = 0`,
+   `bytes_mismatched = 0`.
 2. Every published download carries the quarantine xattr and exactly one
    notice; no staged orphans remain.
 3. Zero tab state loss per stage-N1 rules; restore p95 within the

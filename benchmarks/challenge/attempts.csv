@@ -11,3 +11,5 @@ brave,1,5,Target.getTargets,isolated-home-timeout
 brave,3,1,all,complete
 brave,4,1,all,complete
 brave,5,1,all,complete
+brave,1,6,Target.getTargets,timeout
+brave,1,7,Target.getTargets,timeout

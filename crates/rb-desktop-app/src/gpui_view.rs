@@ -5,7 +5,7 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
-    ui_state::{ApprovalIntent, BLANK},
+    ui_state::{AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, edit_key},
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
@@ -18,7 +18,7 @@ type Shell = Controller<CefRuntimeAdapter>;
 struct Companion {
     shell: Rc<RefCell<Option<Shell>>>,
     focus: FocusHandle,
-    input: Option<String>,
+    edit: Option<AddressEdit>,
     message: String,
     approval: ApprovalIntent,
     restart: Rc<RefCell<Option<ProfileKind>>>,
@@ -69,26 +69,33 @@ impl Companion {
             match action {
                 Action::New => {
                     app.open_tab(BLANK)?;
-                    self.input = Some(String::new());
+                    self.edit = Some(AddressEdit::caret_at_end(String::new()));
                 }
                 Action::Select(id) => {
                     app.activate(*id)?;
-                    self.input = None;
+                    self.edit = None;
                 }
                 Action::Close => {
                     app.close(app.active().id)?;
-                    self.input = None;
+                    self.edit = None;
                 }
                 Action::Pin => app.pin()?,
                 Action::Control(cmd) => {
                     app.control(*cmd)?;
-                    self.input = None;
+                    self.edit = None;
                 }
-                Action::Edit => self.input = Some(String::new()),
+                Action::Edit => {
+                    if self.edit.is_none() {
+                        self.edit = Some(AddressEdit::caret_at_end(app.active().url.clone()));
+                    }
+                }
                 Action::Go => {
-                    if let Some(input) = &self.input {
-                        app.navigate(input)?;
-                        self.input = None;
+                    if let Some(edit) = &self.edit {
+                        let Ok(address) = edit.submission() else {
+                            return Ok(());
+                        };
+                        app.navigate(address)?;
+                        self.edit = None;
                     }
                 }
                 Action::Restart(kind) => {
@@ -163,29 +170,111 @@ impl Companion {
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.approval.clear();
         let key = &event.keystroke;
-        match (key.modifiers.platform, key.key.as_str()) {
-            (true, "l" | "a") => self.input = Some(String::new()),
+        let platform = key.modifiers.platform;
+        match (platform, key.key.as_str()) {
+            // Cmd-L focuses the omnibox and selects the current address so the
+            // first keystroke replaces it. A click (Action::Edit) only focuses.
+            (true, "l") => self.begin_edit(true, cx),
             (true, "t") => self.act(&Action::New, cx),
             (true, "w") => self.act(&Action::Close, cx),
             (true, "q") => self.act(&Action::Quit, cx),
-            (true, "v") => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.input.get_or_insert_default().push_str(&text);
-                }
-            }
             (false, "enter") => self.act(&Action::Go, cx),
-            (false, "escape") => self.input = None,
-            (false, "backspace") => {
-                self.input.get_or_insert_default().pop();
-            }
-            (false, _) => {
-                if let Some(text) = &key.key_char {
-                    self.input.get_or_insert_default().push_str(text);
+            (false, "escape") => self.edit = None,
+            _ => match edit_key(platform, key.key.as_str()) {
+                EditKey::Backspace => self.with_edit(|edit| edit.backspace()),
+                EditKey::Delete => self.with_edit(|edit| edit.delete_forward()),
+                EditKey::Left => self.with_edit(|edit| edit.move_left()),
+                EditKey::Right => self.with_edit(|edit| edit.move_right()),
+                EditKey::Home => self.with_edit(|edit| edit.move_home()),
+                EditKey::End => self.with_edit(|edit| edit.move_end()),
+                EditKey::SelectAll => self.begin_edit(true, cx),
+                EditKey::Paste => {
+                    let item = cx.read_from_clipboard();
+                    if self.edit.is_none() {
+                        self.begin_edit(true, cx);
+                    }
+                    self.with_edit(|edit| edit.paste(item.as_ref()));
                 }
-            }
-            _ => {}
+                EditKey::None => {
+                    if !platform
+                        && let Some(text) = &key.key_char
+                        && !text.is_empty()
+                    {
+                        if self.edit.is_none() {
+                            // Typing without focusing first replaces the
+                            // displayed address, as the previous input did.
+                            self.begin_edit(true, cx);
+                        }
+                        self.with_edit(|edit| edit.insert(text));
+                    }
+                }
+            },
         }
         cx.notify();
+    }
+
+    fn begin_edit(&mut self, select_all: bool, _: &mut Context<Self>) {
+        match &mut self.edit {
+            Some(edit) if select_all => edit.select_all_now(),
+            Some(_) => {}
+            None => {
+                let url = self
+                    .shell
+                    .borrow()
+                    .as_ref()
+                    .map(|app| app.active().url.clone())
+                    .unwrap_or_default();
+                self.edit = Some(if select_all {
+                    AddressEdit::select_all(url)
+                } else {
+                    AddressEdit::caret_at_end(url)
+                });
+            }
+        }
+    }
+
+    fn with_edit(&mut self, apply: impl FnOnce(&mut AddressEdit)) {
+        if let Some(edit) = self.edit.as_mut() {
+            apply(edit);
+        }
+    }
+}
+
+fn address_field(
+    edit: Option<&AddressEdit>,
+    url: String,
+    cx: &mut Context<Companion>,
+) -> gpui::AnyElement {
+    let field = div()
+        .id("address-field")
+        .cursor_pointer()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .bg(rgb(0x1b2a3d))
+        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::Edit, cx)));
+    match edit {
+        Some(edit) => {
+            let mut field = field.flex().flex_wrap().items_center();
+            for span in edit.spans() {
+                field = match span {
+                    EditSpan::Caret => {
+                        // Block caret; the next keystroke replaces the selection.
+                        field.child(div().text_color(rgb(0xe6edf6)).child("▏"))
+                    }
+                    EditSpan::Text {
+                        text,
+                        selected: true,
+                    } => field.child(div().bg(rgb(0x365679)).child(text)),
+                    EditSpan::Text {
+                        text,
+                        selected: false,
+                    } => field.child(text),
+                };
+            }
+            field.into_any_element()
+        }
+        None => field.child(url).into_any_element(),
     }
 }
 
@@ -209,6 +298,7 @@ impl Render for Companion {
             return page;
         };
         let mut seq = 0usize;
+        let address = address_field(self.edit.as_ref(), app.active().url.clone(), cx);
         let mut button = |label: String, action: Action| {
             seq += 1;
             div()
@@ -297,18 +387,15 @@ impl Render for Companion {
                     ))
                     .child(button("Close".into(), Action::Close)),
             )
-            .child(button(
-                self.input
-                    .as_ref()
-                    .map(|s| format!("{s}▏"))
-                    .unwrap_or_else(|| active.url.clone()),
-                Action::Edit,
-            ))
+            .child(address)
             .child(
                 row()
                     .child(button("Go".into(), Action::Go))
                     .child("⌘L to enter an address • Return to go"),
             );
+        if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
+            page = page.child(div().text_color(rgb(0xffca76)).child(reason));
+        }
         if !self.message.is_empty() || app.notice.is_some() {
             page = page.child(
                 div()
@@ -494,7 +581,7 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                         Companion {
                             shell,
                             focus,
-                            input: None,
+                            edit: None,
                             message: String::new(),
                             approval: ApprovalIntent::default(),
                             restart,

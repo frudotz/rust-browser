@@ -162,12 +162,21 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 return Err("Agent profiles cannot use the interactive shell".into());
             }
         };
+        let profile_dir = session.launch().plan.user_data_dir.clone();
+        let (history, bookmarks, settings_store) = open_stores(kind, &profile_dir);
+        // Resolve the filter list before CEF starts: env always wins, otherwise an enabled
+        // setting. Ephemeral profiles only ever see store defaults here, so they stay off.
+        #[cfg(all(feature = "gpui-window", target_os = "macos"))]
+        crate::blocking::initialize(
+            &settings_store
+                .as_ref()
+                .map(|store| store.get().clone())
+                .unwrap_or_default(),
+        );
         if let Err(err) = engine.start(session.launch()) {
             session.launch().cleanup()?;
             return Err(err.into());
         }
-        let profile_dir = session.launch().plan.user_data_dir.clone();
-        let (history, bookmarks, settings_store) = open_stores(kind, &profile_dir);
         let mut app = Self {
             session,
             engine,

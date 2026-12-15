@@ -350,7 +350,6 @@ pub(crate) mod native {
     }
     impl BrowserEngineAdapter for CefRuntimeAdapter {
         fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()> {
-            crate::blocking::initialize();
             let plan = &launch.plan;
             let mut args = vec![CString::new(
                 std::env::current_exe()?.as_os_str().as_encoded_bytes(),

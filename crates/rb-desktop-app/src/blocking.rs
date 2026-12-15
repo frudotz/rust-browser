@@ -68,8 +68,8 @@ static ALLOWED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(feature = "gpui-window", target_os = "macos"))]
-pub(crate) fn initialize() {
-    let Some(path) = std::env::var_os("RB_CEF_FILTER_LIST") else {
+pub(crate) fn initialize(settings: &rb_storage::settings::Settings) {
+    let Some(path) = resolve_filter_path(std::env::var_os("RB_CEF_FILTER_LIST"), settings) else {
         return;
     };
     let loaded = catch_unwind(|| load_list(path.as_ref()));
@@ -78,6 +78,21 @@ pub(crate) fn initialize() {
     } else {
         eprintln!("CEF content filter initialization failed, continuing without filtering");
     }
+}
+
+// The environment variable always wins so operators keep the documented override. Settings
+// apply only when they explicitly enable blocking, and still pass the same load validation.
+fn resolve_filter_path(
+    env: Option<std::ffi::OsString>,
+    settings: &rb_storage::settings::Settings,
+) -> Option<std::path::PathBuf> {
+    if let Some(env) = env {
+        return Some(env.into());
+    }
+    if settings.content_blocking_enabled {
+        return settings.content_blocking_list_path.clone();
+    }
+    None
 }
 
 // Only use trusted lists. Input limits do not bound engine construction or matching work.
@@ -346,6 +361,83 @@ mod tests {
         let (blocked, allowed) = counts().unwrap();
         assert!(blocked >= 2 && allowed >= 3);
         report_errors();
+    }
+
+    fn settings(enabled: bool, path: Option<&str>) -> rb_storage::settings::Settings {
+        rb_storage::settings::Settings {
+            content_blocking_enabled: enabled,
+            content_blocking_list_path: path.map(std::path::PathBuf::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filter_path_precedence_table() {
+        let env = || Some(std::ffi::OsString::from("/env/list"));
+        assert_eq!(
+            resolve_filter_path(env(), &settings(true, Some("/settings/list"))),
+            Some(std::path::PathBuf::from("/env/list"))
+        );
+        assert_eq!(
+            resolve_filter_path(env(), &settings(false, None)),
+            Some(std::path::PathBuf::from("/env/list"))
+        );
+        assert_eq!(
+            resolve_filter_path(None, &settings(true, Some("/settings/list"))),
+            Some(std::path::PathBuf::from("/settings/list"))
+        );
+        assert_eq!(resolve_filter_path(None, &settings(true, None)), None);
+        assert_eq!(
+            resolve_filter_path(None, &settings(false, Some("/settings/list"))),
+            None
+        );
+        assert_eq!(resolve_filter_path(None, &settings(false, None)), None);
+    }
+
+    // Mutation proof: reversing precedence so settings win must fail this test.
+    #[test]
+    fn mutation_proof_env_beats_enabled_settings() {
+        assert_eq!(
+            resolve_filter_path(
+                Some(std::ffi::OsString::from("/env/list")),
+                &settings(true, Some("/settings/list"))
+            ),
+            Some(std::path::PathBuf::from("/env/list"))
+        );
+    }
+
+    // Mutation proof: dropping the enabled check must fail this test.
+    #[test]
+    fn mutation_proof_disabled_flag_ignores_settings_path() {
+        assert_eq!(
+            resolve_filter_path(None, &settings(false, Some("/settings/list"))),
+            None
+        );
+        assert_eq!(
+            resolve_filter_path(None, &settings(true, Some("/settings/list"))),
+            Some(std::path::PathBuf::from("/settings/list"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_settings_path_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.list");
+        let resolved = resolve_filter_path(None, &settings(true, missing.to_str()));
+        assert_eq!(resolved.as_deref(), Some(missing.as_path()));
+        assert!(load_list(resolved.as_ref().unwrap()).is_none());
+        let empty = dir.path().join("empty.list");
+        std::fs::write(&empty, "  \n").unwrap();
+        assert!(load_list(&empty).is_none());
+    }
+
+    #[test]
+    fn ephemeral_defaults_leave_blocking_off() {
+        assert_eq!(
+            resolve_filter_path(None, &rb_storage::settings::Settings::default()),
+            None
+        );
     }
 
     #[test]

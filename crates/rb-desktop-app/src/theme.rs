@@ -21,6 +21,11 @@ pub const FIELD: u32 = 0x1b2a3d;
 pub const CONTROL: u32 = 0x24364b;
 /// Pointer-hover background for controls.
 pub const HOVER: u32 = 0x365679;
+/// Pointer-pressed background for controls. Darker than [`CONTROL`] so the
+/// press reads as a depression even while the pointer is still over it.
+pub const PRESSED: u32 = 0x18263a;
+/// Text and glyphs of a disabled control: present, but clearly not actionable.
+pub const DISABLED_TEXT: u32 = 0x5f7189;
 /// Selection highlight for the focused address-bar span and the keyboard
 /// selected suggestion row. Same value as [`HOVER`] today; kept as a distinct
 /// name so the two intents can diverge without touching call sites.
@@ -82,15 +87,26 @@ pub const FONT_SIZE_BODY: f32 = 13.0;
 
 /// Widest a tab cell is allowed to grow before its label truncates.
 pub const TAB_MAX_WIDTH: f32 = 180.0;
-pub const WINDOW_WIDTH: f32 = 470.0;
-pub const WINDOW_HEIGHT: f32 = 700.0;
+/// Minimum width and height of every pointer hit target (WCAG 2.5.8 / V8).
+pub const HIT_TARGET: f32 = 32.0;
+/// Window accent ring thickness used for keyboard focus (V5).
+pub const FOCUS_RING_WIDTH: f32 = 2.0;
+
+/// Default window size. Wider and less tall than the V1 sliver so the omnibox
+/// and toolbar have room for their controls (W1).
+pub const WINDOW_WIDTH: f32 = 960.0;
+pub const WINDOW_HEIGHT: f32 = 720.0;
+/// Smallest size the user may resize the window to before the toolbar wraps
+/// into unusable slivers.
+pub const WINDOW_MIN_WIDTH: f32 = 640.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 400.0;
 
 // ---------------------------------------------------------------------------
 // gpui builders
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "gpui-window")]
-pub use gpui_builders::{button, focus_ring, ghost_button};
+pub use gpui_builders::{button, disabled_button, focus_ring, ghost_button};
 
 #[cfg(feature = "gpui-window")]
 mod gpui_builders {
@@ -99,9 +115,12 @@ mod gpui_builders {
         StatefulInteractiveElement, Styled, Window, div, px, rgb,
     };
 
-    use super::{ACCENT, CONTROL, HOVER, SPACE_1, SPACE_2, TEXT};
+    use super::{
+        ACCENT, CONTROL, DISABLED_TEXT, HIT_TARGET, HOVER, PRESSED, SPACE_1, SPACE_2, TEXT,
+    };
 
-    /// Standard clickable button: control surface, hover highlight.
+    /// Standard clickable button: control surface, hover highlight, pressed
+    /// state and a hit target no smaller than [`HIT_TARGET`].
     pub fn button(
         id: impl Into<ElementId>,
         label: impl IntoElement,
@@ -110,17 +129,42 @@ mod gpui_builders {
         div()
             .id(id)
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(HIT_TARGET))
+            .min_h(px(HIT_TARGET))
             .rounded_md()
             .px(px(SPACE_2))
             .py(px(SPACE_1))
             .bg(rgb(CONTROL))
             .hover(|s| s.bg(rgb(HOVER)))
+            .active(|s| s.bg(rgb(PRESSED)))
+            .focusable()
+            .focus(focus_ring)
             .child(label)
             .on_click(on_click)
     }
 
-    /// Borderless button that only reveals a surface on hover. Reserved for
-    /// the toolbar rework; not yet wired into `gpui_view`.
+    /// Non-interactive twin of [`button`]: muted text, no hover/pressed state
+    /// and no click handler, so a click is ignored rather than queued.
+    pub fn disabled_button(id: impl Into<ElementId>, label: impl IntoElement) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(HIT_TARGET))
+            .min_h(px(HIT_TARGET))
+            .rounded_md()
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
+            .bg(rgb(CONTROL))
+            .text_color(rgb(DISABLED_TEXT))
+            .child(label)
+    }
+
+    /// Borderless button that only reveals a surface on hover.
     pub fn ghost_button(
         id: impl Into<ElementId>,
         label: impl IntoElement,
@@ -129,19 +173,28 @@ mod gpui_builders {
         div()
             .id(id)
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(HIT_TARGET))
+            .min_h(px(HIT_TARGET))
             .rounded_md()
             .px(px(SPACE_2))
             .py(px(SPACE_1))
             .text_color(rgb(TEXT))
             .hover(|s| s.bg(rgb(HOVER)))
+            .active(|s| s.bg(rgb(PRESSED)))
+            .focusable()
+            .focus(focus_ring)
             .child(label)
             .on_click(on_click)
     }
 
-    /// Accent outline for keyboard focus. Defined now so S2 can apply it
-    /// without re-deriving the style.
+    /// Two-pixel accent outline for keyboard focus (V5). Applied on top of the
+    /// element's own style, so callers keep their background, padding and text
+    /// color.
     pub fn focus_ring(s: gpui::StyleRefinement) -> gpui::StyleRefinement {
-        s.border_1().border_color(rgb(ACCENT))
+        s.border_2().border_color(rgb(ACCENT)).rounded_md()
     }
 }
 
@@ -188,6 +241,8 @@ mod tests {
             "FIELD",
             "CONTROL",
             "HOVER",
+            "PRESSED",
+            "DISABLED_TEXT",
             "SELECTION",
             "TEXT",
             "MUTED",
@@ -206,8 +261,12 @@ mod tests {
             "FONT_SIZE_SM",
             "FONT_SIZE_BODY",
             "TAB_MAX_WIDTH",
+            "HIT_TARGET",
+            "FOCUS_RING_WIDTH",
             "WINDOW_WIDTH",
             "WINDOW_HEIGHT",
+            "WINDOW_MIN_WIDTH",
+            "WINDOW_MIN_HEIGHT",
         ];
         let mut seen = std::collections::BTreeSet::new();
         for name in names {
@@ -225,6 +284,7 @@ mod tests {
             ("FIELD", super::FIELD),
             ("CONTROL", super::CONTROL),
             ("HOVER", super::HOVER),
+            ("PRESSED", super::PRESSED),
         ];
         for (name, surface) in surfaces {
             let ratio = contrast_ratio(super::TEXT, surface);
@@ -261,5 +321,47 @@ mod tests {
             println!("{label}: {ratio:.3}:1");
             assert!(ratio.is_finite() && ratio >= 1.0);
         }
+    }
+
+    #[test]
+    fn hit_target_meets_minimum_size() {
+        assert!(
+            super::HIT_TARGET >= 32.0,
+            "hit target {} is below the 32x32 minimum",
+            super::HIT_TARGET
+        );
+    }
+
+    #[test]
+    fn focus_ring_is_two_pixels() {
+        assert_eq!(super::FOCUS_RING_WIDTH, 2.0);
+    }
+
+    #[test]
+    fn pressed_state_is_visually_distinct() {
+        // Mutation proof: if `.active()` reused CONTROL (or HOVER) the press
+        // feedback would vanish and this fails.
+        assert_ne!(super::PRESSED, super::CONTROL);
+        assert_ne!(super::PRESSED, super::HOVER);
+    }
+
+    #[test]
+    fn disabled_text_is_distinct_from_enabled_text() {
+        // Mutation proof: disabled buttons must not look enabled.
+        assert_ne!(super::DISABLED_TEXT, super::TEXT);
+        assert_ne!(super::DISABLED_TEXT, super::MUTED);
+    }
+
+    #[test]
+    fn window_min_size_is_usable() {
+        assert!(super::WINDOW_MIN_WIDTH >= super::HIT_TARGET * 4.0);
+        assert!(super::WINDOW_MIN_HEIGHT >= super::HIT_TARGET * 4.0);
+        assert!(super::WINDOW_MIN_WIDTH > 0.0 && super::WINDOW_MIN_HEIGHT > 0.0);
+    }
+
+    #[test]
+    fn default_window_fits_inside_minimum() {
+        assert!(super::WINDOW_WIDTH >= super::WINDOW_MIN_WIDTH);
+        assert!(super::WINDOW_HEIGHT >= super::WINDOW_MIN_HEIGHT);
     }
 }

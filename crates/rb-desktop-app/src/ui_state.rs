@@ -75,6 +75,101 @@ pub fn normalize_address(raw: &str) -> Result<String, &'static str> {
     Ok(url.into())
 }
 
+/// Upper bound on the address text either security helper will look at. Real
+/// addresses are far shorter; the cap keeps a hostile 100k-char paste cheap to
+/// classify and impossible to panic on (slicing always lands on a boundary).
+pub const MAX_SECURITY_URL_CHARS: usize = 4096;
+
+/// What the omnibox should say about the active page's transport.
+///
+/// Derived only from the real parsed scheme, never from a prefix match, so
+/// `https.evil`, `httpss:` and friends cannot masquerade as secure. `Other`
+/// covers unknown schemes (`javascript:`, `data:`, `file:`, `ftp:`), relative
+/// junk and anything `Url::parse` rejects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressSecurity {
+    Secure,
+    Insecure,
+    Internal,
+    Other,
+    Editing,
+}
+
+fn security_input(url: &str) -> &str {
+    let url = url.trim();
+    match url.char_indices().nth(MAX_SECURITY_URL_CHARS) {
+        Some((end, _)) => &url[..end],
+        None => url,
+    }
+}
+
+/// Classify the address currently shown in the omnibox.
+///
+/// While the user edits, the chip is suppressed (`Editing`) because a
+/// half-typed address describes no page. Otherwise the decision comes from
+/// [`Url::parse`], which lowercases the scheme and punycodes IDN hosts, so a
+/// lookalike scheme (`httpss:`) or an unparseable `https.evil` is `Other`.
+/// Note a userinfo trap like `https://example.com@evil.com` *is* HTTPS and
+/// stays `Secure`; the chip describes the transport, while [`display_parts`]
+/// makes the real host (`evil.com`) the emphasised one.
+pub fn address_security(url: &str, editing: bool) -> AddressSecurity {
+    if editing {
+        return AddressSecurity::Editing;
+    }
+    let input = security_input(url);
+    if input.is_empty() {
+        return AddressSecurity::Other;
+    }
+    match Url::parse(input) {
+        Ok(parsed) => match parsed.scheme() {
+            "https" => AddressSecurity::Secure,
+            "http" => AddressSecurity::Insecure,
+            "about" => AddressSecurity::Internal,
+            _ => AddressSecurity::Other,
+        },
+        Err(_) => AddressSecurity::Other,
+    }
+}
+
+/// Split an address into `(scheme_prefix, host, rest)` for display.
+///
+/// The host is the parsed one, in ASCII/punycode form, so homograph IDNs render
+/// as `xn--…` rather than visually confusable Unicode. Userinfo and password are
+/// deliberately dropped from the visible string: only scheme, host (with port)
+/// and path/query/fragment survive. Junk that does not parse collapses into
+/// `rest` with no emphasised host, and every input is capped at
+/// [`MAX_SECURITY_URL_CHARS`].
+pub fn display_parts(url: &str) -> (String, String, String) {
+    let input = security_input(url);
+    match Url::parse(input) {
+        Ok(parsed) => {
+            let scheme = parsed.scheme();
+            if let Some(host) = parsed.host_str() {
+                let host = match parsed.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                };
+                let mut rest = parsed.path().to_owned();
+                if let Some(query) = parsed.query() {
+                    rest.push('?');
+                    rest.push_str(query);
+                }
+                if let Some(fragment) = parsed.fragment() {
+                    rest.push('#');
+                    rest.push_str(fragment);
+                }
+                (format!("{scheme}://"), host, rest)
+            } else {
+                // Non-hierarchical or hostless scheme (`about:blank`,
+                // `mailto:…`): show the scheme and the remainder verbatim.
+                let rest = input.split_once(':').map_or("", |(_, rest)| rest);
+                (format!("{scheme}:"), String::new(), rest.to_owned())
+            }
+        }
+        Err(_) => (String::new(), String::new(), input.to_owned()),
+    }
+}
+
 #[test]
 fn address_policy() {
     assert_eq!(
@@ -1723,4 +1818,215 @@ mod page_tests {
     check!(minus, page_key("-", true), Some(Zoom(-1)));
     check!(zero, page_key("0", true), Some(Zoom(0)));
     check!(plain_zero, page_key("0", false), None);
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::{AddressSecurity::*, MAX_SECURITY_URL_CHARS, address_security, display_parts};
+
+    #[test]
+    fn https_is_secure() {
+        assert_eq!(address_security("https://example.com/a?b=c", false), Secure);
+    }
+
+    #[test]
+    fn uppercase_scheme_is_secure() {
+        assert_eq!(address_security("HTTPS://Example.COM/Path", false), Secure);
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_ignored() {
+        assert_eq!(address_security("  https://example.com  ", false), Secure);
+        assert_eq!(
+            address_security("\u{a0}https://example.com\t", false),
+            Secure
+        );
+    }
+
+    #[test]
+    fn http_is_insecure() {
+        assert_eq!(address_security("http://example.com/", false), Insecure);
+    }
+
+    #[test]
+    fn uppercase_http_is_insecure() {
+        // Mutation proof #1: a classifier that matched the literal lowercase
+        // scheme, or fell through to Other for uppercase, fails here.
+        assert_eq!(address_security("HTTP://example.com/", false), Insecure);
+    }
+
+    #[test]
+    fn about_blank_is_internal() {
+        assert_eq!(address_security("about:blank", false), Internal);
+        assert_eq!(address_security("ABOUT:BLANK", false), Internal);
+    }
+
+    #[test]
+    fn about_scheme_is_internal() {
+        assert_eq!(address_security("about:config", false), Internal);
+    }
+
+    #[test]
+    fn empty_is_other() {
+        assert_eq!(address_security("", false), Other);
+        assert_eq!(address_security("   ", false), Other);
+    }
+
+    #[test]
+    fn plain_text_is_other() {
+        assert_eq!(address_security("search terms", false), Other);
+        assert_eq!(address_security("example.com", false), Other);
+    }
+
+    #[test]
+    fn javascript_is_other() {
+        assert_eq!(address_security("javascript:alert(1)", false), Other);
+        assert_eq!(address_security("JavaScript:alert(1)", false), Other);
+    }
+
+    #[test]
+    fn data_is_other() {
+        assert_eq!(address_security("data:text/html,<b>x</b>", false), Other);
+    }
+
+    #[test]
+    fn file_is_other() {
+        assert_eq!(address_security("file:///etc/passwd", false), Other);
+    }
+
+    #[test]
+    fn mailto_and_ftp_are_other() {
+        assert_eq!(address_security("mailto:a@b.example", false), Other);
+        assert_eq!(address_security("ftp://example.com/", false), Other);
+    }
+
+    #[test]
+    fn lookalike_domain_is_not_secure() {
+        // Mutation proof #2: prefix matching or `starts_with("https")` would
+        // call this secure; parsing the scheme does not.
+        assert_eq!(address_security("https.evil", false), Other);
+        assert_eq!(address_security("https.evil.com/login", false), Other);
+    }
+
+    #[test]
+    fn lookalike_scheme_is_not_secure() {
+        assert_eq!(address_security("httpss://evil.com", false), Other);
+        assert_eq!(address_security("htps://evil.com", false), Other);
+    }
+
+    #[test]
+    fn single_slash_https_is_a_real_https_url() {
+        // `https:/evil.com` is not a lookalike scheme: the parser normalises it
+        // to `https://evil.com`, which really is HTTPS to host `evil.com`.
+        assert_eq!(address_security("https:/evil.com", false), Secure);
+        let (prefix, host, _) = display_parts("https:/evil.com");
+        assert_eq!(prefix, "https://");
+        assert_eq!(host, "evil.com");
+    }
+
+    #[test]
+    fn scheme_only_is_not_secure() {
+        assert_ne!(address_security("https:", false), Secure);
+    }
+
+    #[test]
+    fn editing_always_wins() {
+        assert_eq!(address_security("https://example.com", true), Editing);
+        assert_eq!(address_security("junk", true), Editing);
+        assert_eq!(address_security("", true), Editing);
+    }
+
+    #[test]
+    fn userinfo_trap_keeps_true_scheme() {
+        // The transport really is HTTPS even though the host is evil.com.
+        assert_eq!(
+            address_security("https://example.com@evil.com/", false),
+            Secure
+        );
+    }
+
+    #[test]
+    fn userinfo_trap_shows_real_host() {
+        let (prefix, host, rest) = display_parts("https://example.com@evil.com/login");
+        assert_eq!(prefix, "https://");
+        assert_eq!(host, "evil.com");
+        assert_eq!(rest, "/login");
+    }
+
+    #[test]
+    fn password_is_never_displayed() {
+        let (prefix, host, rest) = display_parts("https://user:secret@example.com/");
+        assert_eq!(prefix, "https://");
+        assert_eq!(host, "example.com");
+        assert_eq!(rest, "/");
+        assert!(!prefix.contains("secret") && !host.contains("secret") && !rest.contains("secret"));
+    }
+
+    #[test]
+    fn display_parts_splits_https() {
+        let (prefix, host, rest) = display_parts("https://example.com/path?q=1#top");
+        assert_eq!(prefix, "https://");
+        assert_eq!(host, "example.com");
+        assert_eq!(rest, "/path?q=1#top");
+    }
+
+    #[test]
+    fn display_parts_keeps_port() {
+        let (prefix, host, rest) = display_parts("http://localhost:8080/x");
+        assert_eq!(prefix, "http://");
+        assert_eq!(host, "localhost:8080");
+        assert_eq!(rest, "/x");
+    }
+
+    #[test]
+    fn display_parts_lowercases_and_strips_whitespace() {
+        let (_, host, _) = display_parts("  HTTPS://EXAMPLE.COM/  ");
+        assert_eq!(host, "example.com");
+    }
+
+    #[test]
+    fn display_parts_idn_is_punycode() {
+        // Homograph avoidance: Unicode host is shown in ASCII/punycode form.
+        let (_, host, _) = display_parts("https://bücher.example/");
+        assert_eq!(host, "xn--bcher-kva.example");
+        assert!(host.is_ascii());
+    }
+
+    #[test]
+    fn display_parts_about_has_no_host() {
+        let (prefix, host, rest) = display_parts("about:blank");
+        assert_eq!(prefix, "about:");
+        assert_eq!(host, "");
+        assert_eq!(rest, "blank");
+    }
+
+    #[test]
+    fn display_parts_junk_has_no_host() {
+        let (prefix, host, rest) = display_parts("https.evil");
+        assert_eq!(prefix, "");
+        assert_eq!(host, "");
+        assert_eq!(rest, "https.evil");
+    }
+
+    #[test]
+    fn huge_input_never_panics_and_is_capped() {
+        let huge = format!("https://example.com/{}", "a".repeat(100_000));
+        assert_eq!(address_security(&huge, false), Secure);
+        let (_, host, rest) = display_parts(&huge);
+        assert_eq!(host, "example.com");
+        assert!(rest.chars().count() <= MAX_SECURITY_URL_CHARS);
+        // And a huge unbroken junk string whose truncation could split a char.
+        let junk = "é".repeat(100_000);
+        assert_eq!(address_security(&junk, false), Other);
+        let (_, _, rest) = display_parts(&junk);
+        assert!(rest.chars().count() <= MAX_SECURITY_URL_CHARS);
+    }
+
+    #[test]
+    fn empty_display_parts_are_empty() {
+        assert_eq!(
+            display_parts(""),
+            (String::new(), String::new(), String::new())
+        );
+    }
 }

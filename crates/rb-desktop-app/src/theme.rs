@@ -203,6 +203,8 @@ mod gpui_builders {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+// These checks intentionally assert properties of the design constants.
+#[allow(clippy::assertions_on_constants)]
 mod tests {
     /// sRGB channel value (0..=255) to linear light.
     fn channel_to_linear(value: u8) -> f64 {

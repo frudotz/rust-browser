@@ -426,8 +426,15 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let address = self.address(input)?;
         self.control(Command::Navigate(&address))
     }
+    pub fn active_zoom(&self) -> f64 {
+        self.engine.zoom(self.active().id)
+    }
     pub fn control(&mut self, command: Command<'_>) -> Result<()> {
+        let target = self.active().id;
         self.poll()?;
+        if matches!(command, Command::Zoom(_)) && self.active().id != target {
+            return Err("Active tab changed".into());
+        }
         if self.active().is_suspended {
             return Err("Select this suspended tab first".into());
         }
@@ -438,6 +445,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             Command::Navigate(url) => {
                 normalize_address(url)?;
             }
+            Command::Zoom(-3..=5) => {}
             Command::Back | Command::Forward | Command::Stop | Command::Reload => {}
             _ => return Err("Invalid navigation control".into()),
         }
@@ -854,6 +862,8 @@ mod tests {
     struct ScriptedEngine {
         events: VecDeque<(u64, Event)>,
         open: Vec<u64>,
+        hosts: std::collections::HashMap<u64, String>,
+        levels: std::collections::HashMap<String, i8>,
         fail_navigate: bool,
         downloading: bool,
         hold_discard: bool,
@@ -865,6 +875,9 @@ mod tests {
     }
 
     impl BrowserEngineAdapter for ScriptedEngine {
+        fn zoom(&self, tab: u64) -> f64 {
+            f64::from(*self.levels.get(&self.hosts[&tab]).unwrap_or(&0))
+        }
         fn pending_download(&self, _: u64) -> bool {
             self.download_checks.set(self.download_checks.get() + 1);
             self.downloading
@@ -875,7 +888,20 @@ mod tests {
         }
 
         fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
+            if let Command::Open(url) | Command::Navigate(url) = command {
+                self.hosts.insert(
+                    tab,
+                    url::Url::parse(url)
+                        .unwrap()
+                        .host_str()
+                        .unwrap_or_default()
+                        .into(),
+                );
+            }
             match command {
+                Command::Zoom(level) => {
+                    self.levels.insert(self.hosts[&tab].clone(), level);
+                }
                 Command::Open(url) => {
                     self.opened_in.push((tab, self.storage.clone()));
                     if !self.open.contains(&tab) {

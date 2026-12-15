@@ -8,9 +8,9 @@ use crate::{
     suggest::{Suggestion, SuggestionKind},
     tab_strip::{StripShortcut, cycle_tab_id, nth_tab_id, strip_rows, strip_shortcut},
     ui_state::{
-        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, SETTINGS_PRIVATE_NOTICE,
-        SettingsRow, SuggestionNav, cycle_search_engine, edit_key, settings_row_note,
-        settings_row_value, toggle_setting, truncate_label,
+        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
+        SettingsRow, SuggestionNav, cycle_search_engine, edit_key, page_key, settings_row_note,
+        settings_row_value, toggle_setting, truncate_label, zoom_percent, zoom_step,
     },
 };
 use gpui::{
@@ -24,6 +24,7 @@ type Shell = Controller<CefRuntimeAdapter>;
 struct Companion {
     shell: Rc<RefCell<Option<Shell>>>,
     focus: FocusHandle,
+    zoom_label: Option<(u64, std::time::Instant)>,
     edit: Option<AddressEdit>,
     message: String,
     approval: ApprovalIntent,
@@ -248,6 +249,25 @@ impl Companion {
         }
         cx.notify();
     }
+    fn page_input(&mut self, event: &KeyDownEvent, _: &mut Context<Self>) -> Result<bool> {
+        let key = &event.keystroke;
+        let command = key.modifiers.platform || key.modifiers.control;
+        let mut guard = self.shell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let id = app.active().id;
+        match page_key(&key.key, command) {
+            Some(PageKey::Zoom(delta)) => {
+                let level = zoom_step(app.active_zoom().round() as i8, delta);
+                app.control(Command::Zoom(level))?;
+                self.zoom_label = Some((id, std::time::Instant::now()));
+            }
+            None => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.approval.clear();
         let key = &event.keystroke;
@@ -302,6 +322,18 @@ impl Companion {
             if !platform && key.key == "right" {
                 self.act(&Action::SettingsCycle(true), cx);
                 return;
+            }
+        }
+        if !self.settings_open {
+            match self.page_input(event, cx) {
+                Ok(false) => {}
+                result => {
+                    if let Err(error) = result {
+                        self.message = error.to_string();
+                    }
+                    cx.notify();
+                    return;
+                }
             }
         }
         // Tab-strip shortcuts (Cmd-T/W/Tab/1..9) resolve against the live tab
@@ -785,6 +817,15 @@ impl Render for Companion {
             .child(row().child(button("Go".into(), Action::Go)).child(
                 "⌘L to enter an address • Return to go • ⌘T new tab • ⌘W close • ⌘Tab cycle",
             ));
+        if let Some((id, _)) = self.zoom_label
+            && id == active.id
+        {
+            page = page.child(
+                div()
+                    .text_sm()
+                    .child(format!("Host zoom {}", zoom_percent(app.active_zoom()))),
+            );
+        }
         if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
             page = page.child(div().text_color(rgb(0xffca76)).child(reason));
         }
@@ -1037,6 +1078,12 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                                     .update(cx, |this: &mut Companion, cx| {
                                         let mut guard = this.shell.borrow_mut();
                                         let Some(app) = guard.as_mut() else { return };
+                                        if this.zoom_label.is_some_and(|(_, start)| {
+                                            start.elapsed() >= Duration::from_secs(2)
+                                        }) {
+                                            this.zoom_label = None;
+                                            cx.notify();
+                                        }
                                         match app.poll() {
                                             Ok(false) => {}
                                             Ok(true) => cx.notify(),
@@ -1065,6 +1112,7 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             settings_open: false,
                             settings_homepage: None,
                             settings_error: None,
+                            zoom_label: None,
                         }
                     })
                 },

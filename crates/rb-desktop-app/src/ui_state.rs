@@ -1352,3 +1352,59 @@ fn settings_row_values_never_panic_for_a_default_document() {
         let _ = settings_row_note(&settings, row);
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKey {
+    Zoom(i8),
+}
+
+pub fn page_key(key: &str, command: bool) -> Option<PageKey> {
+    match (command, key) {
+        (true, "+" | "=") => Some(PageKey::Zoom(1)),
+        (true, "-" | "_") => Some(PageKey::Zoom(-1)),
+        (true, "0") => Some(PageKey::Zoom(0)),
+        _ => None,
+    }
+}
+
+pub fn zoom_step(level: i8, delta: i8) -> i8 {
+    if delta == 0 {
+        0
+    } else {
+        level.saturating_add(delta.signum()).clamp(-3, 5)
+    }
+}
+
+pub fn zoom_percent(level: impl Into<f64>) -> String {
+    format!("{:.0}%", 100.0 * 1.2_f64.powf(level.into()))
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::{PageKey::*, page_key, zoom_percent, zoom_step};
+    macro_rules! check {
+        ($name:ident, $actual:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!($actual, $expected);
+            }
+        };
+    }
+    check!(upper, zoom_step(5, 1), 5);
+    check!(lower, zoom_step(-3, -1), -3);
+    check!(to_upper, zoom_step(4, 1), 5);
+    check!(to_lower, zoom_step(-2, -1), -3);
+    check!(reset_positive, zoom_step(5, 0), 0);
+    check!(reset_negative, zoom_step(-3, 0), 0);
+    check!(single_step, zoom_step(0, 100), 1);
+    check!(normal, zoom_percent(0), "100%");
+    check!(smaller, zoom_percent(-1), "83%");
+    check!(larger, zoom_percent(1), "120%");
+    check!(max_percent, zoom_percent(5), "249%");
+    check!(min_percent, zoom_percent(-3), "58%");
+    check!(plus, page_key("+", true), Some(Zoom(1)));
+    check!(equals, page_key("=", true), Some(Zoom(1)));
+    check!(minus, page_key("-", true), Some(Zoom(-1)));
+    check!(zero, page_key("0", true), Some(Zoom(0)));
+    check!(plain_zero, page_key("0", false), None);
+}

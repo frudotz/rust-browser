@@ -513,7 +513,19 @@ extern "C" int rb_pending_download(uint64_t id) {
                   [id](const auto& entry) { return entry.second.tab == id; });
 }
 
-extern "C" int rb_command(uint64_t id, int op, const char* url) {
+// Chromium owns host zoom. Never copy it between WebContents on activation.
+extern "C" double rb_zoom(uint64_t id) {
+  auto it = tabs.find(id);
+  if (stopped || it == tabs.end() || !it->second.browser) return 0;
+  auto* b = it->second.browser;
+  auto* host = b->get_host(b);
+  if (!host) return 0;
+  double level = host->get_zoom_level(host);
+  release(host);
+  return level;
+}
+
+extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
   if (stopped || (terminating && op != 3)) return 0;
   if (op == 0) {
     if (tabs.count(id)) return 0;
@@ -590,6 +602,14 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     case 5: b->go_forward(b); break;
     case 6: b->reload(b); break;
     case 7: b->stop_load(b); break;
+    case 13: {
+      if (level < -3 || level > 5) return 0;
+      auto* host = b->get_host(b);
+      if (!host) return 0;
+      host->set_zoom_level(host, level);
+      release(host);
+      break;
+    }
     default: return 0;
   }
   return 1;

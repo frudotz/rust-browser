@@ -14,6 +14,7 @@ pub enum Command<'a> {
     Forward,
     Reload,
     Stop,
+    Zoom(i8),
 }
 
 pub enum Event {
@@ -39,6 +40,9 @@ pub enum Event {
 pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
+    fn zoom(&self, _tab: u64) -> f64 {
+        0.0
+    }
     fn pending_download(&self, _tab: u64) -> bool {
         true
     }
@@ -271,7 +275,8 @@ pub(crate) mod native {
             user: *const c_char,
             pass: *const c_char,
         ) -> i32;
-        fn rb_command(id: u64, op: i32, url: *const c_char) -> i32;
+        fn rb_zoom(id: u64) -> f64;
+        fn rb_command(id: u64, op: i32, url: *const c_char, level: i32) -> i32;
         fn rb_shutdown() -> i32;
         fn rb_list_open_tabs(out: *mut u64, capacity: usize) -> usize;
     }
@@ -430,9 +435,18 @@ pub(crate) mod native {
                 Command::Forward => (5, ""),
                 Command::Reload => (6, ""),
                 Command::Stop => (7, ""),
+                Command::Zoom(_) => (13, ""),
+            };
+            let level = if let Command::Zoom(level) = command {
+                i32::from(level)
+            } else {
+                0
             };
             let url = CString::new(url)?;
-            success(unsafe { rb_command(tab, op, url.as_ptr()) })
+            success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
+        }
+        fn zoom(&self, tab: u64) -> f64 {
+            unsafe { rb_zoom(tab) }
         }
         fn pending_download(&self, tab: u64) -> bool {
             // SAFETY: Called on the CEF UI thread with a scalar ID. The bridge checks membership.

@@ -11,8 +11,8 @@ use crate::{
     ui_state::{
         AddressEdit, ApprovalIntent, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
         SettingsRow, SuggestionNav, TabCommand, cycle_search_engine, edit_key, page_key,
-        settings_row_note, settings_row_value, tab_command, toggle_setting, truncate_label,
-        zoom_percent, zoom_step,
+        settings_row_note, settings_row_value, tab_command, toggle_setting, toolbar_state,
+        truncate_label, zoom_percent, zoom_step,
     },
 };
 use gpui::{
@@ -526,7 +526,10 @@ fn address_field(
         .rounded_md()
         .px(px(theme::SPACE_2))
         .py(px(theme::SPACE_1))
+        .min_h(px(theme::HIT_TARGET))
         .bg(rgb(theme::FIELD))
+        .focusable()
+        .focus(theme::focus_ring)
         .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::Edit, cx)));
     let field = match edit {
         Some(edit) => {
@@ -559,12 +562,16 @@ fn address_field(
         .rounded_md()
         .px(px(theme::SPACE_2))
         .py(px(theme::SPACE_1))
+        .min_w(px(theme::HIT_TARGET))
+        .min_h(px(theme::HIT_TARGET))
         .text_color(if bookmarked {
             rgb(theme::ACCENT)
         } else {
             rgb(theme::MUTED)
         })
         .hover(|s| s.bg(rgb(theme::HOVER)))
+        .focusable()
+        .focus(theme::focus_ring)
         .child(if bookmarked { "★" } else { "☆" })
         .on_click(
             cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::ToggleBookmark, cx)),
@@ -606,7 +613,10 @@ fn address_field(
                 .cursor_pointer()
                 .px(px(theme::SPACE_2))
                 .py(px(theme::SPACE_1))
+                .min_h(px(theme::HIT_TARGET))
                 .hover(|s| s.bg(rgb(theme::HOVER)))
+                .focusable()
+                .focus(theme::focus_ring)
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     this.act(&Action::Open(target.clone()), cx)
                 }))
@@ -650,8 +660,15 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             .cursor_pointer()
             .rounded_md()
             .px(px(theme::SPACE_1))
+            .min_w(px(theme::HIT_TARGET))
+            .min_h(px(theme::HIT_TARGET))
+            .flex()
+            .items_center()
+            .justify_center()
             .text_color(rgb(theme::MUTED))
             .hover(|s| s.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
+            .focusable()
+            .focus(theme::focus_ring)
             .child("×")
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                 this.act(&Action::CloseTab(row.id), cx);
@@ -662,6 +679,7 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             .rounded_md()
             .px(px(theme::SPACE_2))
             .py(px(theme::SPACE_1))
+            .min_h(px(theme::HIT_TARGET))
             .max_w(px(theme::TAB_MAX_WIDTH))
             .truncate()
             .bg(if row.is_active {
@@ -675,6 +693,8 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             } else {
                 rgb(theme::MUTED)
             })
+            .focusable()
+            .focus(theme::focus_ring)
             .child(if app.is_discarded(row.id) {
                 format!("Discarded · {}", row.label)
             } else {
@@ -700,8 +720,15 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
                 .rounded_md()
                 .px(px(theme::SPACE_2))
                 .py(px(theme::SPACE_1))
+                .min_w(px(theme::HIT_TARGET))
+                .min_h(px(theme::HIT_TARGET))
+                .flex()
+                .items_center()
+                .justify_center()
                 .bg(rgb(theme::CONTROL))
                 .hover(|s| s.bg(rgb(theme::HOVER)))
+                .focusable()
+                .focus(theme::focus_ring)
                 .child("+")
                 .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                     this.act(&Action::New, cx);
@@ -810,18 +837,37 @@ impl Render for Companion {
             );
         }
         let active = app.active();
+        let toolbar = toolbar_state(
+            active.can_go_back,
+            active.can_go_forward,
+            active.is_loading,
+            active.is_pinned,
+        );
+        let mut control = |enabled: bool, id: &'static str, label: &'static str, action: Action| {
+            if enabled {
+                button(label.to_string(), action).into_any_element()
+            } else {
+                theme::disabled_button(id, label).into_any_element()
+            }
+        };
+        let back = control(toolbar.back, "back", "Back", Action::Control(Command::Back));
+        let forward = control(
+            toolbar.forward,
+            "forward",
+            "Forward",
+            Action::Control(Command::Forward),
+        );
+        let stop = control(toolbar.stop, "stop", "Stop", Action::Control(Command::Stop));
+        let pin = control(toolbar.pin, "pin", toolbar.pin_label, Action::Pin);
         page = page
             .child(strip)
             .child(
                 row()
-                    .child(button("Back".into(), Action::Control(Command::Back)))
-                    .child(button("Forward".into(), Action::Control(Command::Forward)))
+                    .child(back)
+                    .child(forward)
                     .child(button("Reload".into(), Action::Control(Command::Reload)))
-                    .child(button("Stop".into(), Action::Control(Command::Stop)))
-                    .child(button(
-                        if active.is_pinned { "Unpin" } else { "Pin" }.into(),
-                        Action::Pin,
-                    ))
+                    .child(stop)
+                    .child(pin)
                     .child(button("Close".into(), Action::CloseTab(active.id))),
             )
             .child(address)
@@ -1088,6 +1134,14 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(
+                        px(theme::WINDOW_MIN_WIDTH),
+                        px(theme::WINDOW_MIN_HEIGHT),
+                    )),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("Rust Browser".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {

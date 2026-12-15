@@ -12,6 +12,40 @@ use url::Url;
 pub const BLANK: &str = "about:blank";
 pub const BLOCKED: &str = "Navigation blocked. Enter an HTTP or HTTPS URL, or about:blank.";
 
+/// Which toolbar controls can act on the active tab right now.
+///
+/// This is pure decision logic: the view renders an enabled control when the
+/// matching flag is `true` and a muted, unclickable one otherwise. Keeping it
+/// here (rather than in the renderer) makes the states testable without gpui.
+#[cfg(any(test, feature = "gpui-window"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolbarState {
+    pub back: bool,
+    pub forward: bool,
+    pub stop: bool,
+    pub pin: bool,
+    /// Label for the pin control, which toggles between the two directions.
+    pub pin_label: &'static str,
+}
+
+#[cfg(any(test, feature = "gpui-window"))]
+pub fn toolbar_state(
+    can_go_back: bool,
+    can_go_forward: bool,
+    is_loading: bool,
+    is_pinned: bool,
+) -> ToolbarState {
+    ToolbarState {
+        back: can_go_back,
+        forward: can_go_forward,
+        stop: is_loading,
+        // Both directions of the toggle are valid actions, so the control is
+        // always clickable; `is_pinned` only chooses which label to show.
+        pin: true,
+        pin_label: if is_pinned { "Unpin" } else { "Pin" },
+    }
+}
+
 /// Never turn a malformed URL or a rejected scheme into a search request.
 pub fn normalize_address(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_TAB_URL_BYTES || raw.chars().any(char::is_control) {
@@ -1552,6 +1586,113 @@ pub fn zoom_step(level: i8, delta: i8) -> i8 {
 
 pub fn zoom_percent(level: impl Into<f64>) -> String {
     format!("{:.0}%", 100.0 * 1.2_f64.powf(level.into()))
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::toolbar_state;
+
+    #[test]
+    fn back_enabled_when_can_go_back() {
+        assert!(toolbar_state(true, false, false, false).back);
+    }
+
+    #[test]
+    fn back_disabled_at_history_root() {
+        assert!(!toolbar_state(false, true, false, false).back);
+    }
+
+    #[test]
+    fn forward_enabled_when_can_go_forward() {
+        assert!(toolbar_state(false, true, false, false).forward);
+    }
+
+    #[test]
+    fn forward_disabled_at_history_tip() {
+        assert!(!toolbar_state(true, false, true, false).forward);
+    }
+
+    #[test]
+    fn stop_enabled_while_loading() {
+        assert!(toolbar_state(false, false, true, false).stop);
+    }
+
+    #[test]
+    fn stop_disabled_when_idle() {
+        assert!(!toolbar_state(true, true, false, false).stop);
+    }
+
+    #[test]
+    fn pin_is_actionable_when_unpinned() {
+        assert!(toolbar_state(false, false, false, false).pin);
+    }
+
+    #[test]
+    fn unpin_is_actionable_when_pinned() {
+        assert!(toolbar_state(false, false, false, true).pin);
+    }
+
+    #[test]
+    fn unpinned_tab_shows_pin_label() {
+        assert_eq!(toolbar_state(false, false, false, false).pin_label, "Pin");
+    }
+
+    #[test]
+    fn pinned_tab_shows_unpin_label() {
+        assert_eq!(toolbar_state(false, false, false, true).pin_label, "Unpin");
+    }
+
+    #[test]
+    fn fresh_tab_disables_everything_but_pin() {
+        let state = toolbar_state(false, false, false, false);
+        assert!(!state.back && !state.forward && !state.stop && state.pin);
+    }
+
+    #[test]
+    fn loading_tab_enables_stop_and_history_flags() {
+        let state = toolbar_state(true, true, true, false);
+        assert!(state.back && state.forward && state.stop && state.pin);
+    }
+
+    /// Exhaustive matrix: each control tracks exactly its own live flag and
+    /// does not leak into the others.
+    #[test]
+    fn enablement_matrix_tracks_individual_flags() {
+        for back in [false, true] {
+            for forward in [false, true] {
+                for loading in [false, true] {
+                    for pinned in [false, true] {
+                        let state = toolbar_state(back, forward, loading, pinned);
+                        assert_eq!(state.back, back);
+                        assert_eq!(state.forward, forward);
+                        assert_eq!(state.stop, loading);
+                        assert!(state.pin);
+                        assert_eq!(state.pin_label, if pinned { "Unpin" } else { "Pin" });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn back_and_forward_are_independent() {
+        let back_only = toolbar_state(true, false, false, false);
+        assert!(back_only.back);
+        assert!(!back_only.forward);
+        let forward_only = toolbar_state(false, true, false, false);
+        assert!(!forward_only.back);
+        assert!(forward_only.forward);
+    }
+
+    #[test]
+    fn pin_state_does_not_affect_history_or_stop() {
+        let pinned = toolbar_state(true, false, true, true);
+        let unpinned = toolbar_state(true, false, true, false);
+        assert_eq!(
+            (pinned.back, pinned.forward, pinned.stop),
+            (unpinned.back, unpinned.forward, unpinned.stop)
+        );
+    }
 }
 
 #[cfg(test)]

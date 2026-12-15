@@ -6,11 +6,12 @@ use crate::{
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
     suggest::{Suggestion, SuggestionKind},
-    tab_strip::{StripShortcut, cycle_tab_id, nth_tab_id, strip_rows, strip_shortcut},
+    tab_strip::{cycle_tab_id, nth_tab_id, strip_rows},
     ui_state::{
-        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
-        SettingsRow, SuggestionNav, cycle_search_engine, edit_key, page_key, settings_row_note,
-        settings_row_value, toggle_setting, truncate_label, zoom_percent, zoom_step,
+        AddressEdit, ApprovalIntent, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
+        SettingsRow, SuggestionNav, TabCommand, cycle_search_engine, edit_key, page_key,
+        settings_row_note, settings_row_value, tab_command, toggle_setting, truncate_label,
+        zoom_percent, zoom_step,
     },
 };
 use gpui::{
@@ -39,6 +40,7 @@ struct Companion {
 #[derive(Clone)]
 enum Action {
     New,
+    ReopenClosed,
     Select(u64),
     CloseTab(u64),
     Pin,
@@ -87,8 +89,13 @@ impl Companion {
             let app = guard.as_mut().ok_or("Session closed")?;
             match action {
                 Action::New => {
-                    app.open_tab(BLANK)?;
+                    let homepage = app.settings().homepage;
+                    app.open_tab(&homepage)?;
                     self.edit = Some(AddressEdit::caret_at_end(String::new()));
+                }
+                Action::ReopenClosed => {
+                    app.reopen_last_closed()?;
+                    self.edit = None;
                 }
                 Action::Select(id) => {
                     app.activate(*id)?;
@@ -336,11 +343,12 @@ impl Companion {
                 }
             }
         }
-        // Tab-strip shortcuts (Cmd-T/W/Tab/1..9) resolve against the live tab
-        // list so they never act on a stale tab id.
-        let shortcut = strip_shortcut(
+        // Tab-strip shortcuts (Cmd/Ctrl-T/W/Tab/1..9, Shift-T, Option arrows)
+        // resolve against the live tab list so they never act on a stale id.
+        let command = tab_command(
             platform,
             key.modifiers.control,
+            key.modifiers.alt,
             key.modifiers.shift,
             &key.key,
         );
@@ -365,8 +373,10 @@ impl Companion {
             }
             (false, "down") => self.move_suggestion(true),
             (false, "up") => self.move_suggestion(false),
-            _ if shortcut != StripShortcut::None => {
-                if let Some(action) = self.strip_action(shortcut) {
+            _ if command.is_some() => {
+                if let Some(command) = command
+                    && let Some(action) = self.tab_action(command)
+                {
                     self.act(&action, cx);
                 }
             }
@@ -411,19 +421,19 @@ impl Companion {
         cx.notify();
     }
 
-    /// Resolve a strip shortcut to an action against the current shell state.
-    fn strip_action(&self, shortcut: StripShortcut) -> Option<Action> {
+    /// Resolve a tab command to an action against the current shell state.
+    fn tab_action(&self, command: TabCommand) -> Option<Action> {
         let guard = self.shell.borrow();
         let app = guard.as_ref()?;
         let ids: Vec<u64> = app.shell().tabs().iter().map(|tab| tab.id).collect();
         let active = app.active().id;
-        match shortcut {
-            StripShortcut::NewTab => Some(Action::New),
-            StripShortcut::CloseTab => Some(Action::CloseTab(active)),
-            StripShortcut::NextTab => cycle_tab_id(&ids, active, true).map(Action::Select),
-            StripShortcut::PreviousTab => cycle_tab_id(&ids, active, false).map(Action::Select),
-            StripShortcut::SelectIndex(n) => nth_tab_id(&ids, n).map(Action::Select),
-            StripShortcut::None => None,
+        match command {
+            TabCommand::NewTab => Some(Action::New),
+            TabCommand::ReopenClosed => Some(Action::ReopenClosed),
+            TabCommand::CloseTab => Some(Action::CloseTab(active)),
+            TabCommand::NextTab => cycle_tab_id(&ids, active, true).map(Action::Select),
+            TabCommand::PreviousTab => cycle_tab_id(&ids, active, false).map(Action::Select),
+            TabCommand::SelectIndex(n) => nth_tab_id(&ids, n).map(Action::Select),
         }
     }
 

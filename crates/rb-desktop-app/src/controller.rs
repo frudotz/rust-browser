@@ -96,6 +96,9 @@ fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+/// How many closed tabs a human profile remembers for reopen-last-closed.
+const MAX_CLOSED_TABS: usize = 10;
+
 /// Commit timestamp for a history visit, in whole seconds since the Unix epoch.
 fn unix_now() -> i64 {
     SystemTime::now()
@@ -116,6 +119,8 @@ pub struct Controller<E: BrowserEngineAdapter> {
     settings_store: Option<SettingsStore>,
     /// Last URL recorded to history for each tab, so a page is recorded once per commit.
     recorded: HashMap<u64, String>,
+    /// URLs of recently closed web tabs, newest last, for reopen-last-closed.
+    closed_tabs: Vec<String>,
 }
 
 impl<E: BrowserEngineAdapter> Controller<E> {
@@ -187,6 +192,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             bookmarks,
             settings_store,
             recorded: HashMap::new(),
+            closed_tabs: Vec::new(),
         };
         if let Err(err) = app.restore() {
             app.engine.shutdown()?;
@@ -310,6 +316,52 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             .is_some_and(SettingsStore::is_ephemeral)
     }
 
+    /// Closed tabs are remembered only for persistent human profiles: private
+    /// windows must not leak a URL back and agent profiles never reopen one.
+    fn keeps_closed_tabs(&self) -> bool {
+        !self.settings_ephemeral() && self.launch().plan.profile_kind != ProfileKind::Ephemeral
+    }
+
+    /// Remember a tab that is actually going away. Only web pages are storable;
+    /// blank and internal documents cannot be reopened meaningfully.
+    fn record_closed_tab(&mut self, id: u64) {
+        if !self.keeps_closed_tabs() {
+            return;
+        }
+        let Some(url) = self
+            .shell()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.url.clone())
+        else {
+            return;
+        };
+        if !is_web_url(&url) {
+            return;
+        }
+        self.closed_tabs.push(url);
+        while self.closed_tabs.len() > MAX_CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    /// Reopen the most recently closed web tab, if any. A failed open keeps the
+    /// URL in the stack so the user can retry (for example after freeing tabs).
+    pub fn reopen_last_closed(&mut self) -> Result<()> {
+        if !self.keeps_closed_tabs() {
+            return Ok(());
+        }
+        let Some(url) = self.closed_tabs.pop() else {
+            return Ok(());
+        };
+        if let Err(err) = self.open_tab(&url) {
+            self.closed_tabs.push(url);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Apply a settings change through the store. The store validates a clone before it
     /// persists, so a rejected edit leaves the previous value in place and its message is
     /// returned for inline display.
@@ -398,6 +450,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     }
     fn remove(&mut self, id: u64) -> Result<()> {
         self.lifecycle.forget(id);
+        self.record_closed_tab(id);
         self.session.shell_mut().close_tab(id);
         if self.shell().tabs().is_empty() {
             if let Err(err) = self.open_tab(BLANK) {
@@ -549,6 +602,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         if self.lifecycle.finish_discard(id) {
             if self.lifecycle.user_close.remove(&id) {
                 self.lifecycle.forget(id);
+                self.record_closed_tab(id);
                 return self.session.shell_mut().close_tab(id);
             }
             if let Some(tab) = self.session.shell_mut().tab_mut(id) {
@@ -559,6 +613,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             return false;
         }
         self.lifecycle.forget(id);
+        self.record_closed_tab(id);
         self.session.shell_mut().close_tab(id)
     }
 
@@ -840,6 +895,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     }
 
     pub fn shutdown(mut self) -> Result<()> {
+        // Reopened URLs are session state: closing the profile must forget them
+        // even though the controller is about to be consumed.
+        self.closed_tabs.clear();
         self.engine.shutdown()?;
         match self.session {
             Session::Human(rt) => rt.shutdown_cleanly()?,
@@ -865,6 +923,7 @@ mod tests {
         hosts: std::collections::HashMap<u64, String>,
         levels: std::collections::HashMap<String, i8>,
         fail_navigate: bool,
+        fail_open: bool,
         downloading: bool,
         hold_discard: bool,
         pending: Option<u64>,
@@ -888,6 +947,9 @@ mod tests {
         }
 
         fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
+            if self.fail_open && matches!(&command, Command::Open(_)) {
+                return Err(io::Error::other("scripted open failure"));
+            }
             if let Command::Open(url) | Command::Navigate(url) = command {
                 self.hosts.insert(
                     tab,
@@ -1647,6 +1709,159 @@ mod tests {
         app.update_settings(|settings| settings.tab_governor_enabled = true)
             .unwrap();
         assert!(app.settings().tab_governor_enabled);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_a_web_tab_records_it_for_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/a").unwrap();
+        app.close(id).unwrap();
+        assert_eq!(app.closed_tabs, vec!["https://example.com/a".to_string()]);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_an_http_tab_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("http://example.com/plain").unwrap();
+        app.close(id).unwrap();
+        assert_eq!(
+            app.closed_tabs,
+            vec!["http://example.com/plain".to_string()]
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_a_blank_tab_is_not_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.active().id;
+        app.close(id).unwrap();
+        assert!(app.closed_tabs.is_empty());
+        // The last tab is replaced so the shell is never empty.
+        assert_eq!(app.shell().tabs().len(), 1);
+        assert_eq!(app.active().url, BLANK);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closed_tab_stack_is_fifo_and_capped_at_ten() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let ids: Vec<u64> = (1..=11)
+            .map(|n| app.open_tab(&format!("https://example.com/{n}")).unwrap())
+            .collect();
+        for id in ids {
+            app.close(id).unwrap();
+        }
+        assert_eq!(app.closed_tabs.len(), MAX_CLOSED_TABS);
+        assert_eq!(app.closed_tabs.first().unwrap(), "https://example.com/2");
+        assert_eq!(app.closed_tabs.last().unwrap(), "https://example.com/11");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unknown_tab_id_is_ignored_by_the_closed_stack() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.record_closed_tab(9_999);
+        assert!(app.closed_tabs.is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn non_web_tabs_are_skipped_by_the_closed_stack() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.session.shell_mut().open_tab("about:blank", "Blank");
+        app.remove(id).unwrap();
+        assert!(app.closed_tabs.is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn ephemeral_profiles_never_record_closed_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ephemeral(root.path());
+        let id = app.open_tab("https://example.com/private").unwrap();
+        app.close(id).unwrap();
+        assert!(app.closed_tabs.is_empty());
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reopen_last_closed_restores_the_most_recent_url() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let first = app.open_tab("https://example.com/first").unwrap();
+        app.close(first).unwrap();
+        let second = app.open_tab("https://example.com/second").unwrap();
+        app.close(second).unwrap();
+
+        app.reopen_last_closed().unwrap();
+        assert_eq!(app.active().url, "https://example.com/second");
+        assert_eq!(
+            app.closed_tabs,
+            vec!["https://example.com/first".to_string()]
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reopen_last_closed_with_an_empty_stack_is_a_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let before = app.shell().tabs().len();
+        app.reopen_last_closed().unwrap();
+        assert_eq!(app.shell().tabs().len(), before);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reopen_last_closed_is_a_noop_for_ephemeral_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ephemeral(root.path());
+        // Even if a URL somehow reached the stack, a private window must not
+        // reopen it.
+        app.closed_tabs.push("https://example.com/private".into());
+        let before = app.shell().tabs().len();
+        app.reopen_last_closed().unwrap();
+        assert_eq!(app.shell().tabs().len(), before);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reopen_last_closed_keeps_the_url_when_open_fails() {
+        // Mutation proof: omitting the re-push loses the URL on failure.
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.closed_tabs.push("https://example.com/retry".into());
+        app.engine.fail_open = true;
+        assert!(app.reopen_last_closed().is_err());
+        assert_eq!(
+            app.closed_tabs,
+            vec!["https://example.com/retry".to_string()]
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_the_last_web_tab_still_leaves_a_blank_tab() {
+        // Zero-tab shell must never panic or stay empty.
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/only").unwrap();
+        app.close(id).unwrap();
+        assert_eq!(app.shell().tabs().len(), 1);
+        assert_eq!(app.active().url, BLANK);
+        assert_eq!(
+            app.closed_tabs,
+            vec!["https://example.com/only".to_string()]
+        );
         app.shutdown().unwrap();
     }
 }

@@ -48,6 +48,7 @@ enum Action {
     Pin,
     Control(Command<'static>),
     Edit,
+    ClearEdit,
     Go,
     Open(String),
     ToggleBookmark,
@@ -86,6 +87,12 @@ impl Companion {
         if !matches!(action, Action::Approve(..)) {
             self.approval.clear();
         }
+        if let Action::ClearEdit = action {
+            self.with_edit(AddressEdit::clear);
+            self.typed();
+            cx.notify();
+            return;
+        }
         let result = (|| -> Result<()> {
             let mut guard = self.shell.borrow_mut();
             let app = guard.as_mut().ok_or("Session closed")?;
@@ -113,7 +120,9 @@ impl Companion {
                 }
                 Action::Edit => {
                     if self.edit.is_none() {
-                        self.edit = Some(AddressEdit::caret_at_end(app.active().url.clone()));
+                        // A single click focuses the field and selects the whole
+                        // address, so the first keystroke replaces it.
+                        self.edit = Some(AddressEdit::select_all(app.active().url.clone()));
                     }
                     // Clicking into the omnibox also exposes suggestions.
                     self.suggestions_open = true;
@@ -248,6 +257,7 @@ impl Companion {
                         Err(error) => self.settings_error = Some(error),
                     }
                 }
+                Action::ClearEdit => unreachable!("clearing is handled before the shell borrow"),
                 Action::Quit => cx.quit(),
             }
             Ok(())
@@ -299,17 +309,45 @@ impl Companion {
                     self.act(&Action::SettingsCommitHomepage, cx);
                     return;
                 }
-                match edit_key(platform, key.key.as_str()) {
+                match edit_key(
+                    platform,
+                    key.modifiers.control,
+                    key.modifiers.shift,
+                    key.key.as_str(),
+                ) {
                     EditKey::Backspace => self.settings_with_edit(|edit| edit.backspace()),
                     EditKey::Delete => self.settings_with_edit(|edit| edit.delete_forward()),
                     EditKey::Left => self.settings_with_edit(|edit| edit.move_left()),
                     EditKey::Right => self.settings_with_edit(|edit| edit.move_right()),
                     EditKey::Home => self.settings_with_edit(|edit| edit.move_home()),
                     EditKey::End => self.settings_with_edit(|edit| edit.move_end()),
+                    EditKey::SelectLeft => self.settings_with_edit(|edit| edit.extend_left()),
+                    EditKey::SelectRight => self.settings_with_edit(|edit| edit.extend_right()),
+                    EditKey::SelectHome => self.settings_with_edit(|edit| edit.extend_home()),
+                    EditKey::SelectEnd => self.settings_with_edit(|edit| edit.extend_end()),
                     EditKey::SelectAll => self.settings_with_edit(|edit| edit.select_all_now()),
                     EditKey::Paste => {
                         let item = cx.read_from_clipboard();
                         self.settings_with_edit(|edit| edit.paste(item.as_ref()));
+                    }
+                    EditKey::Copy => {
+                        let text = self
+                            .settings_homepage
+                            .as_ref()
+                            .and_then(|edit| edit.copy_text())
+                            .map(str::to_owned);
+                        if let Some(text) = text {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
+                    }
+                    EditKey::Cut => {
+                        let text = self
+                            .settings_homepage
+                            .as_mut()
+                            .and_then(|edit| edit.cut_text());
+                        if let Some(text) = text {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
                     }
                     EditKey::None => {
                         if !platform
@@ -355,7 +393,7 @@ impl Companion {
         );
         match (platform, key.key.as_str()) {
             // Cmd-L focuses the omnibox and selects the current address so the
-            // first keystroke replaces it. A click (Action::Edit) only focuses.
+            // first keystroke replaces it; a single click does the same.
             (true, "l") => self.begin_edit(true, cx),
             (true, "d") => self.act(&Action::ToggleBookmark, cx),
             (true, "q") => self.act(&Action::Quit, cx),
@@ -381,7 +419,12 @@ impl Companion {
                     self.act(&action, cx);
                 }
             }
-            _ => match edit_key(platform, key.key.as_str()) {
+            _ => match edit_key(
+                platform,
+                key.modifiers.control,
+                key.modifiers.shift,
+                key.key.as_str(),
+            ) {
                 EditKey::Backspace => {
                     self.with_edit(|edit| edit.backspace());
                     self.typed();
@@ -394,6 +437,10 @@ impl Companion {
                 EditKey::Right => self.with_edit(|edit| edit.move_right()),
                 EditKey::Home => self.with_edit(|edit| edit.move_home()),
                 EditKey::End => self.with_edit(|edit| edit.move_end()),
+                EditKey::SelectLeft => self.with_edit(|edit| edit.extend_left()),
+                EditKey::SelectRight => self.with_edit(|edit| edit.extend_right()),
+                EditKey::SelectHome => self.with_edit(|edit| edit.extend_home()),
+                EditKey::SelectEnd => self.with_edit(|edit| edit.extend_end()),
                 EditKey::SelectAll => self.begin_edit(true, cx),
                 EditKey::Paste => {
                     let item = cx.read_from_clipboard();
@@ -401,6 +448,23 @@ impl Companion {
                         self.begin_edit(true, cx);
                     }
                     self.with_edit(|edit| edit.paste(item.as_ref()));
+                    self.typed();
+                }
+                EditKey::Copy => {
+                    let text = self
+                        .edit
+                        .as_ref()
+                        .and_then(|edit| edit.copy_text())
+                        .map(str::to_owned);
+                    if let Some(text) = text {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
+                EditKey::Cut => {
+                    let text = self.edit.as_mut().and_then(|edit| edit.cut_text());
+                    if let Some(text) = text {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
                     self.typed();
                 }
                 EditKey::None => {
@@ -618,14 +682,41 @@ fn address_field(
             cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::ToggleBookmark, cx)),
         );
 
-    let mut section = div().flex().flex_col().gap(px(theme::SPACE_1)).child(
+    // The clear button only exists while editing a non-empty address; it
+    // empties the text but leaves the field focused and editable.
+    let clear = edit.is_some_and(|edit| !edit.text().is_empty()).then(|| {
         div()
+            .id("clear-address")
+            .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(theme::SPACE_1))
-            .child(field.flex_1())
-            .child(star),
-    );
+            .justify_center()
+            .min_w(px(theme::HIT_TARGET))
+            .min_h(px(theme::HIT_TARGET))
+            .rounded_md()
+            .px(px(theme::SPACE_2))
+            .py(px(theme::SPACE_1))
+            .text_color(rgb(theme::TEXT))
+            .hover(|s| s.bg(rgb(theme::HOVER)))
+            .focusable()
+            .focus(theme::focus_ring)
+            .child("×")
+            .on_click(cx.listener(|this, _, _, cx| this.act(&Action::ClearEdit, cx)))
+    });
+
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(theme::SPACE_1))
+        .child(field.flex_1());
+    if let Some(clear) = clear {
+        row = row.child(clear);
+    }
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_1))
+        .child(row.child(star));
 
     if dropdown_open {
         let mut list = div()

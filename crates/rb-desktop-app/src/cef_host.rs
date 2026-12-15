@@ -66,64 +66,117 @@ const MAX_PENDING_EVENTS: usize = 1024;
 const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
-    // Preserve the first callback for each distinct search. A burst of
-    // intermediate updates for one ID needs only one queue entry.
-    if let Event::FindResult(request, identifier, label) = &event
-        && let Some((_, Event::FindResult(_, _, queued))) =
-            events.iter_mut().rev().find(|(id, item)| {
-                *id == tab && matches!(item, Event::FindResult(token, other, _) if token == request && other == identifier)
-            })
-    {
-        if !label.is_empty() {
-            queued.clone_from(label);
-        }
-        return true;
-    }
-    let update_kind = |event: &Event| match event {
+#[derive(Default)]
+struct PendingEvents {
+    events: Vec<(u64, Event)>,
+    // Position of the single pending Find result for each (tab, request), so a
+    // new result replaces the old one in place instead of scanning the queue.
+    finds: HashMap<(u64, u64), usize>,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+fn update_kind(event: &Event) -> Option<u8> {
+    match event {
         Event::Address(url) if url != "about:blank" => Some(0),
         Event::Address(_) => None,
         Event::Title(_) => Some(1),
         Event::Loading { .. } => Some(2),
         _ => None,
-    };
+    }
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+impl PendingEvents {
+    fn remove_at(&mut self, index: usize) {
+        self.events.remove(index);
+        self.finds.retain(|_, position| {
+            if *position == index {
+                return false;
+            }
+            if *position > index {
+                *position -= 1;
+            }
+            true
+        });
+    }
+
+    // Free one slot without losing lifecycle events: coalescable updates go
+    // first, then a pending Find result. Blank-channel resets and closes stay.
+    fn evict_one(&mut self) -> bool {
+        if let Some(index) = self
+            .events
+            .iter()
+            .position(|(_, queued)| update_kind(queued).is_some())
+        {
+            self.remove_at(index);
+            return true;
+        }
+        if let Some(index) = self
+            .events
+            .iter()
+            .position(|(_, queued)| matches!(queued, Event::FindResult(..)))
+        {
+            self.remove_at(index);
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+fn enqueue_event(queue: &mut PendingEvents, tab: u64, event: Event) -> bool {
+    // Keep exactly one pending result per (tab, request). CEF reports progress
+    // with ever-changing identifiers, so the identifier must not defeat this.
+    if let Event::FindResult(request, _, label) = &event {
+        let request = *request;
+        if let Some(&index) = queue.finds.get(&(tab, request))
+            && let Some((_, Event::FindResult(_, _, queued))) = queue.events.get_mut(index)
+        {
+            if !label.is_empty() {
+                queued.clone_from(label);
+            }
+            return true;
+        }
+        if queue.events.len() >= MAX_PENDING_EVENTS {
+            // Never grow the queue past the cap for Find results. Lifecycle
+            // events keep priority; only this result is lost and the caller
+            // raises a single recovery signal.
+            return false;
+        }
+        queue.finds.insert((tab, request), queue.events.len());
+        queue.events.push((tab, event));
+        return true;
+    }
     let mut overflowed = false;
     if let Some(kind) = update_kind(&event) {
-        if let Some(index) = events
+        if let Some(index) = queue
+            .events
             .iter()
             .position(|(id, queued)| *id == tab && update_kind(queued) == Some(kind))
         {
-            events.remove(index);
+            queue.remove_at(index);
             overflowed = true;
         }
-        if events.len() >= MAX_PENDING_EVENTS - 1 {
-            if let Some(index) = events
-                .iter()
-                .position(|(_, queued)| update_kind(queued).is_some())
-            {
-                events.remove(index);
-                overflowed = true;
-            } else {
+        if queue.events.len() >= MAX_PENDING_EVENTS {
+            if !queue.evict_one() {
                 return false;
             }
+            overflowed = true;
         }
-    } else if events.len() >= MAX_PENDING_EVENTS - 1
-        && let Some(index) = events
-            .iter()
-            .position(|(_, queued)| update_kind(queued).is_some())
-    {
-        events.remove(index);
-        overflowed = true;
-    } else if update_kind(&event).is_none() && events.len() >= MAX_PENDING_EVENTS - 1 {
+    } else if queue.events.len() >= MAX_PENDING_EVENTS {
+        if !queue.evict_one() {
+            return false;
+        }
         overflowed = true;
     }
-    events.push((tab, event));
+    queue.events.push((tab, event));
     !overflowed
 }
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, Event)> {
-    let mut drained = std::mem::take(events);
+fn drain_events(queue: &mut PendingEvents, overflowed: bool) -> Vec<(u64, Event)> {
+    queue.finds.clear();
+    let mut drained = std::mem::take(&mut queue.events);
     if overflowed {
         drained.push((0, Event::QueueOverflow));
     }
@@ -134,42 +187,90 @@ fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, E
 mod tests {
     use super::*;
 
+    fn find(request: u64, id: i32, label: &str) -> Event {
+        Event::FindResult(request, id, label.into())
+    }
+
     #[test]
-    fn find_updates_coalesce_only_within_the_same_tab_and_search() {
-        let mut events = Vec::new();
+    fn find_updates_coalesce_to_one_entry_per_tab_and_search() {
+        let mut queue = PendingEvents::default();
         for (tab, id, label) in [(1, 5, ""), (1, 6, "1/2"), (2, 5, "1/3"), (1, 5, "1/9")] {
+            assert!(enqueue_event(&mut queue, tab, find(1, id, label)));
+        }
+        assert!(enqueue_event(&mut queue, 1, find(2, 5, "1/4")));
+        assert_eq!(queue.events.len(), 3);
+        assert!(matches!(&queue.events[0], (1, Event::FindResult(1, _, label)) if label == "1/9"));
+    }
+
+    #[test]
+    fn find_burst_is_bounded_and_reports_a_single_overflow() {
+        let mut queue = PendingEvents::default();
+        for index in 0..MAX_PENDING_EVENTS / 2 {
             assert!(enqueue_event(
-                &mut events,
-                tab,
-                Event::FindResult(1, id, label.into())
+                &mut queue,
+                index as u64 + 1,
+                Event::Title(format!("t{index}"))
             ));
         }
-        assert!(enqueue_event(
-            &mut events,
-            1,
-            Event::FindResult(2, 5, "1/4".into())
-        ));
-        assert_eq!(events.len(), 4);
-        assert!(matches!(&events[0], (1, Event::FindResult(1, 5, label)) if label == "1/9"));
+        // 4096 distinct identifiers for one (tab, search) must collapse into a
+        // single pending entry instead of filling the queue.
+        let mut overflowed = false;
+        for id in 0..4096 {
+            overflowed |= !enqueue_event(&mut queue, 7, find(3, id, "1/4096"));
+        }
+        assert!(!overflowed);
+        assert_eq!(
+            queue
+                .events
+                .iter()
+                .filter(|(_, event)| matches!(event, Event::FindResult(..)))
+                .count(),
+            1
+        );
+        assert!(queue.events.len() < MAX_PENDING_EVENTS);
+        // A flood of distinct searches still never grows past the cap.
+        overflowed = false;
+        for request in 0..4096 {
+            overflowed |= !enqueue_event(&mut queue, 1, find(request, 1, "1/1"));
+        }
+        assert!(overflowed);
+        assert_eq!(queue.events.len(), MAX_PENDING_EVENTS);
+        // Lifecycle events survive at the cap by evicting a queued update.
+        let _ = enqueue_event(&mut queue, 1, Event::Closed);
+        assert_eq!(queue.events.len(), MAX_PENDING_EVENTS);
+        let drained = drain_events(&mut queue, overflowed);
+        assert_eq!(
+            drained
+                .iter()
+                .filter(|(_, event)| matches!(event, Event::QueueOverflow))
+                .count(),
+            1
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|(id, event)| *id == 1 && matches!(event, Event::Closed))
+        );
+        assert!(queue.events.is_empty());
     }
 
     #[test]
     fn native_event_queue_preserves_closed_behind_update_overflow() {
-        let mut events = Vec::new();
+        let mut queue = PendingEvents::default();
         let mut overflowed = false;
         for index in 0..MAX_PENDING_EVENTS * 2 {
             overflowed |= !enqueue_event(
-                &mut events,
+                &mut queue,
                 index as u64 + 1,
                 Event::Title(index.to_string()),
             );
             overflowed |= !enqueue_event(
-                &mut events,
+                &mut queue,
                 index as u64 + 1,
                 Event::Address(index.to_string()),
             );
             overflowed |= !enqueue_event(
-                &mut events,
+                &mut queue,
                 index as u64 + 1,
                 Event::Loading {
                     busy: index % 2 == 0,
@@ -178,38 +279,38 @@ mod tests {
                 },
             );
         }
-        overflowed |= !enqueue_event(&mut events, 1, Event::Closed);
-        let drained = drain_events(&mut events, overflowed);
+        overflowed |= !enqueue_event(&mut queue, 1, Event::Closed);
+        let drained = drain_events(&mut queue, overflowed);
         assert!(
             drained
                 .iter()
                 .any(|(id, event)| *id == 1 && matches!(event, Event::Closed))
         );
         assert!(matches!(drained.last(), Some((0, Event::QueueOverflow))));
-        assert!(events.is_empty());
+        assert!(queue.events.is_empty());
     }
 
     #[test]
     fn native_event_queue_never_evicts_blank_reset_confirmation() {
-        let mut events = Vec::new();
+        let mut queue = PendingEvents::default();
         let mut overflowed = false;
         for index in 0..MAX_PENDING_EVENTS {
             overflowed |= !enqueue_event(
-                &mut events,
+                &mut queue,
                 index as u64 + 1,
                 Event::Title(index.to_string()),
             );
         }
-        overflowed |= !enqueue_event(&mut events, 1, Event::Address("about:blank".into()));
+        overflowed |= !enqueue_event(&mut queue, 1, Event::Address("about:blank".into()));
         for index in 0..MAX_PENDING_EVENTS {
             overflowed |= !enqueue_event(
-                &mut events,
+                &mut queue,
                 index as u64 + 1,
                 Event::Title(format!("replacement-{index}")),
             );
         }
 
-        let drained = drain_events(&mut events, overflowed);
+        let drained = drain_events(&mut queue, overflowed);
         assert!(drained.iter().any(|(id, event)| {
             *id == 1 && matches!(event, Event::Address(url) if url == "about:blank")
         }));
@@ -299,7 +400,12 @@ pub(crate) mod native {
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
         static FIND_REQUESTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
-        static EVENTS: RefCell<Vec<(u64,Event)>> = const { RefCell::new(Vec::new()) };
+        static EVENTS: RefCell<PendingEvents> = const {
+            RefCell::new(PendingEvents {
+                events: Vec::new(),
+                finds: HashMap::new(),
+            })
+        };
         static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }

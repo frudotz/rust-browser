@@ -665,6 +665,16 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         for (id, event) in deferred {
             if let Event::QueueOverflow = &event {
                 self.notice = Some("CEF event queue overflow; browser state may be stale".into());
+                // A dropped Find result can leave a search waiting for an
+                // identifier that will never arrive. Release every wait so the
+                // next query is sent cleanly instead of being deferred forever.
+                for session in self.searches.values_mut() {
+                    session.awaiting_id = false;
+                    session.pending = None;
+                }
+                for bar in self.finds.values_mut() {
+                    bar.awaiting_id = false;
+                }
                 match self.engine.list_open_tabs() {
                     Ok(open) => {
                         let stale: Vec<u64> = self
@@ -1118,6 +1128,47 @@ mod tests {
         let next = app.engine.find_commands[3].0;
         deliver(&mut app, next, i32::MIN, "2/2");
         assert_eq!(app.finds[&tab].result, "2/2");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn find_overflow_releases_pending_search() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let tab = app.open_tab(BLANK).unwrap();
+        app.finds.entry(tab).or_default().edit(Some("a"));
+        app.control(Command::Find("a")).unwrap();
+        let old = app.engine.find_commands[0].0;
+        // A second edit while the first result is outstanding is deferred.
+        app.control(Command::Find("ab")).unwrap();
+        assert_eq!(app.engine.find_commands.len(), 1);
+        app.engine.events.push_back((0, Event::QueueOverflow));
+        app.poll().unwrap();
+        assert!(app.searches[&tab].pending.is_none());
+        assert!(!app.searches[&tab].awaiting_id);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|note| note.contains("overflow"))
+        );
+        // The released search dispatches immediately instead of staying blocked.
+        app.finds.get_mut(&tab).unwrap().edit(Some("b"));
+        app.control(Command::Find("ab")).unwrap();
+        assert_eq!(app.engine.find_commands.len(), 2);
+        assert_eq!(app.engine.find_commands[1].1, "ab");
+        let current = app.engine.find_commands[1].0;
+        assert_ne!(old, current);
+        app.engine
+            .events
+            .push_back((tab, Event::FindResult(current, 4, "1/2".into())));
+        app.poll().unwrap();
+        assert_eq!(app.finds[&tab].result, "1/2");
         app.shutdown().unwrap();
     }
 

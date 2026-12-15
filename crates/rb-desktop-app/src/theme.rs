@@ -27,9 +27,10 @@ pub const PRESSED: u32 = 0x18263a;
 /// Text and glyphs of a disabled control: present, but clearly not actionable.
 pub const DISABLED_TEXT: u32 = 0x5f7189;
 /// Selection highlight for the focused address-bar span and the keyboard
-/// selected suggestion row. Same value as [`HOVER`] today; kept as a distinct
-/// name so the two intents can diverge without touching call sites.
-pub const SELECTION: u32 = 0x365679;
+/// selected suggestion row (T6). Deliberately an accent-derived teal, so the
+/// keyboard-selected row is unmistakable next to the blue pointer [`HOVER`]
+/// wash — the two states must never render identically.
+pub const SELECTION: u32 = 0x294a4f;
 
 // ---------------------------------------------------------------------------
 // Text
@@ -291,9 +292,18 @@ mod tests {
         for name in names {
             assert!(seen.insert(name), "duplicate semantic token name: {name}");
         }
-        // SELECTION intentionally mirrors HOVER today; assert the alias is
-        // explicit so a future divergence is a deliberate edit.
-        assert_eq!(super::SELECTION, super::HOVER);
+    }
+
+    #[test]
+    fn selected_row_is_distinct_from_hover() {
+        // Mutation proof for T6: if SELECTION were re-aliased to HOVER (the
+        // old V1 behaviour) the keyboard selection would again be
+        // indistinguishable from the pointer hover wash.
+        assert_ne!(super::SELECTION, super::HOVER);
+        assert_ne!(super::SELECTION, super::CONTROL);
+        assert_ne!(super::SELECTION, super::PRESSED);
+        assert_ne!(super::SELECTION, super::FIELD);
+        assert_ne!(super::SELECTION, super::BG);
     }
 
     #[test]
@@ -304,6 +314,7 @@ mod tests {
             ("CONTROL", super::CONTROL),
             ("HOVER", super::HOVER),
             ("PRESSED", super::PRESSED),
+            ("SELECTION", super::SELECTION),
         ];
         for (name, surface) in surfaces {
             let ratio = contrast_ratio(super::TEXT, surface);
@@ -332,6 +343,8 @@ mod tests {
             ("MUTED on FIELD", super::MUTED, super::FIELD),
             ("MUTED on CONTROL", super::MUTED, super::CONTROL),
             ("MUTED on HOVER", super::MUTED, super::HOVER),
+            ("MUTED on SELECTION", super::MUTED, super::SELECTION),
+            ("TEXT on SELECTION", super::TEXT, super::SELECTION),
             ("MUTED_SUBTLE on BG", super::MUTED_SUBTLE, super::BG),
             ("MUTED_SUBTLE on HOVER", super::MUTED_SUBTLE, super::HOVER),
         ];

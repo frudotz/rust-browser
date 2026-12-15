@@ -5,20 +5,20 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
-    suggest::{Suggestion, SuggestionKind},
     tab_strip::{cycle_tab_id, nth_tab_id, strip_rows},
     theme,
     ui_state::{
-        AddressEdit, AddressSecurity, ApprovalIntent, EditKey, EditSpan, PageKey,
+        AddressEdit, AddressSecurity, ApprovalIntent, DROPDOWN_TITLE_WIDTH, DROPDOWN_URL_WIDTH,
+        DropdownRow, DropdownRowKind, EditKey, EditSpan, MAX_DROPDOWN_ROWS, PageKey, RowHighlight,
         SETTINGS_PRIVATE_NOTICE, SettingsRow, SuggestionNav, TabCommand, address_security,
-        cycle_search_engine, display_parts, edit_key, page_key, settings_row_note,
-        settings_row_value, tab_command, toggle_setting, toolbar_state, truncate_label,
-        zoom_percent, zoom_step,
+        cycle_search_engine, display_parts, dropdown_rows, edit_key, elide_to_width, page_key,
+        row_highlight, settings_row_note, settings_row_value, tab_command, toggle_setting,
+        toolbar_state, zoom_percent, zoom_step,
     },
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, rgb, size,
+    deferred, div, prelude::*, px, rgb, size,
 };
 use rb_core::profile::ProfileKind;
 use std::{cell::RefCell, os::unix::process::CommandExt, path::PathBuf, rc::Rc, time::Duration};
@@ -129,11 +129,15 @@ impl Companion {
                 }
                 Action::Go => {
                     if let Some(edit) = &self.edit {
-                        // Return follows the highlighted suggestion; with no
-                        // selection (or a stale one) the typed text navigates
-                        // exactly as before.
-                        let suggestions = app.suggestions(edit.text());
-                        let address = match self.nav.selected_url(&suggestions) {
+                        // Return follows the highlighted row — including a
+                        // "search with the engine" row; with no selection (or
+                        // a stale one) the typed text navigates as before.
+                        let rows = dropdown_rows(
+                            edit.text(),
+                            &app.suggestions(edit.text()),
+                            &app.settings().search_engine,
+                        );
+                        let address = match self.nav.selected_row_url(&rows) {
                             Some(url) => url.to_owned(),
                             None => match edit.submission() {
                                 Ok(address) => address.to_owned(),
@@ -549,8 +553,8 @@ impl Companion {
     }
 
     /// Move the keyboard selection. The row count is refreshed from the
-    /// controller first so a suggestion that disappeared never becomes the
-    /// Return target.
+    /// controller first so a row that disappeared never becomes the Return
+    /// target — the search row included.
     fn move_suggestion(&mut self, down: bool) {
         if self.edit.is_none() {
             return;
@@ -558,7 +562,12 @@ impl Companion {
         let len = {
             let guard = self.shell.borrow();
             match (guard.as_ref(), self.edit.as_ref()) {
-                (Some(app), Some(edit)) => app.suggestions(edit.text()).len(),
+                (Some(app), Some(edit)) => dropdown_rows(
+                    edit.text(),
+                    &app.suggestions(edit.text()),
+                    &app.settings().search_engine,
+                )
+                .len(),
                 _ => 0,
             }
         };
@@ -576,10 +585,15 @@ impl Companion {
     }
 }
 
+/// Worst-case dropdown height: every [`MAX_DROPDOWN_ROWS`] row at the
+/// two-line height a row renders at (13 px text, 4 px vertical padding,
+/// 32 px hit floor). Beyond it the overlay scrolls (T5: bounded list).
+const MAX_DROPDOWN_HEIGHT_PX: f32 = MAX_DROPDOWN_ROWS as f32 * 48.0 + 2.0 * theme::SPACE_1;
+
 fn address_field(
     edit: Option<&AddressEdit>,
     url: String,
-    suggestions: &[Suggestion],
+    suggestions: &[DropdownRow],
     nav: SuggestionNav,
     dropdown_open: bool,
     bookmarked: bool,
@@ -712,7 +726,11 @@ fn address_field(
     if let Some(clear) = clear {
         row = row.child(clear);
     }
+    // The dropdown is an overlay (T5): the section is the positioning context
+    // and the list is `absolute` + `deferred`, so opening it never reflows or
+    // shifts the content below the omnibox, yet it paints above that content.
     let mut section = div()
+        .relative()
         .flex()
         .flex_col()
         .gap(px(theme::SPACE_1))
@@ -721,23 +739,37 @@ fn address_field(
     if dropdown_open {
         let mut list = div()
             .id("suggestions")
+            .absolute()
+            .top_full()
+            .left_0()
+            .right_0()
+            // Bounded: at most MAX_DROPDOWN_ROWS tall, scrollable past that,
+            // with a drop shadow so the overlay reads as raised.
+            .max_h(px(MAX_DROPDOWN_HEIGHT_PX))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .rounded_md()
             .bg(rgb(theme::FIELD))
+            .border_1()
+            .border_color(rgb(theme::CONTROL))
+            .shadow_lg()
             .py(px(theme::SPACE_1));
         for (index, suggestion) in suggestions.iter().enumerate() {
             let selected = nav.selected() == Some(index);
             let marker = match suggestion.kind {
-                SuggestionKind::Bookmark => "★",
-                SuggestionKind::History => "◷",
+                DropdownRowKind::Bookmark => "★",
+                DropdownRowKind::History => "◷",
+                DropdownRowKind::Search => "⌕",
             };
-            let title = truncate_label(&suggestion.title, 60);
-            let title = if title.is_empty() {
-                truncate_label(&suggestion.url, 60)
+            // Width-based eliding (T8): plain text, char-boundary-safe, and
+            // sized so a row cannot push the column wider.
+            let title = if suggestion.title.is_empty() {
+                elide_to_width(&suggestion.url, DROPDOWN_TITLE_WIDTH)
             } else {
-                title
+                elide_to_width(&suggestion.title, DROPDOWN_TITLE_WIDTH)
             };
+            let url = elide_to_width(&suggestion.url, DROPDOWN_URL_WIDTH);
             let target = suggestion.url.clone();
             let index_id = index as u64;
             let mut row = div()
@@ -746,7 +778,6 @@ fn address_field(
                 .px(px(theme::SPACE_2))
                 .py(px(theme::SPACE_1))
                 .min_h(px(theme::HIT_TARGET))
-                .hover(|s| s.bg(rgb(theme::HOVER)))
                 .focusable()
                 .focus(theme::focus_ring)
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
@@ -759,17 +790,17 @@ fn address_field(
                         .child(div().text_color(rgb(theme::ACCENT)).child(marker))
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(theme::MUTED))
-                        .child(truncate_label(&suggestion.url, 80)),
-                );
-            if selected {
-                row = row.bg(rgb(theme::SELECTION));
-            }
+                .child(div().text_color(rgb(theme::MUTED)).child(url));
+            // T6: the keyboard-selected row paints the accent selection token
+            // and gives up its hover wash, so the two states can never render
+            // identically.
+            row = match row_highlight(selected, false) {
+                RowHighlight::Selected => row.bg(rgb(theme::SELECTION)),
+                _ => row.hover(|s| s.bg(rgb(theme::HOVER))),
+            };
             list = list.child(row);
         }
-        section = section.child(list);
+        section = section.child(deferred(list).with_priority(1));
     }
     section.into_any_element()
 }
@@ -894,10 +925,19 @@ impl Render for Companion {
             ));
         }
         let mut seq = 0usize;
-        let suggestions = self
+        // One row list drives everything: rendering, the arrow-key length and
+        // the Return target. A non-URL omnibox text adds the trailing
+        // "search with the engine" row (T7).
+        let suggestions: Vec<DropdownRow> = self
             .edit
             .as_ref()
-            .map(|edit| app.suggestions(edit.text()))
+            .map(|edit| {
+                dropdown_rows(
+                    edit.text(),
+                    &app.suggestions(edit.text()),
+                    &app.settings().search_engine,
+                )
+            })
             .unwrap_or_default();
         self.nav.set_len(suggestions.len());
         let nav = self.nav;

@@ -1701,6 +1701,53 @@ mod tests {
     }
 
     #[test]
+    fn dropdown_rows_use_the_profile_search_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| {
+            settings.search_engine = rb_storage::settings::SearchEngine::Custom(
+                "https://s.example/find?q=%s".to_string(),
+            );
+        })
+        .unwrap();
+        let rows = crate::ui_state::dropdown_rows(
+            "rust docs",
+            &app.suggestions("rust docs"),
+            &app.settings().search_engine,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::ui_state::DropdownRowKind::Search);
+        assert_eq!(rows[0].url, "https://s.example/find?q=rust+docs");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn dropdown_bounds_carry_through_controller_suggestions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        {
+            let store = app.bookmarks.as_mut().unwrap();
+            for index in 0..(MAX_SUGGESTIONS + 4) {
+                store
+                    .add(&format!("https://example.com/{index}"), "Example", "")
+                    .unwrap();
+            }
+        }
+        // Non-URL text: seven history rows plus the search row, never more.
+        let rows = crate::ui_state::dropdown_rows(
+            "example",
+            &app.suggestions("example"),
+            &app.settings().search_engine,
+        );
+        assert_eq!(rows.len(), crate::ui_state::MAX_DROPDOWN_ROWS);
+        assert_eq!(
+            rows.last().unwrap().kind,
+            crate::ui_state::DropdownRowKind::Search
+        );
+        app.shutdown().unwrap();
+    }
+
+    #[test]
     fn settings_default_for_a_fresh_profile() {
         let root = tempfile::tempdir().unwrap();
         let app = human(root.path());

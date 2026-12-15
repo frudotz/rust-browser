@@ -779,6 +779,14 @@ impl SuggestionNav {
             .and_then(|selected| suggestions.get(selected))
             .map(|suggestion| suggestion.url.as_str())
     }
+
+    /// Same contract as [`Self::selected_url`] over assembled
+    /// [`DropdownRow`]s, so the search row is a first-class Return target.
+    pub fn selected_row_url<'a>(&self, rows: &'a [DropdownRow]) -> Option<&'a str> {
+        self.selected
+            .and_then(|selected| rows.get(selected))
+            .map(|row| row.url.as_str())
+    }
 }
 
 /// Shorten a label to at most `max_chars` characters, marking the cut with an
@@ -794,6 +802,240 @@ pub fn truncate_label(text: &str, max_chars: usize) -> String {
     let mut shortened: String = text.chars().take(max_chars - 1).collect();
     shortened.push('…');
     shortened
+}
+
+// ---------------------------------------------------------------------------
+// Suggestions dropdown model (S5)
+// ---------------------------------------------------------------------------
+
+/// Hard bound on rows the dropdown renders (T5). Includes the search row, so
+/// the overlay's worst-case height is known and never shifts page content.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub const MAX_DROPDOWN_ROWS: usize = 8;
+
+/// Elide budget for a suggestion title, in coarse cell units. The renderer
+/// draws plain text without font metrics, so width is measured in the
+/// half-character-cell scale of [`char_cells`]; these budgets are sized for
+/// the omnibox column at the window's minimum width.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub const DROPDOWN_TITLE_WIDTH: usize = 40;
+/// Elide budget for the muted URL line under a suggestion title.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub const DROPDOWN_URL_WIDTH: usize = 52;
+
+/// Search endpoint template for a preset engine. The `%s` placeholder is
+/// replaced with the percent-encoded query. Custom engines carry their own
+/// template from settings; it is never rewritten here.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+fn search_template(engine: &SearchEngine) -> &str {
+    match engine {
+        SearchEngine::DuckDuckGo => "https://duckduckgo.com/?q=%s",
+        SearchEngine::Google => "https://www.google.com/search?q=%s",
+        SearchEngine::Bing => "https://www.bing.com/search?q=%s",
+        SearchEngine::Brave => "https://search.brave.com/search?q=%s",
+        SearchEngine::Custom(template) => template,
+    }
+}
+
+/// Build a search URL for `query` against `engine`.
+///
+/// The query is percent-encoded (form-style UTF-8 serialization) before it is
+/// spliced into the template, so it can never escape the query parameter it
+/// belongs to: spaces, `&`, `#`, `%`, `+` and non-ASCII text all become
+/// inert encoded bytes. The finished URL is put through the same
+/// [`normalize_address`] policy the omnibox submission uses, so a template
+/// that is not https (or a Custom one that degraded somehow) yields `None`
+/// instead of a navigable row.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn search_query_url(engine: &SearchEngine, query: &str) -> Option<String> {
+    let template = search_template(engine);
+    let (prefix, suffix) = template.split_once("%s")?;
+    // Never splice a query into a template with a second stray placeholder:
+    // the tail `%s` would ship to the engine verbatim.
+    if suffix.contains("%s") {
+        return None;
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let candidate = format!("{prefix}{encoded}{suffix}");
+    let normalized = normalize_address(&candidate).ok()?;
+    // Search is https-only even though plain-HTTP navigation stays allowed.
+    (url::Url::parse(&normalized).ok()?.scheme() == "https").then_some(normalized)
+}
+
+/// Why a dropdown row exists: a ranked history/bookmark hit, or the
+/// "search with the configured engine" fallback (T7).
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropdownRowKind {
+    Bookmark,
+    History,
+    Search,
+}
+
+/// One rendered dropdown row. The search row is just another row: the
+/// keyboard selects it, Return opens `url`, and the view draws it the same
+/// way — through the existing navigation path.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropdownRow {
+    pub title: String,
+    pub url: String,
+    pub kind: DropdownRowKind,
+}
+
+/// Assemble the dropdown for the omnibox text `text`.
+///
+/// Ranked suggestions come first; when the typed text is *not* a URL —
+/// decided by [`normalize_address`], never a re-implemented classifier — a
+/// trailing `Search {engine}: {text}` row is appended, and one suggestion
+/// slot is surrendered so the list still honours [`MAX_DROPDOWN_ROWS`]. When
+/// the search URL cannot be built safely the row simply does not exist.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn dropdown_rows(
+    text: &str,
+    suggestions: &[crate::suggest::Suggestion],
+    engine: &SearchEngine,
+) -> Vec<DropdownRow> {
+    let trimmed = text.trim();
+    let search = if trimmed.is_empty() || normalize_address(trimmed).is_ok() {
+        None
+    } else {
+        search_query_url(engine, trimmed).map(|url| DropdownRow {
+            title: format!("Search {}: {trimmed}", search_engine_name(engine)),
+            url,
+            kind: DropdownRowKind::Search,
+        })
+    };
+    let slots = MAX_DROPDOWN_ROWS.saturating_sub(usize::from(search.is_some()));
+    let mut rows: Vec<DropdownRow> = suggestions
+        .iter()
+        .take(slots)
+        .map(|suggestion| DropdownRow {
+            title: suggestion.title.clone(),
+            url: suggestion.url.clone(),
+            kind: match suggestion.kind {
+                crate::suggest::SuggestionKind::Bookmark => DropdownRowKind::Bookmark,
+                crate::suggest::SuggestionKind::History => DropdownRowKind::History,
+            },
+        })
+        .collect();
+    rows.extend(search);
+    rows
+}
+
+/// Highlight state for one dropdown row (T6). Keyboard selection wins over
+/// hover: the two must never render through the same token, and when the
+/// pointer happens to rest on the selected row the selection still shows.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowHighlight {
+    Selected,
+    Hovered,
+    Idle,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn row_highlight(selected: bool, hovered: bool) -> RowHighlight {
+    if selected {
+        RowHighlight::Selected
+    } else if hovered {
+        RowHighlight::Hovered
+    } else {
+        RowHighlight::Idle
+    }
+}
+
+/// Approximate advance width of one character in half-cell units:
+/// `0` for combining marks and zero-width characters, `2` for East Asian
+/// wide/fullwidth characters and emoji, `1` otherwise. Deliberately a small,
+/// documented table rather than a full East Asian Width dependency: it only
+/// has to be monotone and stable so eliding cuts text at plausible, always
+/// char-boundary-safe points.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn char_cells(c: char) -> usize {
+    const ZERO_WIDTH: &[(u32, u32)] = &[
+        (0x00AD, 0x00AD), // soft hyphen
+        (0x0300, 0x036F), // combining diacritical marks
+        (0x200B, 0x200F), // zero-width space/joiner/marks, RLM
+        (0x2060, 0x2064), // word joiner and invisibles
+        (0xFE00, 0xFE0F), // variation selectors
+        (0xFEFF, 0xFEFF), // byte-order mark
+    ];
+    const WIDE: &[(u32, u32)] = &[
+        (0x1100, 0x115F),   // Hangul Jamo
+        (0x2E80, 0x303E),   // CJK radicals, punctuation
+        (0x3041, 0x33FF),   // kana, CJK symbols
+        (0x3400, 0x4DBF),   // CJK ext. A
+        (0x4E00, 0x9FFF),   // CJK unified
+        (0xA000, 0xA4CF),   // Yi
+        (0xAC00, 0xD7A3),   // Hangul syllables
+        (0xF900, 0xFAFF),   // CJK compatibility
+        (0xFE30, 0xFE4F),   // CJK compatibility forms
+        (0x2600, 0x26FF),   // misc symbols: emoji-default glyphs (☕ ⛄ …)
+        (0xFF00, 0xFF60),   // fullwidth forms
+        (0xFFE0, 0xFFE6),   // fullwidth signs
+        (0x1F000, 0x1FAFF), // emoji blocks
+        (0x20000, 0x3FFFD), // CJK ext. B+
+    ];
+    let c = c as u32;
+    if ZERO_WIDTH.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c)) {
+        0
+    } else if WIDE.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c)) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Total [`char_cells`] width of `text`.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn text_cells(text: &str) -> usize {
+    text.chars().map(char_cells).sum()
+}
+
+/// Elide `text` so its rendered width never exceeds `max_cells` (T8).
+///
+/// Cuts land on `char` boundaries by construction. A cut may never strand a
+/// zero-width character (a combining mark or ZWJ whose base was dropped):
+/// such trailing characters are pulled back before the ellipsis is appended,
+/// so an emoji ZWJ sequence is dropped whole instead of leaking a dangling
+/// joiner. Returns the input untouched when it already fits.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn elide_to_width(text: &str, max_cells: usize) -> String {
+    if text_cells(text) <= max_cells {
+        return text.to_string();
+    }
+    if max_cells == 0 {
+        return String::new();
+    }
+    // The ellipsis itself occupies one cell.
+    let mut used = 0;
+    let mut kept = String::new();
+    for c in text.chars() {
+        let width = char_cells(c);
+        if used + width > max_cells - 1 {
+            break;
+        }
+        used += width;
+        kept.push(c);
+    }
+    while kept.ends_by_width_zero() {
+        kept.pop();
+    }
+    kept.push('…');
+    kept
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+trait EndsByWidthZero {
+    fn ends_by_width_zero(&self) -> bool;
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+impl EndsByWidthZero for String {
+    fn ends_by_width_zero(&self) -> bool {
+        self.chars().next_back().is_some_and(|c| char_cells(c) == 0)
+    }
 }
 
 /// Shown at the top of the settings panel for a private window.
@@ -2456,5 +2698,401 @@ mod security_tests {
             display_parts(""),
             (String::new(), String::new(), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod dropdown_tests {
+    use super::{
+        MAX_DROPDOWN_ROWS, RowHighlight, SuggestionNav, char_cells, dropdown_rows, elide_to_width,
+        normalize_address, row_highlight, search_query_url, text_cells,
+    };
+    use crate::suggest::{Suggestion, SuggestionKind};
+    use rb_storage::session::MAX_TAB_URL_BYTES;
+    use rb_storage::settings::SearchEngine;
+
+    fn hit(url: &str, title: &str, kind: SuggestionKind) -> Suggestion {
+        Suggestion {
+            url: url.into(),
+            title: title.into(),
+            kind,
+        }
+    }
+
+    // -- search row presence by input kind ----------------------------------
+
+    #[test]
+    fn non_url_input_appends_a_search_row() {
+        let rows = dropdown_rows("rust browser", &[], &SearchEngine::DuckDuckGo);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, super::DropdownRowKind::Search);
+        assert_eq!(rows[0].title, "Search DuckDuckGo: rust browser");
+    }
+
+    #[test]
+    fn url_input_gets_no_search_row() {
+        for url in ["https://example.com/a", "http://example.com"] {
+            let rows = dropdown_rows(url, &[], &SearchEngine::Google);
+            assert!(
+                normalize_address(url).is_ok(),
+                "fixture {url} must classify as a URL"
+            );
+            assert!(rows.is_empty(), "{url} must not produce a search row");
+        }
+    }
+
+    #[test]
+    fn blank_input_gets_no_search_row() {
+        for blank in ["", "   ", "\t"] {
+            assert!(dropdown_rows(blank, &[], &SearchEngine::Bing).is_empty());
+        }
+    }
+
+    #[test]
+    fn bare_domain_is_not_a_url_so_it_searches() {
+        let rows = dropdown_rows("example.com", &[], &SearchEngine::Brave);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, super::DropdownRowKind::Search);
+        assert!(rows[0].url.starts_with("https://search.brave.com/"));
+    }
+
+    #[test]
+    fn suggestions_keep_order_and_the_search_row_is_last() {
+        let hits = vec![
+            hit("https://b.example/", "B", SuggestionKind::Bookmark),
+            hit("https://a.example/", "A", SuggestionKind::History),
+        ];
+        let rows = dropdown_rows("search terms", &hits, &SearchEngine::Google);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, super::DropdownRowKind::Bookmark);
+        assert_eq!(rows[1].kind, super::DropdownRowKind::History);
+        assert_eq!(rows[2].kind, super::DropdownRowKind::Search);
+    }
+
+    // -- query encoding -------------------------------------------------------
+
+    #[test]
+    fn spaces_are_encoded_in_the_search_url() {
+        assert_eq!(
+            search_query_url(&SearchEngine::DuckDuckGo, "rust browser").as_deref(),
+            Some("https://duckduckgo.com/?q=rust+browser")
+        );
+    }
+
+    #[test]
+    fn unicode_queries_are_percent_encoded_as_utf8() {
+        assert_eq!(
+            search_query_url(&SearchEngine::DuckDuckGo, "café ☕").as_deref(),
+            Some("https://duckduckgo.com/?q=caf%C3%A9+%E2%98%95")
+        );
+    }
+
+    /// Mutation proof: remove the byte_serialize call and this URL either
+    /// breaks the query (`&`, `#`), smuggles whitespace (rejected outright,
+    /// yielding `None`), or leaks `%` verbatim — every branch fails the test.
+    #[test]
+    fn query_metacharacters_can_never_escape_their_parameter() {
+        assert_eq!(
+            search_query_url(&SearchEngine::Google, "a b&c#d%e+f").as_deref(),
+            Some("https://www.google.com/search?q=a+b%26c%23d%25e%2Bf")
+        );
+    }
+
+    #[test]
+    fn a_hostile_query_never_appears_raw_in_the_url() {
+        let hostile = "x /y?z&w=v#h 日本 %41";
+        let url = search_query_url(&SearchEngine::Bing, hostile).expect("row");
+        assert!(!url.contains(' '));
+        assert!(!url.contains("&w="));
+        assert!(!url.contains("#h"));
+        assert!(!url.contains("%41&"));
+        assert!(url.starts_with("https://www.bing.com/search?q="));
+    }
+
+    #[test]
+    fn every_preset_engine_searches_over_https() {
+        for engine in [
+            SearchEngine::DuckDuckGo,
+            SearchEngine::Google,
+            SearchEngine::Bing,
+            SearchEngine::Brave,
+        ] {
+            let url = search_query_url(&engine, "q").expect("preset URL");
+            assert!(url.starts_with("https://"), "{url} is not https");
+        }
+    }
+
+    // -- engine variants, incl. Custom templates -------------------------------
+
+    #[test]
+    fn custom_template_is_used_verbatim_around_the_encoded_query() {
+        let engine = SearchEngine::Custom("https://x.example/?q=%s&ref=ui".into());
+        assert_eq!(
+            search_query_url(&engine, "a&b").as_deref(),
+            Some("https://x.example/?q=a%26b&ref=ui")
+        );
+    }
+
+    #[test]
+    fn template_without_placeholder_yields_no_search_url() {
+        let engine = SearchEngine::Custom("https://x.example/search".into());
+        assert_eq!(search_query_url(&engine, "q"), None);
+    }
+
+    #[test]
+    fn template_with_two_placeholders_yields_no_search_url() {
+        let engine = SearchEngine::Custom("https://x.example/?a=%s&b=%s".into());
+        assert_eq!(search_query_url(&engine, "q"), None);
+    }
+
+    #[test]
+    fn plain_http_template_never_produces_a_search_url() {
+        let engine = SearchEngine::Custom("http://x.example/?q=%s".into());
+        assert_eq!(search_query_url(&engine, "q"), None);
+    }
+
+    #[test]
+    fn oversized_query_yields_no_search_url() {
+        let huge = "a".repeat(MAX_TAB_URL_BYTES);
+        assert_eq!(search_query_url(&SearchEngine::DuckDuckGo, &huge), None);
+    }
+
+    #[test]
+    fn search_row_title_names_the_engine() {
+        let cases = [
+            (SearchEngine::DuckDuckGo, "Search DuckDuckGo: q"),
+            (SearchEngine::Google, "Search Google: q"),
+            (SearchEngine::Bing, "Search Bing: q"),
+            (SearchEngine::Brave, "Search Brave: q"),
+            (
+                SearchEngine::Custom("https://x.example/?q=%s".into()),
+                "Search Custom: q",
+            ),
+        ];
+        for (engine, title) in cases {
+            let rows = dropdown_rows("q", &[], &engine);
+            assert_eq!(rows[0].title, title);
+        }
+    }
+
+    #[test]
+    fn dropdown_rows_follow_the_configured_custom_engine() {
+        let engine = SearchEngine::Custom("https://s.example/find?q=%s".into());
+        let rows = dropdown_rows("rust docs", &[], &engine);
+        assert_eq!(rows[0].url, "https://s.example/find?q=rust+docs");
+    }
+
+    // -- bounded row count -----------------------------------------------------
+
+    #[test]
+    fn rows_are_capped_and_the_search_row_keeps_its_slot() {
+        let hits: Vec<Suggestion> = (0..MAX_DROPDOWN_ROWS + 4)
+            .map(|i| {
+                hit(
+                    &format!("https://example.com/{i}"),
+                    "Example",
+                    SuggestionKind::History,
+                )
+            })
+            .collect();
+        let rows = dropdown_rows("example", &hits, &SearchEngine::DuckDuckGo);
+        assert_eq!(rows.len(), MAX_DROPDOWN_ROWS);
+        assert_eq!(rows.last().unwrap().kind, super::DropdownRowKind::Search);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.kind == super::DropdownRowKind::Search)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn url_input_keeps_every_suggestion_slot() {
+        let hits: Vec<Suggestion> = (0..MAX_DROPDOWN_ROWS + 2)
+            .map(|i| {
+                hit(
+                    &format!("https://example.com/{i}"),
+                    "",
+                    SuggestionKind::History,
+                )
+            })
+            .collect();
+        let rows = dropdown_rows("https://example.com/0", &hits, &SearchEngine::DuckDuckGo);
+        assert_eq!(rows.len(), MAX_DROPDOWN_ROWS);
+        assert_eq!(rows.last().unwrap().kind, super::DropdownRowKind::History);
+    }
+
+    // -- selection vs hover in the pure nav state ------------------------------
+
+    #[test]
+    fn highlight_prefers_the_keyboard_selection() {
+        assert_eq!(row_highlight(true, true), RowHighlight::Selected);
+        assert_eq!(row_highlight(true, false), RowHighlight::Selected);
+        assert_eq!(row_highlight(false, true), RowHighlight::Hovered);
+        assert_eq!(row_highlight(false, false), RowHighlight::Idle);
+        // The two states must never collapse onto one another.
+        assert_ne!(RowHighlight::Selected, RowHighlight::Hovered);
+    }
+
+    #[test]
+    fn exactly_one_row_is_selected_while_a_different_row_hovers() {
+        let hits = vec![
+            hit("https://a.example/", "A", SuggestionKind::Bookmark),
+            hit("https://b.example/", "B", SuggestionKind::History),
+        ];
+        let rows = dropdown_rows("terms", &hits, &SearchEngine::DuckDuckGo);
+        let mut nav = SuggestionNav::new(rows.len());
+        nav.down();
+        nav.down();
+        let hover = 0;
+        let highlights: Vec<RowHighlight> = (0..rows.len())
+            .map(|i| row_highlight(nav.selected() == Some(i), i == hover))
+            .collect();
+        assert_eq!(
+            highlights
+                .iter()
+                .filter(|h| **h == RowHighlight::Selected)
+                .count(),
+            1
+        );
+        assert_eq!(highlights[0], RowHighlight::Hovered); // hovered, not selected
+        assert_eq!(highlights[1], RowHighlight::Selected); // keyboard row
+        assert_eq!(highlights[2], RowHighlight::Idle);
+        assert_eq!(nav.selected(), Some(1));
+    }
+
+    #[test]
+    fn enter_on_the_search_row_navigates_to_the_search_url() {
+        let hits = vec![hit("https://a.example/", "A", SuggestionKind::Bookmark)];
+        let rows = dropdown_rows("rust docs", &hits, &SearchEngine::DuckDuckGo);
+        let mut nav = SuggestionNav::new(rows.len());
+        nav.down(); // first suggestion
+        nav.down(); // wraps forward onto the search row
+        assert_eq!(nav.selected(), Some(1));
+        assert_eq!(
+            nav.selected_row_url(&rows),
+            Some("https://duckduckgo.com/?q=rust+docs")
+        );
+        // Up from the first suggestion also wraps to the search row.
+        let mut nav = SuggestionNav::new(rows.len());
+        nav.down();
+        nav.up();
+        assert_eq!(nav.selected_row_url(&rows), Some(rows[1].url.as_str()));
+    }
+
+    #[test]
+    fn a_stale_selection_over_the_search_row_falls_back_to_typed_text() {
+        let rows = dropdown_rows("rust", &[], &SearchEngine::DuckDuckGo);
+        let mut nav = SuggestionNav::new(rows.len());
+        nav.down();
+        assert!(nav.selected_row_url(&rows).is_some());
+        // The list then loses the row (re-query produced nothing): the stale
+        // selection must not keep the search URL as its target.
+        nav.set_len(0);
+        assert_eq!(nav.selected_row_url(&rows), None);
+    }
+
+    // -- width-based eliding ----------------------------------------------------
+
+    #[test]
+    fn eliding_leaves_fitting_text_untouched() {
+        assert_eq!(elide_to_width("short", 40), "short");
+        assert_eq!(elide_to_width("", 5), "");
+    }
+
+    #[test]
+    fn eliding_cuts_ascii_with_an_ellipsis_inside_the_budget() {
+        let elided = elide_to_width("hello world", 6);
+        assert_eq!(elided, "hello…");
+        assert!(text_cells(&elided) <= 6);
+    }
+
+    #[test]
+    fn cjk_and_emoji_count_double_width() {
+        assert_eq!(char_cells('日'), 2);
+        assert_eq!(char_cells('☕'), 2);
+        assert_eq!(char_cells('a'), 1);
+        assert_eq!(char_cells('\u{200b}'), 0);
+        assert_eq!(char_cells('\u{0301}'), 0);
+        let elided = elide_to_width("日本語テキスト", 6);
+        assert_eq!(elided, "日本…");
+        assert_eq!(text_cells(&elided), 5);
+    }
+
+    #[test]
+    fn combining_marks_never_dangle_after_a_cut() {
+        // Accents attached to kept characters survive; a mark whose tail was
+        // cut away is pulled back with it instead of dangling before the
+        // ellipsis.
+        let accented = "éééxample";
+        let elided = elide_to_width(accented, 4);
+        assert!(text_cells(&elided) <= 4);
+        let last = elided.chars().last().unwrap();
+        assert_eq!(last, '…');
+        let before_ellipsis = elided.chars().nth(elided.chars().count() - 2).unwrap();
+        assert_ne!(
+            char_cells(before_ellipsis),
+            0,
+            "cut stranded a zero-width character: {elided:?}"
+        );
+        // Base char plus its mark stay together when both fit the budget.
+        assert_eq!(elide_to_width("éxample", 4), "éxa…");
+        // And the mark is dropped (not stranded) when only the base fits.
+        assert_eq!(elide_to_width("x\u{301}yz", 2), "x…");
+    }
+
+    #[test]
+    fn a_family_emoji_is_never_cut_at_its_zwj() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let elided = elide_to_width(family, 4);
+        assert!(text_cells(&elided) <= 4);
+        assert!(
+            !elided.contains('\u{200d}'),
+            "dangling ZWJ leaked: {elided:?}"
+        );
+        assert_eq!(elided, "👨…");
+    }
+
+    #[test]
+    fn zero_and_one_cell_budgets_stay_sane() {
+        assert_eq!(elide_to_width("hello", 0), "");
+        assert_eq!(elide_to_width("hello", 1), "…");
+        assert_eq!(text_cells(&elide_to_width("hello", 1)), 1);
+    }
+
+    #[test]
+    fn elided_output_never_exceeds_its_budget() {
+        let inputs = [
+            "hello",
+            "日本語テキスト",
+            "👨‍👩‍👧 family 👩🏽‍🚀 café ☕",
+            "éxample",
+            "~!@#$%^&*()_+-=",
+            "mix日本🇯🇵️mixed",
+            "a\u{200b}b\u{0301}c\u{fe0f}d",
+        ];
+        for input in inputs {
+            for budget in 0..=16 {
+                let elided = elide_to_width(input, budget);
+                assert!(
+                    text_cells(&elided) <= budget,
+                    "{input:?} @ {budget} produced {elided:?} ({} cells)",
+                    text_cells(&elided)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn elided_output_is_always_valid_unicode_and_starts_the_input() {
+        let input = "日本語テキスト 👨‍👩‍👧 ☕";
+        for budget in 1..=text_cells(input) {
+            let elided = elide_to_width(input, budget);
+            let base = elided.strip_suffix('…').unwrap_or(&elided);
+            assert!(
+                input.starts_with(base),
+                "{base:?} is not a prefix of the input"
+            );
+        }
     }
 }

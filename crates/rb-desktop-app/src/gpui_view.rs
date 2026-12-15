@@ -89,8 +89,7 @@ impl Companion {
             let app = guard.as_mut().ok_or("Session closed")?;
             match action {
                 Action::New => {
-                    let homepage = app.settings().homepage;
-                    app.open_tab(&homepage)?;
+                    app.open_new_tab()?;
                     self.edit = Some(AddressEdit::caret_at_end(String::new()));
                 }
                 Action::ReopenClosed => {

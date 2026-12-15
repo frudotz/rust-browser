@@ -96,6 +96,32 @@ fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+/// Whether a configured homepage is safe to open: exactly `about:blank` or an
+/// absolute http(s) URL with a host. Anything else is treated as unset.
+fn is_safe_homepage(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == BLANK {
+        return true;
+    }
+    url::Url::parse(trimmed)
+        .map(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|host| !host.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// The URL a new tab should open. Invalid or hostile homepages fall back to a
+/// blank page so a corrupted store can never turn startup into a navigation.
+fn validated_homepage(settings: &Settings) -> String {
+    let homepage = settings.homepage.trim();
+    if is_safe_homepage(homepage) {
+        homepage.to_string()
+    } else {
+        BLANK.to_string()
+    }
+}
+
 /// How many closed tabs a human profile remembers for reopen-last-closed.
 const MAX_CLOSED_TABS: usize = 10;
 
@@ -169,15 +195,15 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         };
         let profile_dir = session.launch().plan.user_data_dir.clone();
         let (history, bookmarks, settings_store) = open_stores(kind, &profile_dir);
+        // Read settings once for boot; settings themselves are re-read on demand.
+        let startup_settings = settings_store
+            .as_ref()
+            .map(|store| store.get().clone())
+            .unwrap_or_default();
         // Resolve the filter list before CEF starts: env always wins, otherwise an enabled
         // setting. Ephemeral profiles only ever see store defaults here, so they stay off.
         #[cfg(all(feature = "gpui-window", target_os = "macos"))]
-        crate::blocking::initialize(
-            &settings_store
-                .as_ref()
-                .map(|store| store.get().clone())
-                .unwrap_or_default(),
-        );
+        crate::blocking::initialize(&startup_settings);
         if let Err(err) = engine.start(session.launch()) {
             session.launch().cleanup()?;
             return Err(err.into());
@@ -194,7 +220,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             recorded: HashMap::new(),
             closed_tabs: Vec::new(),
         };
-        if let Err(err) = app.restore() {
+        if let Err(err) = app.restore(&startup_settings) {
             app.engine.shutdown()?;
             app.launch().cleanup()?;
             return Err(err);
@@ -202,9 +228,19 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         Ok(app)
     }
 
-    fn restore(&mut self) -> Result<()> {
+    fn restore(&mut self, settings: &Settings) -> Result<()> {
+        let homepage = validated_homepage(settings);
+        // `restore_session` only governs an ordinary clean-shutdown start. Crash
+        // recovery and safe mode must still bring back what the user had open.
+        let skip_restore =
+            !settings.restore_session && self.launch().plan.recovery_mode == RecoveryMode::Normal;
         if self.shell().tabs().is_empty() {
-            self.open_tab(BLANK)?;
+            self.open_tab(&homepage)?;
+        } else if skip_restore {
+            for tab in self.shell().tabs().to_vec() {
+                self.session.shell_mut().close_tab(tab.id);
+            }
+            self.open_tab(&homepage)?;
         } else {
             for tab in self.shell().tabs().to_vec() {
                 if !tab.is_suspended {
@@ -401,6 +437,14 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         self.poll()?;
         Ok(id)
     }
+
+    /// Open a new tab at the profile's current homepage. Settings are re-read here
+    /// (not cached from boot) so an edit applies to the next tab immediately.
+    pub fn open_new_tab(&mut self) -> Result<u64> {
+        let homepage = validated_homepage(&self.settings());
+        self.open_tab(&homepage)
+    }
+
     pub fn activate(&mut self, id: u64) -> Result<()> {
         let tab = self
             .shell()
@@ -453,7 +497,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         self.record_closed_tab(id);
         self.session.shell_mut().close_tab(id);
         if self.shell().tabs().is_empty() {
-            if let Err(err) = self.open_tab(BLANK) {
+            if let Err(err) = self.open_new_tab() {
                 // A failed renderer creation must still leave a selectable tab.
                 if self.shell().tabs().is_empty() {
                     let shell = self.session.shell_mut();
@@ -813,8 +857,9 @@ impl<E: BrowserEngineAdapter> Controller<E> {
 
         if state_removed {
             if self.shell().tabs().is_empty() {
-                let id = self.session.shell_mut().open_tab(BLANK, "New tab");
-                if let Err(err) = self.engine.send(id, Command::Open(BLANK)) {
+                let homepage = validated_homepage(&self.settings());
+                let id = self.session.shell_mut().open_tab(&homepage, "New tab");
+                if let Err(err) = self.engine.send(id, Command::Open(&homepage)) {
                     self.session.shell_mut().close_tab(id);
                     let shell = self.session.shell_mut();
                     let retry_id = shell.open_tab(BLANK, "Retry");
@@ -1863,5 +1908,269 @@ mod tests {
             vec!["https://example.com/only".to_string()]
         );
         app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn restore_session_true_reopens_previous_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.open_tab("https://example.com/old").unwrap();
+        assert!(app.settings().restore_session);
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        let urls: Vec<&str> = app.shell().tabs().iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://example.com/old"]);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn restore_session_false_skips_previous_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.restore_session = false)
+            .unwrap();
+        app.open_tab("https://example.com/old").unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        let urls: Vec<&str> = app.shell().tabs().iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, [BLANK]);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn restore_session_false_opens_configured_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| {
+            settings.restore_session = false;
+            settings.homepage = "https://example.com/home".into();
+        })
+        .unwrap();
+        app.open_tab("https://example.com/old").unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        assert_eq!(app.shell().tabs().len(), 1);
+        assert_eq!(app.active().url, "https://example.com/home");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn restore_session_false_falls_back_to_blank_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.restore_session = false)
+            .unwrap();
+        app.open_tab("https://example.com/old").unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        assert_eq!(app.active().url, BLANK);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn restore_session_false_does_not_reopen_old_urls_in_the_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.restore_session = false)
+            .unwrap();
+        app.open_tab("https://example.com/old").unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        let opened: Vec<&str> = app
+            .engine
+            .opened_in
+            .iter()
+            .filter_map(|(id, _)| {
+                app.shell()
+                    .tabs()
+                    .iter()
+                    .find(|tab| tab.id == *id)
+                    .map(|tab| tab.url.as_str())
+            })
+            .collect();
+        assert_eq!(opened, [BLANK]);
+        app.shutdown().unwrap();
+    }
+
+    // Mutation proof: dropping the `RecoveryMode::Normal` guard makes
+    // `restore_session = false` wipe crash-restored tabs too.
+    #[test]
+    fn crash_restore_ignores_restore_session_false() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.restore_session = false)
+            .unwrap();
+        app.open_tab("https://example.com/recovered").unwrap();
+        // Unclean exit: the open tab was checkpointed, but the session lease is
+        // dropped below without `mark_clean_shutdown`.
+        drop(app);
+
+        let app = human(root.path());
+        assert_ne!(app.launch().plan.recovery_mode, RecoveryMode::Normal);
+        let urls: Vec<&str> = app.shell().tabs().iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://example.com/recovered"]);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn safe_mode_restore_ignores_restore_session_false() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.restore_session = false)
+            .unwrap();
+        app.open_tab("https://example.com/crashing").unwrap();
+        app.shutdown().unwrap();
+
+        let app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            true,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        assert!(app.safe_mode());
+        let urls: Vec<&str> = app.shell().tabs().iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://example.com/crashing"]);
+        assert!(app.shell().tabs().iter().all(|tab| tab.is_suspended));
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn boot_with_no_restorable_tabs_opens_the_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.homepage = "https://example.com/start".into())
+            .unwrap();
+        app.shutdown().unwrap();
+
+        let app = human(root.path());
+        assert_eq!(app.shell().tabs().len(), 1);
+        assert_eq!(app.active().url, "https://example.com/start");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn open_new_tab_uses_the_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.homepage = "https://example.com/home".into())
+            .unwrap();
+        let id = app.open_new_tab().unwrap();
+        assert_eq!(app.active().id, id);
+        assert_eq!(app.active().url, "https://example.com/home");
+        app.shutdown().unwrap();
+    }
+
+    // Mutation proof: caching the homepage at boot instead of re-reading the
+    // store in `open_new_tab` leaves the new tab on the old homepage.
+    #[test]
+    fn a_later_new_tab_uses_the_updated_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.homepage = "https://example.com/first".into())
+            .unwrap();
+        app.open_new_tab().unwrap();
+        app.update_settings(|settings| settings.homepage = "https://example.com/second".into())
+            .unwrap();
+        app.open_new_tab().unwrap();
+        assert_eq!(app.active().url, "https://example.com/second");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn changing_the_homepage_does_not_rewrite_existing_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let id = app.open_tab("https://example.com/kept").unwrap();
+        app.update_settings(|settings| settings.homepage = "https://example.com/home".into())
+            .unwrap();
+        let tab = app.shell().tabs().iter().find(|tab| tab.id == id).unwrap();
+        assert_eq!(tab.url, "https://example.com/kept");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_the_last_tab_opens_the_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.homepage = "https://example.com/home".into())
+            .unwrap();
+        let blank = app.active().id;
+        app.close(blank).unwrap();
+        let web = app.open_tab("https://example.com/only").unwrap();
+        app.close(web).unwrap();
+        assert_eq!(app.shell().tabs().len(), 1);
+        assert_eq!(app.active().url, "https://example.com/home");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn ephemeral_boot_uses_default_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let app = ephemeral(root.path());
+        assert_eq!(app.settings(), Settings::default());
+        assert_eq!(app.active().url, BLANK);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn ephemeral_new_tab_uses_the_in_memory_homepage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ephemeral(root.path());
+        app.update_settings(|settings| settings.homepage = "https://example.com/home".into())
+            .unwrap();
+        app.open_new_tab().unwrap();
+        assert_eq!(app.active().url, "https://example.com/home");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn validated_homepage_accepts_blank_http_and_https() {
+        for expected in [BLANK, "http://example.com", "https://example.com/path?q=1"] {
+            let settings = Settings {
+                homepage: expected.into(),
+                ..Settings::default()
+            };
+            assert_eq!(validated_homepage(&settings), expected);
+        }
+    }
+
+    #[test]
+    fn validated_homepage_rejects_unsafe_or_invalid_values() {
+        for raw in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "https://[",
+            "https://",
+            "http://",
+            "chrome://settings",
+        ] {
+            let settings = Settings {
+                homepage: raw.into(),
+                ..Settings::default()
+            };
+            assert_eq!(validated_homepage(&settings), BLANK, "{raw}");
+        }
+    }
+
+    #[test]
+    fn is_safe_homepage_trims_surrounding_whitespace() {
+        assert!(is_safe_homepage("  about:blank  "));
+        assert!(is_safe_homepage(" https://example.com "));
+        assert_eq!(
+            validated_homepage(&Settings {
+                homepage: " https://example.com ".into(),
+                ..Settings::default()
+            }),
+            "https://example.com"
+        );
     }
 }

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for the GPUI + CEF Rust Browser bundles.
+
+  Kept to the smallest set CEF 158 needs:
+
+  * com.apple.security.cs.allow-jit
+      V8 compiles JavaScript at runtime and maps executable memory. Required by
+      the main process and the Renderer helper or pages will not execute.
+
+  * com.apple.security.cs.allow-unsigned-executable-memory
+      CEF/V8 still creates executable pages that are not backed by a signed
+      mapping (JIT code space, wasm). Required for the same processes.
+
+  * com.apple.security.cs.disable-library-validation is intentionally NOT set.
+      CEF loads its own framework from Contents/Frameworks and all nested code
+      is signed with the same Developer ID, so validation passes. Re-add it only
+      if a future CEF build ships a plugin/library signed by a different team.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+</dict>
+</plist>

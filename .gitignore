@@ -9,3 +9,5 @@ benchmarks/raw/*.jsonl.log
 benchmarks/raw/*.ok
 .cache/
 knowledge/
+
+dist/

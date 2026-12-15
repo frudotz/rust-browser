@@ -7,6 +7,7 @@ use crate::{
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
     suggest::{Suggestion, SuggestionKind},
     tab_strip::{cycle_tab_id, nth_tab_id, strip_rows},
+    theme,
     ui_state::{
         AddressEdit, ApprovalIntent, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
         SettingsRow, SuggestionNav, TabCommand, cycle_search_engine, edit_key, page_key,
@@ -523,9 +524,9 @@ fn address_field(
         .id("address-field")
         .cursor_pointer()
         .rounded_md()
-        .px_2()
-        .py_1()
-        .bg(rgb(0x1b2a3d))
+        .px(px(theme::SPACE_2))
+        .py(px(theme::SPACE_1))
+        .bg(rgb(theme::FIELD))
         .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::Edit, cx)));
     let field = match edit {
         Some(edit) => {
@@ -534,12 +535,12 @@ fn address_field(
                 field = match span {
                     EditSpan::Caret => {
                         // Block caret; the next keystroke replaces the selection.
-                        field.child(div().text_color(rgb(0xe6edf6)).child("▏"))
+                        field.child(div().text_color(rgb(theme::TEXT)).child("▏"))
                     }
                     EditSpan::Text {
                         text,
                         selected: true,
-                    } => field.child(div().bg(rgb(0x365679)).child(text)),
+                    } => field.child(div().bg(rgb(theme::SELECTION)).child(text)),
                     EditSpan::Text {
                         text,
                         selected: false,
@@ -556,24 +557,24 @@ fn address_field(
         .id("bookmark-toggle")
         .cursor_pointer()
         .rounded_md()
-        .px_2()
-        .py_1()
+        .px(px(theme::SPACE_2))
+        .py(px(theme::SPACE_1))
         .text_color(if bookmarked {
-            rgb(0x71d7c5)
+            rgb(theme::ACCENT)
         } else {
-            rgb(0x9fb4c9)
+            rgb(theme::MUTED)
         })
-        .hover(|s| s.bg(rgb(0x365679)))
+        .hover(|s| s.bg(rgb(theme::HOVER)))
         .child(if bookmarked { "★" } else { "☆" })
         .on_click(
             cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::ToggleBookmark, cx)),
         );
 
-    let mut section = div().flex().flex_col().gap_1().child(
+    let mut section = div().flex().flex_col().gap(px(theme::SPACE_1)).child(
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(theme::SPACE_1))
             .child(field.flex_1())
             .child(star),
     );
@@ -584,8 +585,8 @@ fn address_field(
             .flex()
             .flex_col()
             .rounded_md()
-            .bg(rgb(0x1b2a3d))
-            .py_1();
+            .bg(rgb(theme::FIELD))
+            .py(px(theme::SPACE_1));
         for (index, suggestion) in suggestions.iter().enumerate() {
             let selected = nav.selected() == Some(index);
             let marker = match suggestion.kind {
@@ -603,26 +604,26 @@ fn address_field(
             let mut row = div()
                 .id(("suggestion", index_id))
                 .cursor_pointer()
-                .px_2()
-                .py_1()
-                .hover(|s| s.bg(rgb(0x365679)))
+                .px(px(theme::SPACE_2))
+                .py(px(theme::SPACE_1))
+                .hover(|s| s.bg(rgb(theme::HOVER)))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     this.act(&Action::Open(target.clone()), cx)
                 }))
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .child(div().text_color(rgb(0x71d7c5)).child(marker))
+                        .gap(px(theme::SPACE_2))
+                        .child(div().text_color(rgb(theme::ACCENT)).child(marker))
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_color(rgb(0x9fb4c9))
+                        .text_color(rgb(theme::MUTED))
                         .child(truncate_label(&suggestion.url, 80)),
                 );
             if selected {
-                row = row.bg(rgb(0x365679));
+                row = row.bg(rgb(theme::SELECTION));
             }
             list = list.child(row);
         }
@@ -641,16 +642,16 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
         .id("tab-strip")
         .flex()
         .items_center()
-        .gap_1()
+        .gap(px(theme::SPACE_1))
         .overflow_x_scroll();
     for row in rows {
         let close = div()
             .id(("tab-close", row.id))
             .cursor_pointer()
             .rounded_md()
-            .px_1()
-            .text_color(rgb(0x9fb4c9))
-            .hover(|s| s.bg(rgb(0x365679)).text_color(rgb(0xe6edf6)))
+            .px(px(theme::SPACE_1))
+            .text_color(rgb(theme::MUTED))
+            .hover(|s| s.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
             .child("×")
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                 this.act(&Action::CloseTab(row.id), cx);
@@ -659,20 +660,20 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             .id(("tab", row.id))
             .cursor_pointer()
             .rounded_md()
-            .px_2()
-            .py_1()
-            .max_w(px(180.))
+            .px(px(theme::SPACE_2))
+            .py(px(theme::SPACE_1))
+            .max_w(px(theme::TAB_MAX_WIDTH))
             .truncate()
             .bg(if row.is_active {
-                rgb(0x365679)
+                rgb(theme::SELECTION)
             } else {
-                rgb(0x24364b)
+                rgb(theme::CONTROL)
             })
-            .hover(|s| s.bg(rgb(0x365679)))
+            .hover(|s| s.bg(rgb(theme::HOVER)))
             .text_color(if row.is_active {
-                rgb(0xe6edf6)
+                rgb(theme::TEXT)
             } else {
-                rgb(0x9fb4c9)
+                rgb(theme::MUTED)
             })
             .child(if app.is_discarded(row.id) {
                 format!("Discarded · {}", row.label)
@@ -697,10 +698,10 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
                 .id("new-tab")
                 .cursor_pointer()
                 .rounded_md()
-                .px_2()
-                .py_1()
-                .bg(rgb(0x24364b))
-                .hover(|s| s.bg(rgb(0x365679)))
+                .px(px(theme::SPACE_2))
+                .py(px(theme::SPACE_1))
+                .bg(rgb(theme::CONTROL))
+                .hover(|s| s.bg(rgb(theme::HOVER)))
                 .child("+")
                 .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                     this.act(&Action::New, cx);
@@ -720,11 +721,11 @@ impl Render for Companion {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_4()
-            .bg(rgb(0x111b28))
-            .text_color(rgb(0xe6edf6))
-            .text_size(px(13.0));
+            .gap(px(theme::SPACE_2))
+            .p(px(theme::SPACE_4))
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .text_size(px(theme::FONT_SIZE_BODY));
         let Some(app) = guard.as_ref() else {
             return page;
         };
@@ -757,20 +758,21 @@ impl Render for Companion {
         let strip = tab_strip(app, cx);
         let mut button = |label: String, action: Action| {
             seq += 1;
-            div()
-                .id(seq)
-                .cursor_pointer()
-                .rounded_md()
-                .px_2()
-                .py_1()
-                .bg(rgb(0x24364b))
-                .hover(|s| s.bg(rgb(0x365679)))
-                .child(label)
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            theme::button(
+                seq,
+                label,
+                cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     this.click(&action, event.click_count(), cx)
-                }))
+                }),
+            )
         };
-        let row = || div().flex().flex_wrap().gap_1().items_center();
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(theme::SPACE_1))
+                .items_center()
+        };
         let kind = app.launch().plan.profile_kind;
         let other = if kind == ProfileKind::Human {
             ProfileKind::Ephemeral
@@ -781,7 +783,7 @@ impl Render for Companion {
             row()
                 .child(
                     div()
-                        .text_color(rgb(0x71d7c5))
+                        .text_color(rgb(theme::ACCENT))
                         .child(format!("Rust Browser   /   {kind:?}")),
                 )
                 .child(button(
@@ -793,7 +795,7 @@ impl Render for Companion {
         if app.safe_mode() {
             page = page.child(
                 div()
-                    .text_color(rgb(0xffca76))
+                    .text_color(rgb(theme::WARNING))
                     .child("Safe Mode • Extensions disabled")
                     .child(
                         app.shell()
@@ -831,28 +833,26 @@ impl Render for Companion {
         {
             page = page.child(
                 div()
-                    .text_sm()
+                    .text_size(px(theme::FONT_SIZE_SM))
                     .child(format!("Host zoom {}", zoom_percent(app.active_zoom()))),
             );
         }
         if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {
-            page = page.child(div().text_color(rgb(0xffca76)).child(reason));
+            page = page.child(div().text_color(rgb(theme::WARNING)).child(reason));
         }
         if !self.message.is_empty() || app.notice.is_some() {
-            page = page.child(
-                div()
-                    .text_color(rgb(0xffca76))
-                    .child(if self.message.is_empty() {
-                        app.notice.clone().unwrap_or_default()
-                    } else {
-                        self.message.clone()
-                    }),
-            );
+            page = page.child(div().text_color(rgb(theme::WARNING)).child(
+                if self.message.is_empty() {
+                    app.notice.clone().unwrap_or_default()
+                } else {
+                    self.message.clone()
+                },
+            ));
         }
         page = page.child(
             div()
-                .mt_3()
-                .text_color(rgb(0x71d7c5))
+                .mt(px(theme::SPACE_3))
+                .text_color(rgb(theme::ACCENT))
                 .child("Extension review"),
         );
         if kind == ProfileKind::Human && !app.safe_mode() {
@@ -901,9 +901,14 @@ impl Render for Companion {
                         decisions = decisions.child(button("Cancel".into(), Action::CancelReview));
                         page = page
                             .child(decisions)
-                            .child(div().mt_3().text_color(rgb(0xffca76)).child(format!(
-                                "Allow {id} to use the permissions above on next launch?"
-                            )))
+                            .child(
+                                div()
+                                    .mt(px(theme::SPACE_3))
+                                    .text_color(rgb(theme::WARNING))
+                                    .child(format!(
+                                        "Allow {id} to use the permissions above on next launch?"
+                                    )),
+                            )
                             .child(row().child(button(
                                 "Confirm approval".into(),
                                 Action::Approve(id, e.digest.into()),
@@ -920,7 +925,12 @@ impl Render for Companion {
                 page = page.child(button("Revoke and restart".into(), Action::Revoke(id)));
             }
         }
-        page = page.child(div().mt_3().text_color(rgb(0x71d7c5)).child("Settings"));
+        page = page.child(
+            div()
+                .mt(px(theme::SPACE_3))
+                .text_color(rgb(theme::ACCENT))
+                .child("Settings"),
+        );
         page = page.child(button(
             if self.settings_open {
                 "Hide settings"
@@ -935,7 +945,7 @@ impl Render for Companion {
             if app.settings_ephemeral() {
                 page = page.child(
                     div()
-                        .text_color(rgb(0xffca76))
+                        .text_color(rgb(theme::WARNING))
                         .child(SETTINGS_PRIVATE_NOTICE),
                 );
             }
@@ -944,7 +954,7 @@ impl Render for Companion {
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap_1()
+                        .gap(px(theme::SPACE_1))
                         .items_center()
                         .child(format!(
                             "{}   ·   {}",
@@ -962,19 +972,19 @@ impl Render for Companion {
                             .flex_wrap()
                             .items_center()
                             .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .bg(rgb(0x1b2a3d));
+                            .px(px(theme::SPACE_2))
+                            .py(px(theme::SPACE_1))
+                            .bg(rgb(theme::FIELD));
                         if let Some(edit) = &self.settings_homepage {
                             for span in edit.spans() {
                                 field = match span {
                                     EditSpan::Caret => {
-                                        field.child(div().text_color(rgb(0xe6edf6)).child("▏"))
+                                        field.child(div().text_color(rgb(theme::TEXT)).child("▏"))
                                     }
                                     EditSpan::Text {
                                         text,
                                         selected: true,
-                                    } => field.child(div().bg(rgb(0x365679)).child(text)),
+                                    } => field.child(div().bg(rgb(theme::SELECTION)).child(text)),
                                     EditSpan::Text {
                                         text,
                                         selected: false,
@@ -995,15 +1005,20 @@ impl Render for Companion {
                     page = page.child(button("Toggle".into(), Action::SettingsToggle(setting)));
                 }
                 if let Some(note) = settings_row_note(&settings, setting) {
-                    page = page.child(div().text_color(rgb(0x8fa3bb)).child(note));
+                    page = page.child(div().text_color(rgb(theme::MUTED_SUBTLE)).child(note));
                 }
             }
             if let Some(error) = &self.settings_error {
-                page = page.child(div().text_color(rgb(0xff7a7a)).child(error.clone()));
+                page = page.child(div().text_color(rgb(theme::ERROR)).child(error.clone()));
             }
             page = page.child("⌘, toggles settings • Esc closes • ←/→ cycles the search engine");
         }
-        page = page.child(div().mt_3().text_color(rgb(0x71d7c5)).child("Downloads"));
+        page = page.child(
+            div()
+                .mt(px(theme::SPACE_3))
+                .text_color(rgb(theme::ACCENT))
+                .child("Downloads"),
+        );
         for (i, d) in app.downloads.notices().enumerate() {
             page = page.child(d.localized_status).child(
                 row()
@@ -1065,7 +1080,11 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                 async {}
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(470.), px(700.)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(px(theme::WINDOW_WIDTH), px(theme::WINDOW_HEIGHT)),
+                cx,
+            );
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

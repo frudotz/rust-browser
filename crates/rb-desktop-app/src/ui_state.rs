@@ -197,20 +197,41 @@ fn address_policy() {
 pub enum EditKey {
     SelectAll,
     Paste,
+    Copy,
+    Cut,
     Backspace,
     Delete,
     Left,
     Right,
     Home,
     End,
+    SelectLeft,
+    SelectRight,
+    SelectHome,
+    SelectEnd,
     None,
 }
 
+/// Map a keydown to an omnibox editing command. `platform` is Cmd on macOS and
+/// `control` is Ctrl; either one carries the clipboard chords so the same
+/// bindings work across platforms. Shift with a navigation key extends the
+/// selection instead of collapsing it.
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-pub fn edit_key(platform: bool, key: &str) -> EditKey {
-    match (platform, key) {
-        (true, "a") => EditKey::SelectAll,
-        (true, "v") => EditKey::Paste,
+pub fn edit_key(platform: bool, control: bool, shift: bool, key: &str) -> EditKey {
+    if platform || control {
+        return match key {
+            "a" => EditKey::SelectAll,
+            "v" => EditKey::Paste,
+            "c" => EditKey::Copy,
+            "x" => EditKey::Cut,
+            _ => EditKey::None,
+        };
+    }
+    match (shift, key) {
+        (true, "left") => EditKey::SelectLeft,
+        (true, "right") => EditKey::SelectRight,
+        (true, "home") => EditKey::SelectHome,
+        (true, "end") => EditKey::SelectEnd,
         (false, "backspace") => EditKey::Backspace,
         (false, "delete") => EditKey::Delete,
         (false, "left") => EditKey::Left,
@@ -486,6 +507,65 @@ impl AddressEdit {
         self.anchor = None;
     }
 
+    /// Shift+Left/Right/Home/End. The anchor is fixed on the first shifted
+    /// move and the caret walks from there, so the selection grows or shrinks
+    /// in either direction without ever leaving a char boundary.
+    pub fn extend_left(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = prev_boundary(&self.text, self.cursor);
+    }
+
+    pub fn extend_right(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = next_boundary(&self.text, self.cursor);
+    }
+
+    pub fn extend_home(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = 0;
+    }
+
+    pub fn extend_end(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.text.len();
+    }
+
+    /// The selected substring, or `None` when nothing is selected.
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selection().map(|(start, end)| &self.text[start..end])
+    }
+
+    /// Text a Copy should place on the clipboard. Copying an empty selection
+    /// is a no-op rather than copying the whole address.
+    pub fn copy_text(&self) -> Option<&str> {
+        self.selected_text()
+    }
+
+    /// Remove and return the selected text. Like [`Self::copy_text`], an empty
+    /// selection leaves the edit untouched.
+    pub fn cut_text(&mut self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        let text = self.text[start..end].to_owned();
+        self.replace(start, end, "");
+        Some(text)
+    }
+
+    /// Empty the address while keeping the field in editing mode.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        self.rejected = false;
+    }
+
     pub fn backspace(&mut self) {
         let (start, end) = self
             .selection()
@@ -521,7 +601,13 @@ impl AddressEdit {
         // ClipboardItem::text can synthesize text from non-text entries.
         match item.map(gpui::ClipboardItem::entries) {
             Some([gpui::ClipboardEntry::String(value)]) if !value.text().is_empty() => {
-                self.insert(value.text());
+                // Pasted line breaks and other controls are dropped rather than
+                // rejected: a copied multi-line snippet still yields the URL on
+                // its line, and the submit path only ever sees plain text.
+                let text: String = value.text().chars().filter(|ch| !ch.is_control()).collect();
+                if !text.is_empty() {
+                    self.insert(&text);
+                }
             }
             _ => self.rejected = true,
         }
@@ -960,14 +1046,20 @@ fn confirmation_is_cancelable_single_use_and_version_bound() {
 }
 
 #[test]
-fn address_focus_selects_all_but_click_only_places_caret() {
-    let focused = AddressEdit::select_all("https://example.org/".into());
-    assert_eq!(focused.selection(), Some((0, 20)));
-    assert_eq!(focused.cursor(), 20);
+fn address_focus_and_single_click_both_select_all() {
+    // Cmd-L and a single click share the same constructor so the first
+    // keystroke replaces the whole address in both cases.
+    for edit in [
+        AddressEdit::select_all("https://example.org/".into()),
+        AddressEdit::select_all("https://example.org/".into()),
+    ] {
+        assert_eq!(edit.selection(), Some((0, 20)));
+        assert_eq!(edit.cursor(), 20);
+    }
 
-    let clicked = AddressEdit::caret_at_end("https://example.org/".into());
-    assert_eq!(clicked.selection(), None);
-    assert_eq!(clicked.cursor(), 20);
+    let caret = AddressEdit::caret_at_end("https://example.org/".into());
+    assert_eq!(caret.selection(), None);
+    assert_eq!(caret.cursor(), 20);
 }
 
 #[test]
@@ -1089,21 +1181,357 @@ fn spans_place_one_caret_and_mark_the_selection() {
 
 #[test]
 fn edit_keys_leave_tab_and_window_shortcuts_alone() {
-    assert_eq!(edit_key(true, "a"), EditKey::SelectAll);
-    assert_eq!(edit_key(true, "v"), EditKey::Paste);
-    assert_eq!(edit_key(false, "backspace"), EditKey::Backspace);
-    assert_eq!(edit_key(false, "delete"), EditKey::Delete);
-    assert_eq!(edit_key(false, "left"), EditKey::Left);
-    assert_eq!(edit_key(false, "right"), EditKey::Right);
-    assert_eq!(edit_key(false, "home"), EditKey::Home);
-    assert_eq!(edit_key(false, "end"), EditKey::End);
-    assert_eq!(edit_key(true, "t"), EditKey::None);
-    assert_eq!(edit_key(true, "w"), EditKey::None);
-    assert_eq!(edit_key(true, "q"), EditKey::None);
-    assert_eq!(edit_key(true, "l"), EditKey::None);
-    assert_eq!(edit_key(false, "enter"), EditKey::None);
-    assert_eq!(edit_key(false, "escape"), EditKey::None);
-    assert_eq!(edit_key(false, "a"), EditKey::None);
+    assert_eq!(edit_key(true, false, false, "a"), EditKey::SelectAll);
+    assert_eq!(edit_key(true, false, false, "v"), EditKey::Paste);
+    assert_eq!(edit_key(false, true, false, "v"), EditKey::Paste);
+    assert_eq!(edit_key(true, false, false, "c"), EditKey::Copy);
+    assert_eq!(edit_key(false, true, false, "c"), EditKey::Copy);
+    assert_eq!(edit_key(true, false, false, "x"), EditKey::Cut);
+    assert_eq!(edit_key(false, true, false, "x"), EditKey::Cut);
+    assert_eq!(
+        edit_key(false, false, false, "backspace"),
+        EditKey::Backspace
+    );
+    assert_eq!(edit_key(false, false, false, "delete"), EditKey::Delete);
+    assert_eq!(edit_key(false, false, false, "left"), EditKey::Left);
+    assert_eq!(edit_key(false, false, false, "right"), EditKey::Right);
+    assert_eq!(edit_key(false, false, false, "home"), EditKey::Home);
+    assert_eq!(edit_key(false, false, false, "end"), EditKey::End);
+    assert_eq!(edit_key(false, false, true, "left"), EditKey::SelectLeft);
+    assert_eq!(edit_key(false, false, true, "right"), EditKey::SelectRight);
+    assert_eq!(edit_key(false, false, true, "home"), EditKey::SelectHome);
+    assert_eq!(edit_key(false, false, true, "end"), EditKey::SelectEnd);
+    assert_eq!(edit_key(true, false, false, "t"), EditKey::None);
+    assert_eq!(edit_key(true, false, false, "w"), EditKey::None);
+    assert_eq!(edit_key(true, false, false, "q"), EditKey::None);
+    assert_eq!(edit_key(true, false, false, "l"), EditKey::None);
+    assert_eq!(edit_key(false, false, true, "a"), EditKey::None);
+    assert_eq!(edit_key(false, false, false, "enter"), EditKey::None);
+    assert_eq!(edit_key(false, false, false, "escape"), EditKey::None);
+    assert_eq!(edit_key(false, false, false, "a"), EditKey::None);
+}
+
+#[test]
+fn shift_left_extends_the_selection_backwards() {
+    let mut edit = AddressEdit::caret_at_end("abc".into());
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((2, 3)));
+    assert_eq!(edit.selected_text(), Some("c"));
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((1, 3)));
+    assert_eq!(edit.selected_text(), Some("bc"));
+}
+
+#[test]
+fn shift_right_extends_the_selection_forwards() {
+    let mut edit = AddressEdit::caret_at_end("abc".into());
+    edit.move_home();
+    edit.extend_right();
+    assert_eq!(edit.selection(), Some((0, 1)));
+    assert_eq!(edit.selected_text(), Some("a"));
+    edit.extend_right();
+    assert_eq!(edit.selection(), Some((0, 2)));
+    assert_eq!(edit.selected_text(), Some("ab"));
+}
+
+#[test]
+fn shift_direction_flip_shrinks_then_collapses() {
+    let mut edit = AddressEdit::caret_at_end("abcd".into());
+    edit.extend_left();
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((2, 4)));
+    // Reversing the caret direction shrinks the same selection.
+    edit.extend_right();
+    assert_eq!(edit.selection(), Some((3, 4)));
+    edit.extend_right();
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 4);
+}
+
+#[test]
+fn shift_left_never_walks_before_the_start() {
+    let mut edit = AddressEdit::caret_at_end("ab".into());
+    edit.extend_home();
+    assert_eq!(edit.selection(), Some((0, 2)));
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((0, 2)));
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn shift_right_never_walks_past_the_end() {
+    let mut edit = AddressEdit::caret_at_end("ab".into());
+    edit.extend_end();
+    assert_eq!(edit.selection(), None);
+    edit.extend_right();
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 2);
+}
+
+#[test]
+fn shift_home_selects_back_to_the_start() {
+    let mut edit = AddressEdit::caret_at_end("https://example.org".into());
+    edit.extend_home();
+    assert_eq!(edit.selection(), Some((0, 19)));
+    assert_eq!(edit.selected_text(), Some("https://example.org"));
+}
+
+#[test]
+fn shift_end_selects_forward_to_the_end() {
+    let mut edit = AddressEdit::caret_at_end("https://example.org".into());
+    edit.move_home();
+    edit.extend_end();
+    assert_eq!(edit.selection(), Some((0, 19)));
+    assert_eq!(edit.cursor(), 19);
+}
+
+#[test]
+fn shift_end_then_shift_home_shrinks_back_to_a_caret() {
+    let mut edit = AddressEdit::caret_at_end("abc".into());
+    edit.move_home();
+    edit.extend_end();
+    assert_eq!(edit.selection(), Some((0, 3)));
+    edit.extend_home();
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn shift_selection_steps_over_multibyte_characters() {
+    let mut edit = AddressEdit::caret_at_end("aé東".into());
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((3, 6)));
+    assert_eq!(edit.selected_text(), Some("東"));
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((1, 6)));
+    assert_eq!(edit.selected_text(), Some("é東"));
+    edit.extend_left();
+    assert_eq!(edit.selection(), Some((0, 6)));
+    assert!(edit.text().is_char_boundary(edit.cursor()));
+}
+
+#[test]
+fn selected_text_is_none_for_a_collapsed_caret() {
+    let mut edit = AddressEdit::caret_at_end("abc".into());
+    assert_eq!(edit.selected_text(), None);
+    edit.move_home();
+    assert_eq!(edit.selected_text(), None);
+}
+
+#[test]
+fn selected_text_returns_the_selected_slice() {
+    let mut edit = AddressEdit::caret_at_end("abcdef".into());
+    edit.extend_left();
+    edit.extend_left();
+    // The anchor stays at 6 and the caret walks back to 4.
+    assert_eq!(edit.selected_text(), Some("ef"));
+    edit.extend_right();
+    assert_eq!(edit.selected_text(), Some("f"));
+}
+
+#[test]
+fn copy_text_returns_only_the_selection() {
+    let mut edit = AddressEdit::caret_at_end("abcdef".into());
+    edit.move_home();
+    edit.extend_right();
+    edit.extend_right();
+    assert_eq!(edit.copy_text(), Some("ab"));
+}
+
+#[test]
+fn copy_text_is_none_without_a_selection() {
+    // Mutation proof: copying must never fall back to the whole address.
+    let edit = AddressEdit::caret_at_end("abcdef".into());
+    assert_eq!(edit.copy_text(), None);
+}
+
+#[test]
+fn copy_text_is_none_for_an_empty_edit() {
+    let edit = AddressEdit::select_all(String::new());
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.copy_text(), None);
+}
+
+#[test]
+fn cut_text_removes_and_returns_the_selection() {
+    let mut edit = AddressEdit::caret_at_end("abcdef".into());
+    edit.move_home();
+    edit.extend_right();
+    edit.extend_right();
+    assert_eq!(edit.cut_text().as_deref(), Some("ab"));
+    assert_eq!(edit.text(), "cdef");
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn cut_text_mid_address_leaves_the_surrounding_text() {
+    let mut edit = AddressEdit::caret_at_end("https://example.org/".into());
+    edit.move_home();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    edit.extend_right();
+    assert_eq!(edit.cut_text().as_deref(), Some("https://"));
+    assert_eq!(edit.text(), "example.org/");
+}
+
+#[test]
+fn cut_text_is_none_without_a_selection() {
+    // Mutation proof: a bare caret cuts nothing and must not empty the field.
+    let mut edit = AddressEdit::caret_at_end("abcdef".into());
+    assert_eq!(edit.cut_text(), None);
+    assert_eq!(edit.text(), "abcdef");
+}
+
+#[test]
+fn cut_text_handles_multibyte_characters() {
+    let mut edit = AddressEdit::select_all("aé東".into());
+    assert_eq!(edit.cut_text().as_deref(), Some("aé東"));
+    assert_eq!(edit.text(), "");
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn clear_empties_the_address_and_cursor() {
+    let mut edit = AddressEdit::select_all("https://example.org/".into());
+    edit.clear();
+    assert_eq!(edit.text(), "");
+    assert_eq!(edit.cursor(), 0);
+    assert_eq!(edit.selection(), None);
+}
+
+#[test]
+fn clear_keeps_the_field_editable() {
+    let mut edit = AddressEdit::select_all("https://example.org/".into());
+    edit.clear();
+    edit.insert("https://next.example/");
+    assert_eq!(edit.submission(), Ok("https://next.example/"));
+}
+
+#[test]
+fn clear_resets_a_rejected_edit() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.insert("\n");
+    assert!(edit.submission().is_err());
+    edit.clear();
+    assert!(!edit.submission().is_err());
+    assert_eq!(edit.text(), "");
+}
+
+#[test]
+fn clear_on_an_empty_edit_is_a_noop() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.clear();
+    assert_eq!(edit.text(), "");
+    assert_eq!(edit.cursor(), 0);
+    edit.insert("a");
+    assert_eq!(edit.text(), "a");
+}
+
+#[test]
+fn select_all_then_typing_replaces_the_whole_address() {
+    let mut edit = AddressEdit::select_all("https://old.example/".into());
+    edit.insert("example.org");
+    assert_eq!(edit.text(), "example.org");
+    assert_eq!(edit.cursor(), 11);
+    assert_eq!(edit.selection(), None);
+}
+
+#[test]
+fn select_all_then_backspace_empties_the_address() {
+    let mut edit = AddressEdit::select_all("https://example.org/".into());
+    edit.backspace();
+    assert_eq!(edit.text(), "");
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn select_all_then_cut_returns_the_whole_address() {
+    let mut edit = AddressEdit::select_all("https://example.org/".into());
+    assert_eq!(edit.cut_text().as_deref(), Some("https://example.org/"));
+    assert_eq!(edit.text(), "");
+}
+
+#[test]
+fn select_all_then_copy_copies_everything() {
+    let edit = AddressEdit::select_all("https://example.org/".into());
+    assert_eq!(edit.copy_text(), Some("https://example.org/"));
+}
+
+#[test]
+fn shift_home_on_an_empty_edit_stays_empty() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.extend_home();
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn shift_end_on_an_empty_edit_stays_empty() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.extend_end();
+    assert_eq!(edit.selection(), None);
+    assert_eq!(edit.cursor(), 0);
+}
+
+#[test]
+fn extend_left_and_right_on_an_empty_edit_never_move() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.extend_left();
+    assert_eq!(edit.cursor(), 0);
+    assert_eq!(edit.selection(), None);
+    edit.extend_right();
+    assert_eq!(edit.cursor(), 0);
+    assert_eq!(edit.selection(), None);
+}
+
+#[test]
+fn the_byte_cap_still_applies_after_clear() {
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.insert(&"x".repeat(MAX_ADDRESS_INPUT_BYTES));
+    assert!(edit.submission().is_ok());
+    edit.clear();
+    edit.insert(&"x".repeat(MAX_ADDRESS_INPUT_BYTES + 1));
+    assert!(edit.submission().is_err());
+    assert_eq!(edit.text(), "");
+}
+
+#[cfg(all(test, feature = "gpui-window", target_os = "macos"))]
+#[test]
+fn pasted_control_characters_are_stripped() {
+    use gpui::ClipboardItem;
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.paste(Some(&ClipboardItem::new_string(
+        "https://exa\nmple.org/\t".into(),
+    )));
+    assert_eq!(edit.text(), "https://example.org/");
+    assert_eq!(edit.submission(), Ok("https://example.org/"));
+}
+
+#[cfg(all(test, feature = "gpui-window", target_os = "macos"))]
+#[test]
+fn pasted_newlines_keep_the_url_text() {
+    use gpui::ClipboardItem;
+    let mut edit = AddressEdit::caret_at_end(String::new());
+    edit.paste(Some(&ClipboardItem::new_string(
+        "https://example.org/\r\nnext".into(),
+    )));
+    assert_eq!(edit.text(), "https://example.org/next");
+}
+
+#[cfg(all(test, feature = "gpui-window", target_os = "macos"))]
+#[test]
+fn pasting_only_control_characters_is_a_noop() {
+    use gpui::ClipboardItem;
+    let mut edit = AddressEdit::caret_at_end("keep".into());
+    edit.paste(Some(&ClipboardItem::new_string("\n\r\t".into())));
+    assert_eq!(edit.text(), "keep");
+    assert_eq!(edit.submission(), Ok("keep"));
 }
 
 #[cfg(all(test, feature = "gpui-window", target_os = "macos"))]

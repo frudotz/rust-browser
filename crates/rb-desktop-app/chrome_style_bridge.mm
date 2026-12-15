@@ -16,6 +16,7 @@
 #include <vector>
 #include <cstdio>
 
+extern "C" void rb_find_result(uint64_t tab, int identifier, int count, int ordinal, int final_update);
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
 extern "C" int rb_filter_enabled();
 extern "C" int rb_permit_frame_read();
@@ -231,16 +232,7 @@ void init_handlers() {
   init_base(&finder.base, sizeof(finder));
   finder.on_find_result = [](auto*, cef_browser_t* b, int identifier, int count, const cef_rect_t*,
                              int ordinal, int final_update) {
-    if (final_update && count >= 0) {
-      char label[32];
-      if (ordinal > 0 && ordinal <= count)
-        snprintf(label, sizeof(label), "%d/%d", ordinal, count);
-      else
-        snprintf(label, sizeof(label), "%s", count ? "found" : "not found");
-      rb_event(lookup(b), 7, label, identifier);
-    } else {
-      rb_event(lookup(b), 7, "", identifier);
-    }
+    rb_find_result(lookup(b), identifier, count, ordinal, final_update);
     release(b);
   };
   // The handler tables have static lifetime. CEF transfers one reference for

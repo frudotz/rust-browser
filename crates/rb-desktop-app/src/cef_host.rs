@@ -20,10 +20,72 @@ pub enum Command<'a> {
     Zoom(i8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindResult {
+    pub identifier: i32,
+    pub count: i32,
+    pub ordinal: i32,
+    pub final_update: bool,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Default)]
+struct FindSlots(HashMap<u64, FindSlot>);
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Default)]
+struct FindSlot {
+    request: Option<u64>,
+    // Inclusive while receiving incremental updates, advanced on a new request.
+    minimum_id: Option<i32>,
+    received: bool,
+    pending: Option<FindResult>,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+impl FindSlots {
+    fn begin(&mut self, tab: u64, request: Option<u64>) {
+        let slot = self.0.entry(tab).or_default();
+        if slot.received {
+            slot.minimum_id = slot.minimum_id.map(|id| id.wrapping_add(1));
+        }
+        slot.received = false;
+        slot.request = request;
+        slot.pending = None;
+    }
+
+    fn update(&mut self, tab: u64, result: FindResult) {
+        let Some(slot) = self.0.get_mut(&tab) else {
+            return;
+        };
+        if slot
+            .minimum_id
+            .is_some_and(|id| result.identifier.wrapping_sub(id) < 0)
+        {
+            return;
+        }
+        slot.minimum_id = Some(result.identifier);
+        slot.received = true;
+        if slot.request.is_some() {
+            slot.pending = Some(result);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<(u64, u64, FindResult)> {
+        self.0
+            .iter_mut()
+            .filter_map(|(&tab, slot)| Some((tab, slot.request?, slot.pending.take()?)))
+            .collect()
+    }
+
+    fn close(&mut self, tab: u64) {
+        self.0.remove(&tab);
+    }
+}
+
 pub enum Event {
     Address(String),
     Title(String),
-    FindResult(u64, i32, String),
     Loading {
         busy: bool,
         back: bool,
@@ -47,6 +109,9 @@ pub trait BrowserEngineAdapter {
     fn send_find(&mut self, tab: u64, command: Command<'_>, _request: u64) -> io::Result<()> {
         self.send(tab, command)
     }
+    fn drain_find(&mut self) -> Vec<(u64, u64, FindResult)> {
+        Vec::new()
+    }
     fn zoom(&self, _tab: u64) -> f64 {
         0.0
     }
@@ -66,117 +131,51 @@ const MAX_PENDING_EVENTS: usize = 1024;
 const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-#[derive(Default)]
-struct PendingEvents {
-    events: Vec<(u64, Event)>,
-    // Position of the single pending Find result for each (tab, request), so a
-    // new result replaces the old one in place instead of scanning the queue.
-    finds: HashMap<(u64, u64), usize>,
-}
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-fn update_kind(event: &Event) -> Option<u8> {
-    match event {
+fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
+    let update_kind = |event: &Event| match event {
         Event::Address(url) if url != "about:blank" => Some(0),
         Event::Address(_) => None,
         Event::Title(_) => Some(1),
         Event::Loading { .. } => Some(2),
         _ => None,
-    }
-}
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-impl PendingEvents {
-    fn remove_at(&mut self, index: usize) {
-        self.events.remove(index);
-        self.finds.retain(|_, position| {
-            if *position == index {
-                return false;
-            }
-            if *position > index {
-                *position -= 1;
-            }
-            true
-        });
-    }
-
-    // Free one slot without losing lifecycle events: coalescable updates go
-    // first, then a pending Find result. Blank-channel resets and closes stay.
-    fn evict_one(&mut self) -> bool {
-        if let Some(index) = self
-            .events
-            .iter()
-            .position(|(_, queued)| update_kind(queued).is_some())
-        {
-            self.remove_at(index);
-            return true;
-        }
-        if let Some(index) = self
-            .events
-            .iter()
-            .position(|(_, queued)| matches!(queued, Event::FindResult(..)))
-        {
-            self.remove_at(index);
-            return true;
-        }
-        false
-    }
-}
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-fn enqueue_event(queue: &mut PendingEvents, tab: u64, event: Event) -> bool {
-    // Keep exactly one pending result per (tab, request). CEF reports progress
-    // with ever-changing identifiers, so the identifier must not defeat this.
-    if let Event::FindResult(request, _, label) = &event {
-        let request = *request;
-        if let Some(&index) = queue.finds.get(&(tab, request))
-            && let Some((_, Event::FindResult(_, _, queued))) = queue.events.get_mut(index)
-        {
-            if !label.is_empty() {
-                queued.clone_from(label);
-            }
-            return true;
-        }
-        if queue.events.len() >= MAX_PENDING_EVENTS {
-            // Never grow the queue past the cap for Find results. Lifecycle
-            // events keep priority; only this result is lost and the caller
-            // raises a single recovery signal.
-            return false;
-        }
-        queue.finds.insert((tab, request), queue.events.len());
-        queue.events.push((tab, event));
-        return true;
-    }
+    };
     let mut overflowed = false;
     if let Some(kind) = update_kind(&event) {
-        if let Some(index) = queue
-            .events
+        if let Some(index) = events
             .iter()
             .position(|(id, queued)| *id == tab && update_kind(queued) == Some(kind))
         {
-            queue.remove_at(index);
+            events.remove(index);
             overflowed = true;
         }
-        if queue.events.len() >= MAX_PENDING_EVENTS {
-            if !queue.evict_one() {
+        if events.len() >= MAX_PENDING_EVENTS - 1 {
+            if let Some(index) = events
+                .iter()
+                .position(|(_, queued)| update_kind(queued).is_some())
+            {
+                events.remove(index);
+                overflowed = true;
+            } else {
                 return false;
             }
-            overflowed = true;
         }
-    } else if queue.events.len() >= MAX_PENDING_EVENTS {
-        if !queue.evict_one() {
-            return false;
-        }
+    } else if events.len() >= MAX_PENDING_EVENTS - 1
+        && let Some(index) = events
+            .iter()
+            .position(|(_, queued)| update_kind(queued).is_some())
+    {
+        events.remove(index);
+        overflowed = true;
+    } else if update_kind(&event).is_none() && events.len() >= MAX_PENDING_EVENTS - 1 {
         overflowed = true;
     }
-    queue.events.push((tab, event));
+    events.push((tab, event));
     !overflowed
 }
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-fn drain_events(queue: &mut PendingEvents, overflowed: bool) -> Vec<(u64, Event)> {
-    queue.finds.clear();
-    let mut drained = std::mem::take(&mut queue.events);
+fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, Event)> {
+    let mut drained = std::mem::take(events);
     if overflowed {
         drained.push((0, Event::QueueOverflow));
     }
@@ -187,90 +186,112 @@ fn drain_events(queue: &mut PendingEvents, overflowed: bool) -> Vec<(u64, Event)
 mod tests {
     use super::*;
 
-    fn find(request: u64, id: i32, label: &str) -> Event {
-        Event::FindResult(request, id, label.into())
+    #[test]
+    fn saturated_blank_queue_preserves_order() {
+        let mut events = Vec::new();
+        let mut overflow = false;
+        for tab in 0..1025 {
+            overflow |= !enqueue_event(&mut events, tab, Event::Address("about:blank".into()));
+        }
+        overflow |= !enqueue_event(&mut events, 7, Event::Closed);
+        overflow |= !enqueue_event(
+            &mut events,
+            8,
+            Event::Download {
+                name: "file".into(),
+                source: "url".into(),
+                file: tempfile::tempfile().unwrap(),
+            },
+        );
+        let mut drained = drain_events(&mut events, overflow).into_iter();
+        for tab in 0..1025 {
+            assert!(
+                matches!(drained.next(), Some((id, Event::Address(url))) if id == tab && url == "about:blank")
+            );
+        }
+        assert!(matches!(drained.next(), Some((7, Event::Closed))));
+        assert!(matches!(drained.next(), Some((8, Event::Download { .. }))));
+        assert!(matches!(drained.next(), Some((0, Event::QueueOverflow))));
+        assert!(drained.next().is_none());
+    }
+
+    fn result(identifier: i32) -> FindResult {
+        FindResult {
+            identifier,
+            count: identifier,
+            ordinal: identifier / 2,
+            final_update: identifier % 2 == 0,
+        }
     }
 
     #[test]
-    fn find_updates_coalesce_to_one_entry_per_tab_and_search() {
-        let mut queue = PendingEvents::default();
-        for (tab, id, label) in [(1, 5, ""), (1, 6, "1/2"), (2, 5, "1/3"), (1, 5, "1/9")] {
-            assert!(enqueue_event(&mut queue, tab, find(1, id, label)));
+    fn find_latest_wins_in_both_orders() {
+        for order in [[5, 6], [6, 5]] {
+            let mut slots = FindSlots::default();
+            slots.begin(7, Some(1));
+            slots.update(7, result(5));
+            slots.begin(7, Some(2));
+            for id in order.into_iter().cycle().take(4096) {
+                slots.update(7, result(id));
+            }
+            assert_eq!(slots.0.len(), 1);
+            assert_eq!(slots.drain(), vec![(7, 2, result(6))]);
+            slots.update(7, result(5));
+            assert!(slots.drain().is_empty());
+            slots.update(7, result(i32::MAX));
+            slots.update(7, result(i32::MIN));
+            slots.update(7, result(i32::MAX));
+            assert_eq!(slots.drain(), vec![(7, 2, result(i32::MIN))]);
         }
-        assert!(enqueue_event(&mut queue, 1, find(2, 5, "1/4")));
-        assert_eq!(queue.events.len(), 3);
-        assert!(matches!(&queue.events[0], (1, Event::FindResult(1, _, label)) if label == "1/9"));
     }
 
     #[test]
-    fn find_burst_is_bounded_and_reports_a_single_overflow() {
-        let mut queue = PendingEvents::default();
-        for index in 0..MAX_PENDING_EVENTS / 2 {
-            assert!(enqueue_event(
-                &mut queue,
-                index as u64 + 1,
-                Event::Title(format!("t{index}"))
-            ));
-        }
-        // 4096 distinct identifiers for one (tab, search) must collapse into a
-        // single pending entry instead of filling the queue.
-        let mut overflowed = false;
-        for id in 0..4096 {
-            overflowed |= !enqueue_event(&mut queue, 7, find(3, id, "1/4096"));
-        }
-        assert!(!overflowed);
-        assert_eq!(
-            queue
-                .events
-                .iter()
-                .filter(|(_, event)| matches!(event, Event::FindResult(..)))
-                .count(),
-            1
+    fn find_restart_rejects_unread_and_replayed_results() {
+        let mut slots = FindSlots::default();
+        slots.begin(7, Some(1));
+        slots.update(7, result(5));
+        slots.begin(7, None);
+        slots.begin(7, Some(2));
+        slots.update(7, result(5));
+        assert!(slots.drain().is_empty());
+        slots.update(
+            7,
+            FindResult {
+                final_update: false,
+                ..result(6)
+            },
         );
-        assert!(queue.events.len() < MAX_PENDING_EVENTS);
-        // A flood of distinct searches still never grows past the cap.
-        overflowed = false;
-        for request in 0..4096 {
-            overflowed |= !enqueue_event(&mut queue, 1, find(request, 1, "1/1"));
-        }
-        assert!(overflowed);
-        assert_eq!(queue.events.len(), MAX_PENDING_EVENTS);
-        // Lifecycle events survive at the cap by evicting a queued update.
-        let _ = enqueue_event(&mut queue, 1, Event::Closed);
-        assert_eq!(queue.events.len(), MAX_PENDING_EVENTS);
-        let drained = drain_events(&mut queue, overflowed);
-        assert_eq!(
-            drained
-                .iter()
-                .filter(|(_, event)| matches!(event, Event::QueueOverflow))
-                .count(),
-            1
-        );
-        assert!(
-            drained
-                .iter()
-                .any(|(id, event)| *id == 1 && matches!(event, Event::Closed))
-        );
-        assert!(queue.events.is_empty());
+        slots.update(7, result(6));
+        assert_eq!(slots.drain(), vec![(7, 2, result(6))]);
+    }
+
+    #[test]
+    fn find_close_clears_slot() {
+        let mut slots = FindSlots::default();
+        slots.begin(7, Some(1));
+        slots.update(7, result(5));
+        slots.close(7);
+        slots.update(7, result(6));
+        assert!(slots.0.is_empty());
     }
 
     #[test]
     fn native_event_queue_preserves_closed_behind_update_overflow() {
-        let mut queue = PendingEvents::default();
+        let mut events = Vec::new();
         let mut overflowed = false;
         for index in 0..MAX_PENDING_EVENTS * 2 {
             overflowed |= !enqueue_event(
-                &mut queue,
+                &mut events,
                 index as u64 + 1,
                 Event::Title(index.to_string()),
             );
             overflowed |= !enqueue_event(
-                &mut queue,
+                &mut events,
                 index as u64 + 1,
                 Event::Address(index.to_string()),
             );
             overflowed |= !enqueue_event(
-                &mut queue,
+                &mut events,
                 index as u64 + 1,
                 Event::Loading {
                     busy: index % 2 == 0,
@@ -279,38 +300,38 @@ mod tests {
                 },
             );
         }
-        overflowed |= !enqueue_event(&mut queue, 1, Event::Closed);
-        let drained = drain_events(&mut queue, overflowed);
+        overflowed |= !enqueue_event(&mut events, 1, Event::Closed);
+        let drained = drain_events(&mut events, overflowed);
         assert!(
             drained
                 .iter()
                 .any(|(id, event)| *id == 1 && matches!(event, Event::Closed))
         );
         assert!(matches!(drained.last(), Some((0, Event::QueueOverflow))));
-        assert!(queue.events.is_empty());
+        assert!(events.is_empty());
     }
 
     #[test]
     fn native_event_queue_never_evicts_blank_reset_confirmation() {
-        let mut queue = PendingEvents::default();
+        let mut events = Vec::new();
         let mut overflowed = false;
         for index in 0..MAX_PENDING_EVENTS {
             overflowed |= !enqueue_event(
-                &mut queue,
+                &mut events,
                 index as u64 + 1,
                 Event::Title(index.to_string()),
             );
         }
-        overflowed |= !enqueue_event(&mut queue, 1, Event::Address("about:blank".into()));
+        overflowed |= !enqueue_event(&mut events, 1, Event::Address("about:blank".into()));
         for index in 0..MAX_PENDING_EVENTS {
             overflowed |= !enqueue_event(
-                &mut queue,
+                &mut events,
                 index as u64 + 1,
                 Event::Title(format!("replacement-{index}")),
             );
         }
 
-        let drained = drain_events(&mut queue, overflowed);
+        let drained = drain_events(&mut events, overflowed);
         assert!(drained.iter().any(|(id, event)| {
             *id == 1 && matches!(event, Event::Address(url) if url == "about:blank")
         }));
@@ -399,11 +420,8 @@ pub(crate) mod native {
     // The CEF UI thread is the GPUI main thread. Queue callbacks separately because
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
-        static FIND_REQUESTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
-        static EVENTS: RefCell<PendingEvents> = RefCell::new(PendingEvents {
-            events: Vec::new(),
-            finds: HashMap::new(),
-        });
+        static FIND_SLOTS: RefCell<FindSlots> = RefCell::new(FindSlots::default());
+        static EVENTS: RefCell<Vec<(u64,Event)>> = const { RefCell::new(Vec::new()) };
         static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
@@ -430,18 +448,35 @@ pub(crate) mod native {
         String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned()
     }
     fn push_event(tab: u64, event: Event) {
-        let queued = EVENTS.try_with(|events| {
-            events
-                .try_borrow_mut()
-                .is_ok_and(|mut queue| enqueue_event(&mut queue, tab, event))
+        EVENTS.with_borrow_mut(|events| {
+            if !enqueue_event(events, tab, event) {
+                EVENT_OVERFLOW.set(true);
+            }
         });
-        if !matches!(queued, Ok(true)) {
-            let _ = EVENT_OVERFLOW.try_with(|flag| flag.set(true));
-        }
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_allowed(url: *const c_char) -> i32 {
         i32::from(normalize_address(&unsafe { text(url, MAX_EVENT_TEXT_BYTES + 1) }).is_ok())
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn rb_find_result(
+        tab: u64,
+        identifier: i32,
+        count: i32,
+        ordinal: i32,
+        final_update: i32,
+    ) {
+        FIND_SLOTS.with_borrow_mut(|slots| {
+            slots.update(
+                tab,
+                FindResult {
+                    identifier,
+                    count,
+                    ordinal,
+                    final_update: final_update != 0,
+                },
+            )
+        });
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_event(tab: u64, kind: i32, value: *const c_char, flags: i32) {
@@ -454,24 +489,42 @@ pub(crate) mod native {
                 forward: flags & 4 != 0,
             },
             3 => {
-                FIND_REQUESTS.with_borrow_mut(|requests| requests.remove(&tab));
+                FIND_SLOTS.with_borrow_mut(|slots| slots.close(tab));
                 Event::Closed
             }
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
             6 => Event::DiscardCancelled,
-            7 if !value.is_null() => {
-                let Some(request) =
-                    FIND_REQUESTS.with_borrow(|requests| requests.get(&tab).copied())
-                else {
-                    return;
-                };
-                Event::FindResult(request, flags, unsafe { text(value, 32) })
-            }
-            _ => return,
+            _ => Event::Blocked,
         };
         push_event(tab, event);
     }
+    #[test]
+    fn native_close_removes_find_state_before_poll() {
+        FIND_SLOTS.with_borrow_mut(|slots| slots.begin(7, Some(1)));
+        rb_find_result(7, 6, 12, 3, 1);
+        rb_find_result(7, 5, 99, 4, 0);
+        assert!(EVENTS.with_borrow(Vec::is_empty));
+        assert_eq!(
+            FIND_SLOTS.with_borrow_mut(FindSlots::drain),
+            vec![(
+                7,
+                1,
+                FindResult {
+                    identifier: 6,
+                    count: 12,
+                    ordinal: 3,
+                    final_update: true,
+                }
+            )]
+        );
+        rb_find_result(7, 6, 12, 4, 1);
+        // SAFETY: Closed has no text payload.
+        unsafe { rb_event(7, 3, std::ptr::null(), 0) };
+        assert!(FIND_SLOTS.with_borrow(|slots| slots.0.is_empty()));
+        assert!(matches!(EVENTS.take().as_slice(), [(7, Event::Closed)]));
+    }
+
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_download(tab: u64, id: u32, name: *const c_char, url: *const c_char) {
         let Some(path) = STAGING.with_borrow(|dir| dir.as_ref().map(|p| p.join(id.to_string())))
@@ -608,16 +661,13 @@ pub(crate) mod native {
             success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
         }
         fn send_find(&mut self, tab: u64, command: Command<'_>, request: u64) -> io::Result<()> {
-            // Chromium suppresses aborted sessions in FindTabHelper. Stamp callbacks
-            // before queueing so already delivered replies cannot cross a restart.
-            FIND_REQUESTS.with_borrow_mut(|requests| {
-                if matches!(command, Command::StopFinding) {
-                    requests.remove(&tab);
-                } else {
-                    requests.insert(tab, request);
-                }
-            });
+            // CEF may call back synchronously. Invalidate unread results before dispatch.
+            let active = !matches!(command, Command::StopFinding);
+            FIND_SLOTS.with_borrow_mut(|slots| slots.begin(tab, active.then_some(request)));
             self.send(tab, command)
+        }
+        fn drain_find(&mut self) -> Vec<(u64, u64, FindResult)> {
+            FIND_SLOTS.with_borrow_mut(FindSlots::drain)
         }
         fn zoom(&self, tab: u64) -> f64 {
             unsafe { rb_zoom(tab) }
@@ -645,7 +695,7 @@ pub(crate) mod native {
             success(unsafe { rb_shutdown() })?;
             STAGING.set(None);
             self.staging.take();
-            FIND_REQUESTS.take();
+            FIND_SLOTS.take();
             EVENTS.take();
             EVENT_OVERFLOW.set(false);
             Ok(())

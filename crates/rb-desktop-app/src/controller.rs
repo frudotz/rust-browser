@@ -624,7 +624,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
 
     pub fn poll(&mut self) -> Result<bool> {
         let events = self.engine.drain();
-        let changed = !events.is_empty();
+        let results = self.engine.drain_find();
+        let changed = !events.is_empty() || !results.is_empty();
         let mut persist = false;
         let mut state_removed = false;
         let mut errors = Vec::new();
@@ -662,19 +663,49 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 other => deferred.push((id, other)),
             }
         }
+        for (id, request, result) in results {
+            let identifier = result.identifier;
+            let Some(session) = self.searches.get_mut(&id) else {
+                continue;
+            };
+            if request != session.request {
+                continue;
+            }
+            if session.awaiting_id
+                && session
+                    .last_id
+                    .is_none_or(|last| identifier.wrapping_sub(last) > 0)
+            {
+                session.last_id = Some(identifier);
+                session.awaiting_id = false;
+                if let Some((query, repeat)) = session.pending.take() {
+                    self.search(id, &query, repeat)?;
+                    continue;
+                }
+                if let Some(bar) = self.finds.get_mut(&id)
+                    && bar.awaiting_id
+                {
+                    bar.awaiting_id = false;
+                    bar.search_id = Some(identifier);
+                }
+            }
+            if let Some(bar) = self.finds.get_mut(&id)
+                && bar.search_id == Some(identifier)
+                && result.final_update
+                && result.count >= 0
+            {
+                bar.result = if result.ordinal > 0 && result.ordinal <= result.count {
+                    format!("{}/{}", result.ordinal, result.count)
+                } else if result.count == 0 {
+                    "not found".into()
+                } else {
+                    "found".into()
+                };
+            }
+        }
         for (id, event) in deferred {
             if let Event::QueueOverflow = &event {
                 self.notice = Some("CEF event queue overflow; browser state may be stale".into());
-                // A dropped Find result can leave a search waiting for an
-                // identifier that will never arrive. Release every wait so the
-                // next query is sent cleanly instead of being deferred forever.
-                for session in self.searches.values_mut() {
-                    session.awaiting_id = false;
-                    session.pending = None;
-                }
-                for bar in self.finds.values_mut() {
-                    bar.awaiting_id = false;
-                }
                 match self.engine.list_open_tabs() {
                     Ok(open) => {
                         let stale: Vec<u64> = self
@@ -738,38 +769,6 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             match event {
                 Event::Closed | Event::DiscardCancelled => {
                     unreachable!("closed events are handled in the first pass")
-                }
-                Event::FindResult(request, identifier, result) => {
-                    let Some(session) = self.searches.get_mut(&id) else {
-                        continue;
-                    };
-                    if request != session.request {
-                        continue;
-                    }
-                    if session.awaiting_id
-                        && session
-                            .last_id
-                            .is_none_or(|last| identifier.wrapping_sub(last) > 0)
-                    {
-                        session.last_id = Some(identifier);
-                        session.awaiting_id = false;
-                        if let Some((query, repeat)) = session.pending.take() {
-                            self.search(id, &query, repeat)?;
-                            continue;
-                        }
-                        if let Some(bar) = self.finds.get_mut(&id)
-                            && bar.awaiting_id
-                        {
-                            bar.awaiting_id = false;
-                            bar.search_id = Some(identifier);
-                        }
-                    }
-                    if let Some(bar) = self.finds.get_mut(&id)
-                        && bar.search_id == Some(identifier)
-                        && !result.is_empty()
-                    {
-                        bar.result = result;
-                    }
                 }
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
                 Event::InvalidNavigation => {
@@ -971,13 +970,33 @@ mod tests {
         hold_discard: bool,
         pending: Option<u64>,
         download_checks: std::cell::Cell<usize>,
+        results: Vec<(u64, u64, crate::cef_host::FindResult)>,
         find_commands: Vec<(u64, String)>,
         requests: usize,
         storage: std::path::PathBuf,
         opened_in: Vec<(u64, std::path::PathBuf)>,
     }
 
+    impl ScriptedEngine {
+        fn deliver(&mut self, tab: u64, request: u64, identifier: i32, label: &str) {
+            let (ordinal, count) = label.split_once('/').unwrap_or(("0", "-1"));
+            self.results.push((
+                tab,
+                request,
+                crate::cef_host::FindResult {
+                    identifier,
+                    count: count.parse().unwrap(),
+                    ordinal: ordinal.parse().unwrap(),
+                    final_update: !label.is_empty(),
+                },
+            ));
+        }
+    }
+
     impl BrowserEngineAdapter for ScriptedEngine {
+        fn drain_find(&mut self) -> Vec<(u64, u64, crate::cef_host::FindResult)> {
+            std::mem::take(&mut self.results)
+        }
         fn send_find(&mut self, tab: u64, command: Command<'_>, request: u64) -> io::Result<()> {
             let query = match command {
                 Command::Find(q) | Command::RepeatFind(q, _) => q,
@@ -1103,9 +1122,7 @@ mod tests {
         .unwrap();
         let tab = app.open_tab(BLANK).unwrap();
         let deliver = |app: &mut Controller<ScriptedEngine>, request, id, label: &str| {
-            app.engine
-                .events
-                .push_back((tab, Event::FindResult(request, id, label.into())));
+            app.engine.deliver(tab, request, id, label);
             app.poll().unwrap();
         };
         app.finds.entry(tab).or_default().edit(Some("a"));
@@ -1132,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn find_overflow_releases_pending_search() {
+    fn lifecycle_overflow_preserves_pending_search() {
         let root = tempfile::tempdir().unwrap();
         let mut app = Controller::boot(
             root.path(),
@@ -1150,23 +1167,17 @@ mod tests {
         assert_eq!(app.engine.find_commands.len(), 1);
         app.engine.events.push_back((0, Event::QueueOverflow));
         app.poll().unwrap();
-        assert!(app.searches[&tab].pending.is_none());
-        assert!(!app.searches[&tab].awaiting_id);
-        assert!(
-            app.notice
-                .as_deref()
-                .is_some_and(|note| note.contains("overflow"))
-        );
-        // The released search dispatches immediately instead of staying blocked.
+        assert!(app.searches[&tab].pending.is_some());
+        assert!(app.searches[&tab].awaiting_id);
         app.finds.get_mut(&tab).unwrap().edit(Some("b"));
-        app.control(Command::Find("ab")).unwrap();
+        app.engine.deliver(tab, old, 3, "1/9");
+        app.poll().unwrap();
+        assert!(app.finds[&tab].result.is_empty());
         assert_eq!(app.engine.find_commands.len(), 2);
         assert_eq!(app.engine.find_commands[1].1, "ab");
         let current = app.engine.find_commands[1].0;
         assert_ne!(old, current);
-        app.engine
-            .events
-            .push_back((tab, Event::FindResult(current, 4, "1/2".into())));
+        app.engine.deliver(tab, current, 4, "1/2");
         app.poll().unwrap();
         assert_eq!(app.finds[&tab].result, "1/2");
         app.shutdown().unwrap();
@@ -1193,12 +1204,8 @@ mod tests {
         app.finds.entry(second).or_default().edit(Some("b"));
         app.control(Command::Find("b")).unwrap();
         let current = app.engine.find_commands[1].0;
-        app.engine
-            .events
-            .push_back((first, Event::FindResult(old, 8, "1/8".into())));
-        app.engine
-            .events
-            .push_back((second, Event::FindResult(current, 1, "1/1".into())));
+        app.engine.deliver(first, old, 8, "1/8");
+        app.engine.deliver(second, current, 1, "1/1");
         app.poll().unwrap();
         assert_eq!(app.finds[&second].result, "1/1");
         app.shutdown().unwrap();
@@ -1216,10 +1223,8 @@ mod tests {
         .unwrap();
         let first = app.open_tab(BLANK).unwrap();
         let deliver = |app: &mut Controller<ScriptedEngine>, id, label: &str| {
-            app.engine.events.push_back((
-                first,
-                Event::FindResult(app.searches[&first].request, id, label.into()),
-            ));
+            app.engine
+                .deliver(first, app.searches[&first].request, id, label);
             app.poll().unwrap();
         };
         app.finds.entry(first).or_default().edit(Some("a"));

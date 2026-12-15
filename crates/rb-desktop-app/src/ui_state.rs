@@ -1,3 +1,5 @@
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+use crate::tab_strip::{StripShortcut, strip_shortcut};
 use rb_desktop::shell::{Locale, QuarantinePrompt};
 use rb_extensions::manifest::ExtensionManifest;
 use rb_extensions::registry::{InstallState, InstalledExtension};
@@ -88,6 +90,179 @@ pub fn edit_key(platform: bool, key: &str) -> EditKey {
         (false, "end") => EditKey::End,
         _ => EditKey::None,
     }
+}
+
+/// Tab/window shortcuts the companion owns. Unlike [`EditKey`], these are
+/// resolved before text editing so they work from anywhere except a focused
+/// settings text field, which handles its own keys first.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabCommand {
+    NewTab,
+    ReopenClosed,
+    CloseTab,
+    /// 1-based ordinal (Cmd/Ctrl + 1..=9); 9 means "last tab".
+    SelectIndex(usize),
+    NextTab,
+    PreviousTab,
+}
+
+/// Map a keydown to a tab command. `platform` is Cmd on macOS; `control` is
+/// accepted as well so the same bindings work on other platforms and for
+/// Ctrl-Tab, which macOS does not intercept for app switching. Every binding
+/// requires Cmd or Ctrl, so ordinary typing is never stolen. Alt+Left/Right is
+/// the Cmd-Option arrow pair.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn tab_command(
+    platform: bool,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    key: &str,
+) -> Option<TabCommand> {
+    if !platform && !control {
+        return None;
+    }
+    let key = key.to_ascii_lowercase();
+    // Option is part of the arrow shortcuts, so an Option chord must not fall
+    // through to the other bindings.
+    if alt {
+        return match key.as_str() {
+            "right" => Some(TabCommand::NextTab),
+            "left" => Some(TabCommand::PreviousTab),
+            _ => None,
+        };
+    }
+    // `strip_shortcut` deliberately rejects Shift-T; the companion adds it as
+    // "reopen closed tab" without widening the strip's own contract.
+    if key == "t" && shift {
+        return Some(TabCommand::ReopenClosed);
+    }
+    match strip_shortcut(platform, control, shift, &key) {
+        StripShortcut::NewTab => Some(TabCommand::NewTab),
+        StripShortcut::CloseTab => Some(TabCommand::CloseTab),
+        StripShortcut::NextTab => Some(TabCommand::NextTab),
+        StripShortcut::PreviousTab => Some(TabCommand::PreviousTab),
+        StripShortcut::SelectIndex(ordinal) => Some(TabCommand::SelectIndex(ordinal)),
+        StripShortcut::None => None,
+    }
+}
+
+#[test]
+fn tab_command_opens_and_closes_only_with_the_platform_key() {
+    assert_eq!(
+        tab_command(true, false, false, false, "t"),
+        Some(TabCommand::NewTab)
+    );
+    assert_eq!(
+        tab_command(true, false, false, false, "w"),
+        Some(TabCommand::CloseTab)
+    );
+    // Ctrl-T/Ctrl-W are not tab chords: they must stay unbound.
+    assert_eq!(tab_command(false, true, false, false, "t"), None);
+    assert_eq!(tab_command(false, true, false, false, "w"), None);
+}
+
+#[test]
+fn tab_command_cycles_on_control_tab() {
+    assert_eq!(
+        tab_command(false, true, false, false, "tab"),
+        Some(TabCommand::NextTab)
+    );
+    assert_eq!(
+        tab_command(false, true, false, true, "tab"),
+        Some(TabCommand::PreviousTab)
+    );
+    assert_eq!(
+        tab_command(true, false, false, false, "tab"),
+        Some(TabCommand::NextTab)
+    );
+}
+
+#[test]
+fn tab_command_maps_command_option_arrows() {
+    assert_eq!(
+        tab_command(true, false, true, false, "right"),
+        Some(TabCommand::NextTab)
+    );
+    assert_eq!(
+        tab_command(true, false, true, false, "left"),
+        Some(TabCommand::PreviousTab)
+    );
+    // The key may arrive with shifted casing for the arrow.
+    assert_eq!(
+        tab_command(true, false, true, false, "Right"),
+        Some(TabCommand::NextTab)
+    );
+}
+
+#[test]
+fn tab_command_alt_chords_do_not_fall_through() {
+    // Option is part of the arrow shortcuts only; Alt-T must not become a
+    // new tab or reopen.
+    assert_eq!(tab_command(true, false, true, false, "t"), None);
+    assert_eq!(tab_command(true, false, true, false, "1"), None);
+    assert_eq!(tab_command(true, false, true, true, "tab"), None);
+}
+
+#[test]
+fn tab_command_selects_ordinals() {
+    assert_eq!(
+        tab_command(true, false, false, false, "1"),
+        Some(TabCommand::SelectIndex(1))
+    );
+    assert_eq!(
+        tab_command(true, false, false, false, "8"),
+        Some(TabCommand::SelectIndex(8))
+    );
+    // 9 is the "last tab" ordinal; the stack math lives in tab_strip.
+    assert_eq!(
+        tab_command(true, false, false, false, "9"),
+        Some(TabCommand::SelectIndex(9))
+    );
+    assert_eq!(tab_command(true, false, false, false, "0"), None);
+}
+
+#[test]
+fn tab_command_ignores_shifted_ordinals_and_plain_keys() {
+    assert_eq!(tab_command(true, false, false, true, "1"), None);
+    assert_eq!(tab_command(false, false, false, false, "t"), None);
+    assert_eq!(tab_command(false, false, false, false, "tab"), None);
+    assert_eq!(tab_command(false, false, false, false, "a"), None);
+}
+
+#[test]
+fn tab_command_reopens_on_shift_t() {
+    assert_eq!(
+        tab_command(true, false, false, true, "t"),
+        Some(TabCommand::ReopenClosed)
+    );
+    // Ctrl-Shift-T is the same shortcut on non-macOS layouts.
+    assert_eq!(
+        tab_command(false, true, false, true, "t"),
+        Some(TabCommand::ReopenClosed)
+    );
+    assert_eq!(
+        tab_command(true, false, true, true, "t"),
+        None,
+        "Cmd-Option-Shift-T is not a reopen"
+    );
+}
+
+#[test]
+fn tab_command_is_case_insensitive() {
+    assert_eq!(
+        tab_command(true, false, false, false, "T"),
+        Some(TabCommand::NewTab)
+    );
+    assert_eq!(
+        tab_command(true, false, false, false, "W"),
+        Some(TabCommand::CloseTab)
+    );
+    assert_eq!(
+        tab_command(true, false, false, false, "Tab"),
+        Some(TabCommand::NextTab)
+    );
 }
 
 /// A rendered piece of the address field. The caret is a separate span so the

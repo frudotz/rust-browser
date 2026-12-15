@@ -5,6 +5,8 @@
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_resource_request_handler_capi.h"
+#include "include/capi/cef_find_handler_capi.h"
+#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +32,7 @@ struct Tab {
   cef_browser_view_t* view = nullptr;
   cef_window_t* window = nullptr;
   cef_browser_t* browser = nullptr;
+  int zoom = 0;
   bool pending_close_for_download = false;
 };
 std::map<uint64_t, Tab> tabs;
@@ -42,6 +45,7 @@ cef_life_span_handler_t life;
 cef_load_handler_t load;
 cef_request_handler_t request;
 cef_resource_request_handler_t cancel_resource;
+cef_find_handler_t finder;
 cef_command_handler_t commands;
 cef_download_handler_t downloads;
 cef_browser_view_delegate_t views;
@@ -224,7 +228,29 @@ uint64_t lookup(cef_browser_t* browser) {
   return 0;
 }
 
+// Chromium shares host zoom within the in-memory request context. Restore
+// the visible tab's level on activation and after cross-site navigation.
+void apply_zoom(cef_browser_t* b, int level) {
+  auto* host = b->get_host(b);
+  if (!host) return;
+  if (host->get_zoom_level(host) != level) host->set_zoom_level(host, level);
+  release(host);
+}
+
 void init_handlers() {
+  init_base(&finder.base, sizeof(finder));
+  finder.on_find_result = [](auto*, cef_browser_t* b, int, int count, const cef_rect_t*,
+                             int ordinal, int final_update) {
+    if (final_update && count >= 0) {
+      char label[32];
+      if (ordinal > 0 && ordinal <= count)
+        snprintf(label, sizeof(label), "%d/%d", ordinal, count);
+      else
+        snprintf(label, sizeof(label), "%s", count ? "found" : "not found");
+      rb_event(lookup(b), 7, label, 0);
+    }
+    release(b);
+  };
   // The handler tables have static lifetime. CEF transfers one reference for
   // each ref-counted callback argument. Retain the creation refs until close.
   init_base(&life.base, sizeof(life));
@@ -304,6 +330,10 @@ void init_handlers() {
   };
   init_base(&load.base, sizeof(load));
   load.on_loading_state_change = [](auto*, cef_browser_t* b, int busy, int back, int forward) {
+    auto it = tabs.find(lookup(b));
+    if (!busy && it != tabs.end() && it->second.window &&
+        it->second.window->base.base.is_visible(&it->second.window->base.base))
+      apply_zoom(b, it->second.zoom);
     rb_event(lookup(b), 2, "", busy | (back << 1) | (forward << 2));
     release(b);
   };
@@ -442,6 +472,7 @@ void init_handlers() {
     release(cb); release(item); release(b);
   };
   init_base(&client.base, sizeof(client));
+  client.get_find_handler = [](auto*) { return &finder; };
   client.get_command_handler = [](auto*) { return &commands; };
   client.get_display_handler = [](auto*) { return &display; };
   client.get_load_handler = [](auto*) { return &load; };
@@ -513,7 +544,7 @@ extern "C" int rb_pending_download(uint64_t id) {
                   [id](const auto& entry) { return entry.second.tab == id; });
 }
 
-extern "C" int rb_command(uint64_t id, int op, const char* url) {
+extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
   if (stopped || (terminating && op != 3)) return 0;
   if (op == 0) {
     if (tabs.count(id)) return 0;
@@ -570,6 +601,7 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     case 2:
       for (auto& [key,other] : tabs)
         if (key != id && other.window) other.window->hide(other.window);
+      apply_zoom(b, t.zoom);
       t.window->show(t.window);
       break;
     case 8:
@@ -590,6 +622,24 @@ extern "C" int rb_command(uint64_t id, int op, const char* url) {
     case 5: b->go_forward(b); break;
     case 6: b->reload(b); break;
     case 7: b->stop_load(b); break;
+    case 9: case 10: case 11: case 12: {
+      if (op != 12 && (!url || !*url || strnlen(url, 257) > 256)) return 0;
+      auto* host = b->get_host(b);
+      if (!host) return 0;
+      if (op == 12) {
+        host->stop_finding(host, 1);
+      } else {
+        Text query(url);
+        host->find(host, &query.value, op != 11, 0, op != 9);
+      }
+      release(host);
+      break;
+    }
+    case 13:
+      if (level < -3 || level > 5) return 0;
+      t.zoom = level;
+      apply_zoom(b, level);
+      break;
     default: return 0;
   }
   return 1;

@@ -1352,3 +1352,128 @@ fn settings_row_values_never_panic_for_a_default_document() {
         let _ = settings_row_note(&settings, row);
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKey {
+    OpenFind,
+    CloseFind,
+    Repeat(bool),
+    Zoom(i8),
+}
+
+pub fn page_key(key: &str, command: bool, shift: bool, finding: bool) -> Option<PageKey> {
+    match (command, key) {
+        (true, "f") if !shift => Some(PageKey::OpenFind),
+        (true, "+" | "=") => Some(PageKey::Zoom(1)),
+        (true, "-" | "_") => Some(PageKey::Zoom(-1)),
+        (true, "0") if !shift => Some(PageKey::Zoom(0)),
+        (false, "enter") if finding => Some(PageKey::Repeat(!shift)),
+        (false, "escape") if finding => Some(PageKey::CloseFind),
+        _ => None,
+    }
+}
+
+pub fn zoom_step(level: i8, delta: i8) -> i8 {
+    if delta == 0 {
+        0
+    } else {
+        level.saturating_add(delta.signum()).clamp(-3, 5)
+    }
+}
+
+pub fn zoom_percent(level: i8) -> String {
+    format!("{:.0}%", 100.0 * 1.2_f64.powi(level.into()))
+}
+
+#[derive(Default, Clone)]
+pub struct FindBar {
+    pub query: String,
+    pub result: String,
+}
+
+impl FindBar {
+    pub fn edit(&mut self, input: Option<&str>) {
+        let old = self.query.len();
+        if let Some(text) = input {
+            for c in text.chars().take_while(|c| !c.is_control()) {
+                if self.query.len() + c.len_utf8() > 256 {
+                    break;
+                }
+                self.query.push(c);
+            }
+        } else {
+            self.query.pop();
+        }
+        if self.query.len() != old {
+            self.result.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::{FindBar, PageKey::*, page_key, zoom_percent, zoom_step};
+    macro_rules! check {
+        ($name:ident, $actual:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!($actual, $expected);
+            }
+        };
+    }
+    check!(upper, zoom_step(5, 1), 5);
+    check!(lower, zoom_step(-3, -1), -3);
+    check!(to_upper, zoom_step(4, 1), 5);
+    check!(to_lower, zoom_step(-2, -1), -3);
+    check!(reset_positive, zoom_step(5, 0), 0);
+    check!(reset_negative, zoom_step(-3, 0), 0);
+    check!(single_step, zoom_step(0, 100), 1);
+    check!(normal, zoom_percent(0), "100%");
+    check!(smaller, zoom_percent(-1), "83%");
+    check!(larger, zoom_percent(1), "120%");
+    check!(max_percent, zoom_percent(5), "249%");
+    check!(min_percent, zoom_percent(-3), "58%");
+    check!(open, page_key("f", true, false, false), Some(OpenFind));
+    check!(plain_f, page_key("f", false, false, true), None);
+    check!(
+        next,
+        page_key("enter", false, false, true),
+        Some(Repeat(true))
+    );
+    check!(
+        previous,
+        page_key("enter", false, true, true),
+        Some(Repeat(false))
+    );
+    check!(go, page_key("enter", false, false, false), None);
+    check!(
+        close,
+        page_key("escape", false, false, true),
+        Some(CloseFind)
+    );
+    check!(escape, page_key("escape", false, false, false), None);
+    check!(plus, page_key("+", true, true, false), Some(Zoom(1)));
+    check!(equals, page_key("=", true, false, false), Some(Zoom(1)));
+    check!(minus, page_key("-", true, false, true), Some(Zoom(-1)));
+    check!(zero, page_key("0", true, false, true), Some(Zoom(0)));
+    check!(plain_zero, page_key("0", false, false, true), None);
+
+    #[test]
+    fn bounded_utf8() {
+        let mut bar = FindBar::default();
+        bar.edit(Some(&"é".repeat(130)));
+        assert_eq!(bar.query.len(), 256);
+        bar.result = "1/2".into();
+        bar.edit(None);
+        assert_eq!(bar.query.len(), 254);
+        assert!(bar.result.is_empty());
+    }
+
+    #[test]
+    fn plain_text_only() {
+        let mut bar = FindBar::default();
+        bar.edit(None);
+        bar.edit(Some(".*[x]\0ignored"));
+        assert_eq!(bar.query, ".*[x]");
+    }
+}

@@ -14,11 +14,16 @@ pub enum Command<'a> {
     Forward,
     Reload,
     Stop,
+    Find(&'a str),
+    RepeatFind(&'a str, bool),
+    StopFinding,
+    Zoom(i8),
 }
 
 pub enum Event {
     Address(String),
     Title(String),
+    FindResult(String),
     Loading {
         busy: bool,
         back: bool,
@@ -61,6 +66,7 @@ fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool
         Event::Address(_) => None,
         Event::Title(_) => Some(1),
         Event::Loading { .. } => Some(2),
+        Event::FindResult(_) => Some(3),
         _ => None,
     };
     let mut overflowed = false;
@@ -271,7 +277,7 @@ pub(crate) mod native {
             user: *const c_char,
             pass: *const c_char,
         ) -> i32;
-        fn rb_command(id: u64, op: i32, url: *const c_char) -> i32;
+        fn rb_command(id: u64, op: i32, url: *const c_char, level: i32) -> i32;
         fn rb_shutdown() -> i32;
         fn rb_list_open_tabs(out: *mut u64, capacity: usize) -> usize;
     }
@@ -281,11 +287,14 @@ pub(crate) mod native {
         String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned()
     }
     fn push_event(tab: u64, event: Event) {
-        EVENTS.with_borrow_mut(|events| {
-            if !enqueue_event(events, tab, event) {
-                EVENT_OVERFLOW.set(true);
-            }
+        let queued = EVENTS.try_with(|events| {
+            events
+                .try_borrow_mut()
+                .is_ok_and(|mut queue| enqueue_event(&mut queue, tab, event))
         });
+        if !matches!(queued, Ok(true)) {
+            let _ = EVENT_OVERFLOW.try_with(|flag| flag.set(true));
+        }
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_allowed(url: *const c_char) -> i32 {
@@ -305,7 +314,8 @@ pub(crate) mod native {
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
             6 => Event::DiscardCancelled,
-            _ => Event::Blocked,
+            7 if !value.is_null() => Event::FindResult(unsafe { text(value, 32) }),
+            _ => return,
         };
         push_event(tab, event);
     }
@@ -430,9 +440,19 @@ pub(crate) mod native {
                 Command::Forward => (5, ""),
                 Command::Reload => (6, ""),
                 Command::Stop => (7, ""),
+                Command::Find(query) => (9, query),
+                Command::RepeatFind(query, true) => (10, query),
+                Command::RepeatFind(query, false) => (11, query),
+                Command::StopFinding => (12, ""),
+                Command::Zoom(_) => (13, ""),
+            };
+            let level = if let Command::Zoom(level) = command {
+                i32::from(level)
+            } else {
+                0
             };
             let url = CString::new(url)?;
-            success(unsafe { rb_command(tab, op, url.as_ptr()) })
+            success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
         }
         fn pending_download(&self, tab: u64) -> bool {
             // SAFETY: Called on the CEF UI thread with a scalar ID. The bridge checks membership.

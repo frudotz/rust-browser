@@ -110,6 +110,8 @@ pub struct Controller<E: BrowserEngineAdapter> {
     lifecycle: Lifecycle,
     session: Session,
     pub notice: Option<String>,
+    pub finds: std::collections::HashMap<u64, crate::ui_state::FindBar>,
+    pub zooms: std::collections::HashMap<u64, i8>,
     pub downloads: DownloadManager,
     history: Option<HistoryStore>,
     bookmarks: Option<BookmarkStore>,
@@ -182,6 +184,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             engine,
             lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
+            finds: Default::default(),
+            zooms: Default::default(),
             downloads: DownloadManager::default(),
             history,
             bookmarks,
@@ -427,7 +431,15 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         self.control(Command::Navigate(&address))
     }
     pub fn control(&mut self, command: Command<'_>) -> Result<()> {
+        let target = self.active().id;
         self.poll()?;
+        if matches!(
+            command,
+            Command::Find(_) | Command::RepeatFind(..) | Command::StopFinding | Command::Zoom(_)
+        ) && self.active().id != target
+        {
+            return Err("Active tab changed".into());
+        }
         if self.active().is_suspended {
             return Err("Select this suspended tab first".into());
         }
@@ -438,10 +450,16 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             Command::Navigate(url) => {
                 normalize_address(url)?;
             }
+            Command::Find(q) | Command::RepeatFind(q, _)
+                if !q.is_empty() && q.len() <= 256 && !q.chars().any(char::is_control) => {}
+            Command::StopFinding | Command::Zoom(-3..=5) => {}
             Command::Back | Command::Forward | Command::Stop | Command::Reload => {}
             _ => return Err("Invalid navigation control".into()),
         }
         self.engine.send(self.active().id, command)?;
+        if let Command::Zoom(level) = command {
+            self.zooms.insert(target, level);
+        }
         self.poll()?;
         Ok(())
     }
@@ -538,6 +556,8 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     // Only CEF acknowledgement (or an authoritative overflow reconciliation)
     // turns a requested discard into a suspended shell entry.
     fn browser_closed(&mut self, id: u64) -> bool {
+        self.finds.remove(&id);
+        self.zooms.remove(&id);
         if self.lifecycle.finish_discard(id) {
             if self.lifecycle.user_close.remove(&id) {
                 self.lifecycle.forget(id);
@@ -660,6 +680,13 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             match event {
                 Event::Closed | Event::DiscardCancelled => {
                     unreachable!("closed events are handled in the first pass")
+                }
+                Event::FindResult(result) => {
+                    if let Some(bar) = self.finds.get_mut(&id)
+                        && !bar.query.is_empty()
+                    {
+                        bar.result = result;
+                    }
                 }
                 Event::Blocked => self.notice = Some(crate::ui_state::BLOCKED.into()),
                 Event::InvalidNavigation => {
@@ -919,6 +946,40 @@ mod tests {
         fn shutdown(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn page_commands_are_bounded_and_scoped_to_live_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let first = app.open_tab(BLANK).unwrap();
+        app.control(Command::Zoom(5)).unwrap();
+        assert!(app.control(Command::Zoom(6)).is_err());
+        assert!(app.control(Command::Zoom(-4)).is_err());
+        assert!(app.control(Command::Find(&"x".repeat(257))).is_err());
+        assert!(app.control(Command::RepeatFind("a\nb", true)).is_err());
+        app.finds.entry(first).or_default().edit(Some("text"));
+        let second = app.open_tab(BLANK).unwrap();
+        app.control(Command::Zoom(0)).unwrap();
+        assert_eq!(app.zooms[&first], 5);
+        assert_eq!(app.zooms[&second], 0);
+        app.engine
+            .events
+            .push_back((first, Event::FindResult("2/3".into())));
+        app.poll().unwrap();
+        assert_eq!(app.finds[&first].result, "2/3");
+        assert!(!app.finds.contains_key(&second));
+        app.close(first).unwrap();
+        app.poll().unwrap();
+        assert!(!app.finds.contains_key(&first));
+        assert!(!app.zooms.contains_key(&first));
+        app.shutdown().unwrap();
     }
 
     #[test]

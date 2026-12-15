@@ -12,16 +12,36 @@ blockers, provider routing and the next ready backlog.
 
 ## 1. Last Updated
 
-**2026-12-14** (UTC)
+**2026-12-15** (UTC)
 
 ---
 
 ## 2. Active Stage
 
-**N3 follow-ups and honest re-baselining of the RAM goal.**
+**Product-first N3 follow-ups (direction change 2026-12-14).**
 
 ## 3. Latest Checkpoint & Base Commit
 
+- **C30** — `develop@775a6e82` includes #45–#54: the N3.4/N3.5 docs, opt-in CEF
+  subresource blocking, and the first product-first daily-use features.
+- **#45 (N3.5)** — CEF request-handler feasibility doc. **#46 (N3.4)** —
+  real-page replay design doc.
+- **#47** — opt-in CEF subresource blocking (`RB_CEF_FILTER_LIST`, default OFF).
+  Four independent Codex security review rounds ended APPROVE; native smoke with
+  the filter on and off passed; WebSocket traffic is **NOT** blocked. Renderer net
+  error behaviour, I/O latency, and extension/worker coverage remain unmeasured.
+- **#48** — bookmarks and history stores in `rb-storage`.
+- **#49** — engine router policy in `rb-core` (Tier0/1/2; never downgrades
+  capability). **#50** — `rb_engine_route` MCP tool (Blitz hard-disabled).
+- **#51** — settings store. **#52** — omnibox suggest function.
+- **#53** — controller wiring of the stores (ephemeral mode writes no disk).
+- **#54** — omnibox suggestion dropdown and bookmark toggle; native smoke passed,
+  dropdown rendering not visually verified.
+- **Direction change 2026-12-14** — product-first allocation: 45% daily-use
+  features / 30% adaptive engine / 15% security / 10% research.
+- **RAM goal** — the 50% daily RAM goal remains an **UNVERIFIED** research
+  target. Measured so far: synthetic content blocking **+1.218%** median paired
+  footprint, memory saver ~0%, freeze ~0%.
 - **C29** — `develop@a703e831` includes the N2.3–N2.6 safety research and the N3
   synthetic content-blocking measurement chain (#33–#43).
 - **N2.3 (#33)** — research doc
@@ -141,6 +161,16 @@ blockers, provider routing and the next ready backlog.
 | #41 | `74e8b9be` | N3.2b-2 | `run_ab.py` synthetic A/B orchestrator |
 | #42 | `086574c7` | N3.2c | `treatment: adblock` rule in `compare.py` |
 | #43 | `a703e831` | N3 | First N3 synthetic content-blocking results |
+| #45 | `e2c1b82d` | N3.5 | CEF request-handler feasibility doc |
+| #46 | `b637209b` | N3.4 | Real-page replay design doc |
+| #47 | `117495163` | — | Opt-in CEF subresource blocking (`RB_CEF_FILTER_LIST`, default OFF) |
+| #48 | `ee800a73` | — | Bookmarks and history stores in `rb-storage` |
+| #49 | `3a70fe27` | — | Engine router policy in `rb-core` (Tier0/1/2) |
+| #50 | `0a28a1ec` | — | `rb_engine_route` MCP tool (Blitz hard-disabled) |
+| #51 | `cbdbdd84` | — | Settings store |
+| #52 | `ad9bca32` | — | Omnibox suggest function |
+| #53 | `eae29ee5` | — | Controller wiring of stores (ephemeral = no disk) |
+| #54 | `775a6e82` | — | Omnibox suggestion dropdown and bookmark toggle |
 
 ## 5. Active Tasks & GitHub Issues
 
@@ -161,8 +191,12 @@ blockers, provider routing and the next ready backlog.
 | DONE | N3.2 | Synthetic fixture server, adapter, orchestrator, comparison rule (#38, #39, #41, #42) | — |
 | DONE | N3.3 | `n3_proxy` example, security-reviewed (#40) | — |
 | DONE | N3 | First synthetic results, no real-world claim (#43) | — |
-| READY | N3.4 | Real-page recorded replay (fidelity unknown) | — |
-| READY | N3.5 | CEF resource-request-handler feasibility in our fork | — |
+| DONE | N3.5 | CEF request-handler feasibility doc (#45) | — |
+| DONE | N3.4 | Real-page replay design doc (#46) | — |
+| DONE | — | Opt-in CEF subresource blocking, security-reviewed (#47) | — |
+| DONE | — | Bookmarks/history stores (#48), engine router policy (#49), `rb_engine_route` (#50) | — |
+| DONE | — | Settings store (#51), omnibox suggest (#52), controller store wiring (#53) | — |
+| DONE | — | Omnibox suggestion dropdown and bookmark toggle (#54) | — |
 | READY | N3 follow-up | Upstream CEF request for atomic discard / context-level download callbacks | — |
 | READY | N3 nits | Example port-comparison mutation test; wildcard listener bind test; DNS-before-filter ordering test; stats-file overwrite guard | — |
 | BLOCKED | L3 follow-up | Live renderer evidence on Linux and Windows | Platform testing |
@@ -231,9 +265,10 @@ Current observations: EVREN glm-5.3 timed out repeatedly on multi-file tasks; de
 
 | Status | Item |
 | --- | --- |
-| `READY` | N3.4: real-page recorded replay (fidelity unknown) |
-| `READY` | N3.5: CEF resource-request-handler feasibility in our fork |
-| `READY` | Upstream CEF request for atomic discard / context-level download callbacks |
+| `READY` | Wire settings to content-blocking init |
+| `READY` | Settings page UI |
+| `READY` | Session restore UI |
+| `READY` | Agent route integration in desktop shell |
 | `READY` | N3 nits: example port-comparison mutation test, wildcard listener bind test, DNS-before-filter ordering test, stats-file overwrite guard |
 | `READY` | End-to-end GPUI desktop UX polish & extension store quarantine flow |
 | `BACKLOG` | Download-state handoff or alternative so discard can be enabled |

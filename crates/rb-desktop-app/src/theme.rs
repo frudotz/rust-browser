@@ -54,6 +54,20 @@ pub const WARNING: u32 = 0xffca76;
 pub const ERROR: u32 = 0xff7a7a;
 
 // ---------------------------------------------------------------------------
+// Omnibox security chip
+// ---------------------------------------------------------------------------
+
+/// Chip glyph and label on an HTTPS page. Same green as [`ACCENT`], but named
+/// for the security intent so it can diverge from product accent later.
+pub const SECURE: u32 = 0x71d7c5;
+/// Chip glyph and "Not secure" label on a plain-HTTP page. Deliberately the
+/// warning colour: an insecure transport is a warning, not an error.
+pub const INSECURE: u32 = 0xffca76;
+/// Chip on an internal page (`about:blank`, `about:config`). Neutral grey, so
+/// it never reads as either a secure or an insecure marker.
+pub const CHIP_NEUTRAL: u32 = 0x9fb4c9;
+
+// ---------------------------------------------------------------------------
 // Spacing scale (4 px base)
 // ---------------------------------------------------------------------------
 
@@ -252,6 +266,9 @@ mod tests {
             "ACCENT",
             "WARNING",
             "ERROR",
+            "SECURE",
+            "INSECURE",
+            "CHIP_NEUTRAL",
             "SPACE_1",
             "SPACE_2",
             "SPACE_3",

@@ -9,10 +9,11 @@ use crate::{
     tab_strip::{cycle_tab_id, nth_tab_id, strip_rows},
     theme,
     ui_state::{
-        AddressEdit, ApprovalIntent, EditKey, EditSpan, PageKey, SETTINGS_PRIVATE_NOTICE,
-        SettingsRow, SuggestionNav, TabCommand, cycle_search_engine, edit_key, page_key,
-        settings_row_note, settings_row_value, tab_command, toggle_setting, toolbar_state,
-        truncate_label, zoom_percent, zoom_step,
+        AddressEdit, AddressSecurity, ApprovalIntent, EditKey, EditSpan, PageKey,
+        SETTINGS_PRIVATE_NOTICE, SettingsRow, SuggestionNav, TabCommand, address_security,
+        cycle_search_engine, display_parts, edit_key, page_key, settings_row_note,
+        settings_row_value, tab_command, toggle_setting, toolbar_state, truncate_label,
+        zoom_percent, zoom_step,
     },
 };
 use gpui::{
@@ -552,7 +553,47 @@ fn address_field(
             }
             field
         }
-        None => field.child(url),
+        None => {
+            // Not editing: the field shows the page's real address with a
+            // transport chip, and the parsed host is the only emphasised part
+            // so a `user@host` trap reads as `host`.
+            let security = address_security(&url, false);
+            let (prefix, host, rest) = display_parts(&url);
+            let mut row = field
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .overflow_hidden();
+            let chip = match security {
+                AddressSecurity::Secure => Some((theme::SECURE, "🔒", "")),
+                AddressSecurity::Insecure => Some((theme::INSECURE, "⚠", "Not secure")),
+                AddressSecurity::Internal => Some((theme::CHIP_NEUTRAL, "•", "")),
+                AddressSecurity::Other | AddressSecurity::Editing => None,
+            };
+            if let Some((color, glyph, label)) = chip {
+                let mut chip = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_1))
+                    .text_color(rgb(color))
+                    .child(glyph);
+                if !label.is_empty() {
+                    chip = chip.child(label);
+                }
+                row = row.child(chip);
+            }
+            if host.is_empty() {
+                row.child(div().text_color(rgb(theme::MUTED)).child(
+                    // Keep truncation out of the render path: the string is
+                    // already capped by `display_parts`.
+                    format!("{prefix}{rest}"),
+                ))
+            } else {
+                row.child(div().text_color(rgb(theme::MUTED)).child(prefix))
+                    .child(div().text_color(rgb(theme::TEXT)).child(host))
+                    .child(div().text_color(rgb(theme::MUTED)).child(rest))
+            }
+        }
     };
 
     // The star mirrors `is_bookmarked`; Cmd-D and the button share one action.
@@ -859,6 +900,18 @@ impl Render for Companion {
         );
         let stop = control(toolbar.stop, "stop", "Stop", Action::Control(Command::Stop));
         let pin = control(toolbar.pin, "pin", toolbar.pin_label, Action::Pin);
+        // Static glyph, no animation: text plus shape, not colour alone.
+        let loading = if active.is_loading {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .text_color(rgb(theme::MUTED))
+                .child("◷ Loading…")
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
         page = page
             .child(strip)
             .child(
@@ -868,6 +921,7 @@ impl Render for Companion {
                     .child(button("Reload".into(), Action::Control(Command::Reload)))
                     .child(stop)
                     .child(pin)
+                    .child(loading)
                     .child(button("Close".into(), Action::CloseTab(active.id))),
             )
             .child(address)

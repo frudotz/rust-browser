@@ -4,6 +4,7 @@ use rb_extensions::registry::{InstallState, InstalledExtension};
 use serde::Serialize;
 
 use rb_storage::session::MAX_TAB_URL_BYTES;
+use rb_storage::settings::{SearchEngine, Settings, SettingsStore};
 use url::Url;
 
 pub const BLANK: &str = "about:blank";
@@ -403,6 +404,178 @@ pub fn truncate_label(text: &str, max_chars: usize) -> String {
     let mut shortened: String = text.chars().take(max_chars - 1).collect();
     shortened.push('…');
     shortened
+}
+
+/// Shown at the top of the settings panel for a private window.
+pub const SETTINGS_PRIVATE_NOTICE: &str = "private window: settings are not saved";
+/// Restart note attached to the content-blocking row.
+pub const SETTINGS_RESTART_NOTE: &str = "restart required";
+/// Explanation attached to the tab-governor row.
+pub const SETTINGS_TAB_GOVERNOR_NOTE: &str = "experimental, native discard stays disabled";
+
+/// One row of the settings panel, in render order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsRow {
+    Homepage,
+    SearchEngine,
+    ContentBlocking,
+    TabGovernor,
+    RestoreSession,
+    DoNotTrack,
+}
+
+impl SettingsRow {
+    /// Every row, top to bottom.
+    pub const ALL: [SettingsRow; 6] = [
+        SettingsRow::Homepage,
+        SettingsRow::SearchEngine,
+        SettingsRow::ContentBlocking,
+        SettingsRow::TabGovernor,
+        SettingsRow::RestoreSession,
+        SettingsRow::DoNotTrack,
+    ];
+
+    /// Stable human label rendered in the panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsRow::Homepage => "Homepage",
+            SettingsRow::SearchEngine => "Search engine",
+            SettingsRow::ContentBlocking => "Content blocking",
+            SettingsRow::TabGovernor => "Tab governor",
+            SettingsRow::RestoreSession => "Restore session",
+            SettingsRow::DoNotTrack => "Do Not Track",
+        }
+    }
+
+    /// True when the row is a plain on/off toggle.
+    pub fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            SettingsRow::ContentBlocking
+                | SettingsRow::TabGovernor
+                | SettingsRow::RestoreSession
+                | SettingsRow::DoNotTrack
+        )
+    }
+}
+
+/// Short display name for a search provider.
+pub fn search_engine_name(engine: &SearchEngine) -> &'static str {
+    match engine {
+        SearchEngine::DuckDuckGo => "DuckDuckGo",
+        SearchEngine::Google => "Google",
+        SearchEngine::Bing => "Bing",
+        SearchEngine::Brave => "Brave",
+        SearchEngine::Custom(_) => "Custom",
+    }
+}
+
+/// Panel value for the search-engine row. A user template is read-only.
+pub fn search_engine_value(engine: &SearchEngine) -> String {
+    match engine {
+        SearchEngine::Custom(_) => "Custom (read-only)".to_string(),
+        other => search_engine_name(other).to_string(),
+    }
+}
+
+/// Next provider in the fixed preset ring. Custom is read-only and returns `None`.
+pub fn cycle_search_engine(engine: &SearchEngine, forward: bool) -> Option<SearchEngine> {
+    let presets = [
+        SearchEngine::DuckDuckGo,
+        SearchEngine::Google,
+        SearchEngine::Bing,
+        SearchEngine::Brave,
+    ];
+    let index = presets.iter().position(|preset| preset == engine)?;
+    let next = if forward {
+        (index + 1) % presets.len()
+    } else {
+        (index + presets.len() - 1) % presets.len()
+    };
+    Some(presets[next].clone())
+}
+
+/// Current value rendered for a row.
+pub fn settings_row_value(settings: &Settings, row: SettingsRow) -> String {
+    match row {
+        SettingsRow::Homepage => settings.homepage.clone(),
+        SettingsRow::SearchEngine => search_engine_value(&settings.search_engine),
+        SettingsRow::ContentBlocking => on_off(settings.content_blocking_enabled),
+        SettingsRow::TabGovernor => on_off(settings.tab_governor_enabled),
+        SettingsRow::RestoreSession => on_off(settings.restore_session),
+        SettingsRow::DoNotTrack => on_off(settings.do_not_track),
+    }
+}
+
+fn on_off(enabled: bool) -> String {
+    if enabled {
+        "On".to_string()
+    } else {
+        "Off".to_string()
+    }
+}
+
+/// Secondary note under a row, if the row has one.
+pub fn settings_row_note(settings: &Settings, row: SettingsRow) -> Option<String> {
+    match row {
+        SettingsRow::ContentBlocking => {
+            let path = settings
+                .content_blocking_list_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            Some(format!(
+                "filter list: {path} (read-only) · {SETTINGS_RESTART_NOTE}"
+            ))
+        }
+        SettingsRow::TabGovernor => Some(SETTINGS_TAB_GOVERNOR_NOTE.to_string()),
+        _ => None,
+    }
+}
+
+/// Flip a toggle row. Non-toggle rows are left untouched and reported as `false`.
+pub fn toggle_setting(settings: &mut Settings, row: SettingsRow) -> bool {
+    let target = match row {
+        SettingsRow::ContentBlocking => &mut settings.content_blocking_enabled,
+        SettingsRow::TabGovernor => &mut settings.tab_governor_enabled,
+        SettingsRow::RestoreSession => &mut settings.restore_session,
+        SettingsRow::DoNotTrack => &mut settings.do_not_track,
+        SettingsRow::Homepage | SettingsRow::SearchEngine => return false,
+    };
+    *target = !*target;
+    true
+}
+
+/// Notice rendered above the rows when the profile cannot persist settings.
+pub fn settings_private_notice(store: &SettingsStore) -> Option<&'static str> {
+    store.is_ephemeral().then_some(SETTINGS_PRIVATE_NOTICE)
+}
+
+/// Commit an edited homepage through the store. On rejection the previous value is kept by
+/// [`SettingsStore::update`] and the validation text is returned for inline display.
+pub fn commit_homepage(store: &mut SettingsStore, draft: &str) -> Result<(), String> {
+    store
+        .update(|settings| settings.homepage = draft.to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Commit the next search provider through the store. Custom is read-only and a no-op.
+pub fn commit_search_cycle(store: &mut SettingsStore, forward: bool) -> Result<(), String> {
+    let Some(next) = cycle_search_engine(&store.get().search_engine, forward) else {
+        return Ok(());
+    };
+    store
+        .update(|settings| settings.search_engine = next)
+        .map_err(|error| error.to_string())
+}
+
+/// Commit a toggle row through the store.
+pub fn commit_toggle(store: &mut SettingsStore, row: SettingsRow) -> Result<(), String> {
+    store
+        .update(|settings| {
+            toggle_setting(settings, row);
+        })
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -845,4 +1018,337 @@ fn truncate_label_counts_characters_not_bytes() {
 #[test]
 fn truncate_label_handles_a_zero_budget() {
     assert_eq!(truncate_label("example.org", 0), "");
+}
+
+// ---- settings panel model ----
+
+#[test]
+fn settings_rows_render_in_order_and_are_unique() {
+    assert_eq!(SettingsRow::ALL.len(), 6);
+    let mut seen = Vec::new();
+    for row in SettingsRow::ALL {
+        assert!(!seen.contains(&row));
+        seen.push(row);
+    }
+    assert_eq!(seen.first(), Some(&SettingsRow::Homepage));
+    assert_eq!(seen.last(), Some(&SettingsRow::DoNotTrack));
+}
+
+#[test]
+fn settings_row_labels_are_non_empty() {
+    for row in SettingsRow::ALL {
+        assert!(!row.label().is_empty());
+    }
+}
+
+#[test]
+fn settings_toggle_rows_are_the_four_boolean_flags() {
+    for row in SettingsRow::ALL {
+        assert_eq!(
+            row.is_toggle(),
+            matches!(
+                row,
+                SettingsRow::ContentBlocking
+                    | SettingsRow::TabGovernor
+                    | SettingsRow::RestoreSession
+                    | SettingsRow::DoNotTrack
+            )
+        );
+    }
+}
+
+#[test]
+fn search_engine_names_cover_every_preset() {
+    assert_eq!(search_engine_name(&SearchEngine::DuckDuckGo), "DuckDuckGo");
+    assert_eq!(search_engine_name(&SearchEngine::Google), "Google");
+    assert_eq!(search_engine_name(&SearchEngine::Bing), "Bing");
+    assert_eq!(search_engine_name(&SearchEngine::Brave), "Brave");
+    assert_eq!(
+        search_engine_name(&SearchEngine::Custom("https://x.example/?q=%s".into())),
+        "Custom"
+    );
+}
+
+#[test]
+fn custom_search_engine_is_read_only_in_the_panel() {
+    let engine = SearchEngine::Custom("https://x.example/?q=%s".into());
+    assert_eq!(search_engine_value(&engine), "Custom (read-only)");
+}
+
+#[test]
+fn cycle_search_engine_forward_walks_the_ring() {
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::DuckDuckGo, true),
+        Some(SearchEngine::Google)
+    );
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::Google, true),
+        Some(SearchEngine::Bing)
+    );
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::Bing, true),
+        Some(SearchEngine::Brave)
+    );
+}
+
+#[test]
+fn cycle_search_engine_forward_wraps_from_brave() {
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::Brave, true),
+        Some(SearchEngine::DuckDuckGo)
+    );
+}
+
+#[test]
+fn cycle_search_engine_backward_wraps_from_duckduckgo() {
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::DuckDuckGo, false),
+        Some(SearchEngine::Brave)
+    );
+}
+
+#[test]
+fn cycle_search_engine_backward_walks_the_ring() {
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::Brave, false),
+        Some(SearchEngine::Bing)
+    );
+    assert_eq!(
+        cycle_search_engine(&SearchEngine::Google, false),
+        Some(SearchEngine::DuckDuckGo)
+    );
+}
+
+#[test]
+fn cycle_search_engine_never_moves_custom() {
+    let engine = SearchEngine::Custom("https://x.example/?q=%s".into());
+    assert_eq!(cycle_search_engine(&engine, true), None);
+    assert_eq!(cycle_search_engine(&engine, false), None);
+}
+
+#[test]
+fn settings_values_reflect_defaults() {
+    let settings = Settings::default();
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::Homepage),
+        "about:blank"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::SearchEngine),
+        "DuckDuckGo"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::ContentBlocking),
+        "Off"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::TabGovernor),
+        "Off"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::RestoreSession),
+        "On"
+    );
+    assert_eq!(settings_row_value(&settings, SettingsRow::DoNotTrack), "On");
+}
+
+#[test]
+fn settings_values_reflect_enabled_toggles() {
+    let settings = Settings {
+        content_blocking_enabled: true,
+        tab_governor_enabled: true,
+        restore_session: false,
+        do_not_track: false,
+        ..Settings::default()
+    };
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::ContentBlocking),
+        "On"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::TabGovernor),
+        "On"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::RestoreSession),
+        "Off"
+    );
+    assert_eq!(
+        settings_row_value(&settings, SettingsRow::DoNotTrack),
+        "Off"
+    );
+}
+
+#[test]
+fn content_blocking_note_mentions_restart_and_read_only_path() {
+    let settings = Settings {
+        content_blocking_list_path: Some(std::path::PathBuf::from("/tmp/list.txt")),
+        ..Settings::default()
+    };
+    let note = settings_row_note(&settings, SettingsRow::ContentBlocking).unwrap();
+    assert!(note.contains("restart required"));
+    assert!(note.contains("/tmp/list.txt"));
+    assert!(note.contains("read-only"));
+}
+
+#[test]
+fn content_blocking_note_handles_a_missing_path() {
+    let note = settings_row_note(&Settings::default(), SettingsRow::ContentBlocking).unwrap();
+    assert!(note.contains("none"));
+}
+
+#[test]
+fn tab_governor_note_is_experimental_and_keeps_discard_off() {
+    let note = settings_row_note(&Settings::default(), SettingsRow::TabGovernor).unwrap();
+    assert!(note.contains("experimental"));
+    assert!(note.contains("native discard stays disabled"));
+}
+
+#[test]
+fn rows_without_notes_report_none() {
+    for row in [
+        SettingsRow::Homepage,
+        SettingsRow::SearchEngine,
+        SettingsRow::RestoreSession,
+        SettingsRow::DoNotTrack,
+    ] {
+        assert_eq!(settings_row_note(&Settings::default(), row), None);
+    }
+}
+
+#[test]
+fn toggle_setting_flips_each_boolean_row() {
+    let mut settings = Settings::default();
+    assert!(toggle_setting(&mut settings, SettingsRow::ContentBlocking));
+    assert!(settings.content_blocking_enabled);
+    assert!(toggle_setting(&mut settings, SettingsRow::TabGovernor));
+    assert!(settings.tab_governor_enabled);
+    assert!(toggle_setting(&mut settings, SettingsRow::RestoreSession));
+    assert!(!settings.restore_session);
+    assert!(toggle_setting(&mut settings, SettingsRow::DoNotTrack));
+    assert!(!settings.do_not_track);
+}
+
+#[test]
+fn toggle_setting_ignores_non_toggle_rows() {
+    let mut settings = Settings::default();
+    let before = settings.clone();
+    assert!(!toggle_setting(&mut settings, SettingsRow::Homepage));
+    assert!(!toggle_setting(&mut settings, SettingsRow::SearchEngine));
+    assert_eq!(settings, before);
+}
+
+#[test]
+fn ephemeral_store_renders_the_private_notice() {
+    let store = SettingsStore::ephemeral();
+    assert_eq!(
+        settings_private_notice(&store),
+        Some(SETTINGS_PRIVATE_NOTICE)
+    );
+}
+
+#[test]
+fn on_disk_store_has_no_private_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SettingsStore::open(root.path()).unwrap();
+    assert_eq!(settings_private_notice(&store), None);
+}
+
+#[test]
+fn commit_homepage_accepts_an_http_url() {
+    let mut store = SettingsStore::ephemeral();
+    commit_homepage(&mut store, "https://example.com/home").unwrap();
+    assert_eq!(store.get().homepage, "https://example.com/home");
+}
+
+#[test]
+fn commit_homepage_rejects_javascript_and_keeps_the_old_value() {
+    let mut store = SettingsStore::ephemeral();
+    let old = store.get().homepage.clone();
+    let error = commit_homepage(&mut store, "javascript:alert(1)").unwrap_err();
+    assert!(error.contains("invalid homepage"));
+    assert_eq!(store.get().homepage, old);
+}
+
+#[test]
+fn commit_homepage_rejects_file_and_keeps_the_old_value() {
+    let mut store = SettingsStore::ephemeral();
+    commit_homepage(&mut store, "https://example.com/").unwrap();
+    let error = commit_homepage(&mut store, "file:///etc/passwd").unwrap_err();
+    assert!(error.contains("invalid homepage"));
+    assert_eq!(store.get().homepage, "https://example.com/");
+}
+
+#[test]
+fn commit_homepage_rejects_empty_input() {
+    let mut store = SettingsStore::ephemeral();
+    let error = commit_homepage(&mut store, "   ").unwrap_err();
+    assert!(error.contains("invalid homepage"));
+    assert_eq!(store.get().homepage, "about:blank");
+}
+
+#[test]
+fn commit_search_cycle_advances_and_wraps() {
+    let mut store = SettingsStore::ephemeral();
+    commit_search_cycle(&mut store, true).unwrap();
+    assert_eq!(store.get().search_engine, SearchEngine::Google);
+    commit_search_cycle(&mut store, false).unwrap();
+    assert_eq!(store.get().search_engine, SearchEngine::DuckDuckGo);
+    commit_search_cycle(&mut store, false).unwrap();
+    assert_eq!(store.get().search_engine, SearchEngine::Brave);
+}
+
+#[test]
+fn commit_search_cycle_is_a_no_op_for_custom() {
+    let mut store = SettingsStore::ephemeral();
+    commit_search_cycle(&mut store, true).unwrap();
+    store
+        .update(|s| {
+            s.search_engine = SearchEngine::Custom("https://x.example/?q=%s".into());
+        })
+        .unwrap();
+    commit_search_cycle(&mut store, true).unwrap();
+    assert_eq!(
+        store.get().search_engine,
+        SearchEngine::Custom("https://x.example/?q=%s".into())
+    );
+}
+
+#[test]
+fn commit_toggle_persists_to_the_store() {
+    let mut store = SettingsStore::ephemeral();
+    commit_toggle(&mut store, SettingsRow::ContentBlocking).unwrap();
+    assert!(store.get().content_blocking_enabled);
+    commit_toggle(&mut store, SettingsRow::TabGovernor).unwrap();
+    assert!(store.get().tab_governor_enabled);
+    commit_toggle(&mut store, SettingsRow::RestoreSession).unwrap();
+    assert!(!store.get().restore_session);
+    commit_toggle(&mut store, SettingsRow::DoNotTrack).unwrap();
+    assert!(!store.get().do_not_track);
+}
+
+#[test]
+fn ephemeral_commits_never_touch_disk() {
+    let mut store = SettingsStore::ephemeral();
+    commit_homepage(&mut store, "https://example.com/").unwrap();
+    assert!(store.path().is_none());
+    assert!(store.is_ephemeral());
+}
+
+#[test]
+fn invalid_ephemeral_commit_keeps_memory_value() {
+    let mut store = SettingsStore::ephemeral();
+    commit_homepage(&mut store, "https://example.com/").unwrap();
+    assert!(commit_homepage(&mut store, "javascript:alert(1)").is_err());
+    assert_eq!(store.get().homepage, "https://example.com/");
+}
+
+#[test]
+fn settings_row_values_never_panic_for_a_default_document() {
+    let settings = Settings::default();
+    for row in SettingsRow::ALL {
+        let value = settings_row_value(&settings, row);
+        assert!(!value.is_empty());
+        let _ = settings_row_note(&settings, row);
+    }
 }

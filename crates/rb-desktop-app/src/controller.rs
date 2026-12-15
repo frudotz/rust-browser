@@ -303,6 +303,26 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             .unwrap_or_default()
     }
 
+    /// True when this profile keeps settings in memory only (a private window).
+    pub fn settings_ephemeral(&self) -> bool {
+        self.settings_store
+            .as_ref()
+            .is_some_and(SettingsStore::is_ephemeral)
+    }
+
+    /// Apply a settings change through the store. The store validates a clone before it
+    /// persists, so a rejected edit leaves the previous value in place and its message is
+    /// returned for inline display.
+    pub fn update_settings(
+        &mut self,
+        update: impl FnOnce(&mut Settings),
+    ) -> std::result::Result<(), String> {
+        let Some(store) = self.settings_store.as_mut() else {
+            return Err("settings are unavailable for this profile".into());
+        };
+        store.update(update).map_err(|error| error.to_string())
+    }
+
     fn address(&mut self, input: &str) -> Result<String> {
         self.notice = None;
         normalize_address(input).map_err(|msg| {
@@ -1262,6 +1282,16 @@ mod tests {
         Controller::boot(root, ProfileKind::Human, false, ScriptedEngine::default()).unwrap()
     }
 
+    fn ephemeral(root: &std::path::Path) -> Controller<ScriptedEngine> {
+        Controller::boot(
+            root,
+            ProfileKind::Ephemeral,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap()
+    }
+
     fn visit_count(app: &Controller<ScriptedEngine>, url: &str) -> u64 {
         app.history
             .as_ref()
@@ -1558,6 +1588,39 @@ mod tests {
 
         let app = human(root.path());
         assert_eq!(app.settings().homepage, "https://example.com/home");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn update_settings_writes_through_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        app.update_settings(|settings| settings.do_not_track = false)
+            .unwrap();
+        assert!(!app.settings().do_not_track);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn update_settings_reports_validation_and_keeps_the_old_value() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = human(root.path());
+        let error = app
+            .update_settings(|settings| settings.homepage = "javascript:alert(1)".into())
+            .unwrap_err();
+        assert!(error.contains("invalid homepage"));
+        assert_eq!(app.settings().homepage, Settings::default().homepage);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn update_settings_stays_in_memory_for_an_ephemeral_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ephemeral(root.path());
+        assert!(app.settings_ephemeral());
+        app.update_settings(|settings| settings.tab_governor_enabled = true)
+            .unwrap();
+        assert!(app.settings().tab_governor_enabled);
         app.shutdown().unwrap();
     }
 }

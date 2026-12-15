@@ -8,8 +8,9 @@ use crate::{
     suggest::{Suggestion, SuggestionKind},
     tab_strip::{StripShortcut, cycle_tab_id, nth_tab_id, strip_rows, strip_shortcut},
     ui_state::{
-        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, SuggestionNav, edit_key,
-        truncate_label,
+        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, SETTINGS_PRIVATE_NOTICE,
+        SettingsRow, SuggestionNav, cycle_search_engine, edit_key, settings_row_note,
+        settings_row_value, toggle_setting, truncate_label,
     },
 };
 use gpui::{
@@ -29,6 +30,9 @@ struct Companion {
     restart: Rc<RefCell<Option<ProfileKind>>>,
     nav: SuggestionNav,
     suggestions_open: bool,
+    settings_open: bool,
+    settings_homepage: Option<AddressEdit>,
+    settings_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -52,6 +56,11 @@ enum Action {
     Preview(usize),
     Reveal(usize),
     Clear,
+    ToggleSettings,
+    SettingsEdit,
+    SettingsCommitHomepage,
+    SettingsCycle(bool),
+    SettingsToggle(SettingsRow),
     Quit,
 }
 
@@ -188,6 +197,48 @@ impl Companion {
                 Action::Preview(i) => self.message = app.downloads.open(*i)?,
                 Action::Reveal(i) => cx.reveal_path(&app.downloads.reveal(*i)?),
                 Action::Clear => app.downloads.clear(),
+                Action::ToggleSettings => {
+                    self.settings_open = !self.settings_open;
+                    self.settings_homepage = None;
+                    self.settings_error = None;
+                }
+                Action::SettingsEdit => {
+                    let homepage = app.settings().homepage;
+                    self.settings_homepage = Some(AddressEdit::select_all(homepage));
+                    self.settings_error = None;
+                }
+                Action::SettingsCommitHomepage => {
+                    if let Some(edit) = &self.settings_homepage {
+                        let draft = edit.text().to_string();
+                        match app.update_settings(|settings| settings.homepage = draft) {
+                            Ok(()) => {
+                                self.settings_homepage = None;
+                                self.settings_error = None;
+                            }
+                            Err(error) => self.settings_error = Some(error),
+                        }
+                    }
+                }
+                Action::SettingsCycle(forward) => {
+                    if let Some(next) = cycle_search_engine(&app.settings().search_engine, *forward)
+                    {
+                        if let Err(error) =
+                            app.update_settings(|settings| settings.search_engine = next)
+                        {
+                            self.settings_error = Some(error);
+                        } else {
+                            self.settings_error = None;
+                        }
+                    }
+                }
+                Action::SettingsToggle(row) => {
+                    match app.update_settings(|settings| {
+                        toggle_setting(settings, *row);
+                    }) {
+                        Ok(()) => self.settings_error = None,
+                        Err(error) => self.settings_error = Some(error),
+                    }
+                }
                 Action::Quit => cx.quit(),
             }
             Ok(())
@@ -201,6 +252,58 @@ impl Companion {
         self.approval.clear();
         let key = &event.keystroke;
         let platform = key.modifiers.platform;
+        // Cmd-, toggles the settings panel from anywhere.
+        if platform && key.key == "," {
+            self.act(&Action::ToggleSettings, cx);
+            return;
+        }
+        if self.settings_open {
+            // Escape closes the panel before it reaches address editing.
+            if !platform && key.key == "escape" {
+                self.settings_open = false;
+                self.settings_homepage = None;
+                self.settings_error = None;
+                cx.notify();
+                return;
+            }
+            if self.settings_homepage.is_some() {
+                if !platform && key.key == "enter" {
+                    self.act(&Action::SettingsCommitHomepage, cx);
+                    return;
+                }
+                match edit_key(platform, key.key.as_str()) {
+                    EditKey::Backspace => self.settings_with_edit(|edit| edit.backspace()),
+                    EditKey::Delete => self.settings_with_edit(|edit| edit.delete_forward()),
+                    EditKey::Left => self.settings_with_edit(|edit| edit.move_left()),
+                    EditKey::Right => self.settings_with_edit(|edit| edit.move_right()),
+                    EditKey::Home => self.settings_with_edit(|edit| edit.move_home()),
+                    EditKey::End => self.settings_with_edit(|edit| edit.move_end()),
+                    EditKey::SelectAll => self.settings_with_edit(|edit| edit.select_all_now()),
+                    EditKey::Paste => {
+                        let item = cx.read_from_clipboard();
+                        self.settings_with_edit(|edit| edit.paste(item.as_ref()));
+                    }
+                    EditKey::None => {
+                        if !platform
+                            && let Some(text) = &key.key_char
+                            && !text.is_empty()
+                        {
+                            self.settings_with_edit(|edit| edit.insert(text));
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            if !platform && key.key == "left" {
+                self.act(&Action::SettingsCycle(false), cx);
+                return;
+            }
+            if !platform && key.key == "right" {
+                self.act(&Action::SettingsCycle(true), cx);
+                return;
+            }
+        }
         // Tab-strip shortcuts (Cmd-T/W/Tab/1..9) resolve against the live tab
         // list so they never act on a stale tab id.
         let shortcut = strip_shortcut(
@@ -315,6 +418,12 @@ impl Companion {
 
     fn with_edit(&mut self, apply: impl FnOnce(&mut AddressEdit)) {
         if let Some(edit) = self.edit.as_mut() {
+            apply(edit);
+        }
+    }
+
+    fn settings_with_edit(&mut self, apply: impl FnOnce(&mut AddressEdit)) {
+        if let Some(edit) = self.settings_homepage.as_mut() {
             apply(edit);
         }
     }
@@ -761,6 +870,89 @@ impl Render for Companion {
                 page = page.child(button("Revoke and restart".into(), Action::Revoke(id)));
             }
         }
+        page = page.child(div().mt_3().text_color(rgb(0x71d7c5)).child("Settings"));
+        page = page.child(button(
+            if self.settings_open {
+                "Hide settings"
+            } else {
+                "Open settings"
+            }
+            .into(),
+            Action::ToggleSettings,
+        ));
+        if self.settings_open {
+            let settings = app.settings();
+            if app.settings_ephemeral() {
+                page = page.child(
+                    div()
+                        .text_color(rgb(0xffca76))
+                        .child(SETTINGS_PRIVATE_NOTICE),
+                );
+            }
+            for setting in SettingsRow::ALL {
+                page = page.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .items_center()
+                        .child(format!(
+                            "{}   ·   {}",
+                            setting.label(),
+                            settings_row_value(&settings, setting)
+                        )),
+                );
+                if setting == SettingsRow::Homepage {
+                    if self.settings_homepage.is_none() {
+                        page = page.child(button("Edit homepage".into(), Action::SettingsEdit));
+                    } else {
+                        let mut field = div()
+                            .id("settings-homepage")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(0x1b2a3d));
+                        if let Some(edit) = &self.settings_homepage {
+                            for span in edit.spans() {
+                                field = match span {
+                                    EditSpan::Caret => {
+                                        field.child(div().text_color(rgb(0xe6edf6)).child("▏"))
+                                    }
+                                    EditSpan::Text {
+                                        text,
+                                        selected: true,
+                                    } => field.child(div().bg(rgb(0x365679)).child(text)),
+                                    EditSpan::Text {
+                                        text,
+                                        selected: false,
+                                    } => field.child(text),
+                                };
+                            }
+                        }
+                        page = page.child(field).child(button(
+                            "Save homepage".into(),
+                            Action::SettingsCommitHomepage,
+                        ));
+                    }
+                } else if setting == SettingsRow::SearchEngine {
+                    page = page
+                        .child(button("◀".into(), Action::SettingsCycle(false)))
+                        .child(button("▶".into(), Action::SettingsCycle(true)));
+                } else if setting.is_toggle() {
+                    page = page.child(button("Toggle".into(), Action::SettingsToggle(setting)));
+                }
+                if let Some(note) = settings_row_note(&settings, setting) {
+                    page = page.child(div().text_color(rgb(0x8fa3bb)).child(note));
+                }
+            }
+            if let Some(error) = &self.settings_error {
+                page = page.child(div().text_color(rgb(0xff7a7a)).child(error.clone()));
+            }
+            page = page.child("⌘, toggles settings • Esc closes • ←/→ cycles the search engine");
+        }
         page = page.child(div().mt_3().text_color(rgb(0x71d7c5)).child("Downloads"));
         for (i, d) in app.downloads.notices().enumerate() {
             page = page.child(d.localized_status).child(
@@ -870,6 +1062,9 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             restart,
                             nav: SuggestionNav::default(),
                             suggestions_open: false,
+                            settings_open: false,
+                            settings_homepage: None,
+                            settings_error: None,
                         }
                     })
                 },

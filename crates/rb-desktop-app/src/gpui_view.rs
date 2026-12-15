@@ -5,8 +5,12 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
+    suggest::{Suggestion, SuggestionKind},
     tab_strip::{StripShortcut, cycle_tab_id, nth_tab_id, strip_rows, strip_shortcut},
-    ui_state::{AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, edit_key},
+    ui_state::{
+        AddressEdit, ApprovalIntent, BLANK, EditKey, EditSpan, SuggestionNav, edit_key,
+        truncate_label,
+    },
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
@@ -23,6 +27,8 @@ struct Companion {
     message: String,
     approval: ApprovalIntent,
     restart: Rc<RefCell<Option<ProfileKind>>>,
+    nav: SuggestionNav,
+    suggestions_open: bool,
 }
 
 #[derive(Clone)]
@@ -34,6 +40,8 @@ enum Action {
     Control(Command<'static>),
     Edit,
     Go,
+    Open(String),
+    ToggleBookmark,
     Restart(ProfileKind),
     Stage,
     Review(String, String),
@@ -89,15 +97,36 @@ impl Companion {
                     if self.edit.is_none() {
                         self.edit = Some(AddressEdit::caret_at_end(app.active().url.clone()));
                     }
+                    // Clicking into the omnibox also exposes suggestions.
+                    self.suggestions_open = true;
                 }
                 Action::Go => {
                     if let Some(edit) = &self.edit {
-                        let Ok(address) = edit.submission() else {
-                            return Ok(());
+                        // Return follows the highlighted suggestion; with no
+                        // selection (or a stale one) the typed text navigates
+                        // exactly as before.
+                        let suggestions = app.suggestions(edit.text());
+                        let address = match self.nav.selected_url(&suggestions) {
+                            Some(url) => url.to_owned(),
+                            None => match edit.submission() {
+                                Ok(address) => address.to_owned(),
+                                Err(_) => return Ok(()),
+                            },
                         };
-                        app.navigate(address)?;
+                        app.navigate(&address)?;
                         self.edit = None;
+                        self.nav.reset();
+                        self.suggestions_open = false;
                     }
+                }
+                Action::Open(url) => {
+                    app.navigate(url)?;
+                    self.edit = None;
+                    self.nav.reset();
+                    self.suggestions_open = false;
+                }
+                Action::ToggleBookmark => {
+                    app.toggle_bookmark()?;
                 }
                 Action::Restart(kind) => {
                     self.restart.replace(Some(*kind));
@@ -184,17 +213,37 @@ impl Companion {
             // Cmd-L focuses the omnibox and selects the current address so the
             // first keystroke replaces it. A click (Action::Edit) only focuses.
             (true, "l") => self.begin_edit(true, cx),
+            (true, "d") => self.act(&Action::ToggleBookmark, cx),
             (true, "q") => self.act(&Action::Quit, cx),
             (false, "enter") => self.act(&Action::Go, cx),
-            (false, "escape") => self.edit = None,
+            (false, "escape") => {
+                // Escape closes the suggestion dropdown first; a second press
+                // leaves address editing.
+                if self.dropdown_visible() {
+                    self.suggestions_open = false;
+                    self.nav.reset();
+                } else {
+                    self.edit = None;
+                    self.nav.reset();
+                    self.suggestions_open = false;
+                }
+            }
+            (false, "down") => self.move_suggestion(true),
+            (false, "up") => self.move_suggestion(false),
             _ if shortcut != StripShortcut::None => {
                 if let Some(action) = self.strip_action(shortcut) {
                     self.act(&action, cx);
                 }
             }
             _ => match edit_key(platform, key.key.as_str()) {
-                EditKey::Backspace => self.with_edit(|edit| edit.backspace()),
-                EditKey::Delete => self.with_edit(|edit| edit.delete_forward()),
+                EditKey::Backspace => {
+                    self.with_edit(|edit| edit.backspace());
+                    self.typed();
+                }
+                EditKey::Delete => {
+                    self.with_edit(|edit| edit.delete_forward());
+                    self.typed();
+                }
                 EditKey::Left => self.with_edit(|edit| edit.move_left()),
                 EditKey::Right => self.with_edit(|edit| edit.move_right()),
                 EditKey::Home => self.with_edit(|edit| edit.move_home()),
@@ -206,6 +255,7 @@ impl Companion {
                         self.begin_edit(true, cx);
                     }
                     self.with_edit(|edit| edit.paste(item.as_ref()));
+                    self.typed();
                 }
                 EditKey::None => {
                     if !platform
@@ -218,6 +268,7 @@ impl Companion {
                             self.begin_edit(true, cx);
                         }
                         self.with_edit(|edit| edit.insert(text));
+                        self.typed();
                     }
                 }
             },
@@ -242,6 +293,7 @@ impl Companion {
     }
 
     fn begin_edit(&mut self, select_all: bool, _: &mut Context<Self>) {
+        self.suggestions_open = true;
         match &mut self.edit {
             Some(edit) if select_all => edit.select_all_now(),
             Some(_) => {}
@@ -266,11 +318,55 @@ impl Companion {
             apply(edit);
         }
     }
+
+    /// Any edit to the query invalidates the highlighted row: the list behind
+    /// it is about to change, so Return must fall back to the typed text.
+    fn typed(&mut self) {
+        self.nav.reset();
+        self.suggestions_open = true;
+    }
+
+    /// The dropdown only exists while the omnibox is being edited and the
+    /// controller actually returned rows.
+    fn dropdown_visible(&self) -> bool {
+        self.edit.is_some() && self.suggestions_open && !self.nav.is_empty()
+    }
+
+    /// Move the keyboard selection. The row count is refreshed from the
+    /// controller first so a suggestion that disappeared never becomes the
+    /// Return target.
+    fn move_suggestion(&mut self, down: bool) {
+        if self.edit.is_none() {
+            return;
+        }
+        let len = {
+            let guard = self.shell.borrow();
+            match (guard.as_ref(), self.edit.as_ref()) {
+                (Some(app), Some(edit)) => app.suggestions(edit.text()).len(),
+                _ => 0,
+            }
+        };
+        self.nav.set_len(len);
+        if len == 0 {
+            self.nav.reset();
+            return;
+        }
+        self.suggestions_open = true;
+        if down {
+            self.nav.down();
+        } else {
+            self.nav.up();
+        }
+    }
 }
 
 fn address_field(
     edit: Option<&AddressEdit>,
     url: String,
+    suggestions: &[Suggestion],
+    nav: SuggestionNav,
+    dropdown_open: bool,
+    bookmarked: bool,
     cx: &mut Context<Companion>,
 ) -> gpui::AnyElement {
     let field = div()
@@ -281,7 +377,7 @@ fn address_field(
         .py_1()
         .bg(rgb(0x1b2a3d))
         .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::Edit, cx)));
-    match edit {
+    let field = match edit {
         Some(edit) => {
             let mut field = field.flex().flex_wrap().items_center();
             for span in edit.spans() {
@@ -300,10 +396,89 @@ fn address_field(
                     } => field.child(text),
                 };
             }
-            field.into_any_element()
+            field
         }
-        None => field.child(url).into_any_element(),
+        None => field.child(url),
+    };
+
+    // The star mirrors `is_bookmarked`; Cmd-D and the button share one action.
+    let star = div()
+        .id("bookmark-toggle")
+        .cursor_pointer()
+        .rounded_md()
+        .px_2()
+        .py_1()
+        .text_color(if bookmarked {
+            rgb(0x71d7c5)
+        } else {
+            rgb(0x9fb4c9)
+        })
+        .hover(|s| s.bg(rgb(0x365679)))
+        .child(if bookmarked { "★" } else { "☆" })
+        .on_click(
+            cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.act(&Action::ToggleBookmark, cx)),
+        );
+
+    let mut section = div().flex().flex_col().gap_1().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(field.flex_1())
+            .child(star),
+    );
+
+    if dropdown_open {
+        let mut list = div()
+            .id("suggestions")
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .bg(rgb(0x1b2a3d))
+            .py_1();
+        for (index, suggestion) in suggestions.iter().enumerate() {
+            let selected = nav.selected() == Some(index);
+            let marker = match suggestion.kind {
+                SuggestionKind::Bookmark => "★",
+                SuggestionKind::History => "◷",
+            };
+            let title = truncate_label(&suggestion.title, 60);
+            let title = if title.is_empty() {
+                truncate_label(&suggestion.url, 60)
+            } else {
+                title
+            };
+            let target = suggestion.url.clone();
+            let index_id = index as u64;
+            let mut row = div()
+                .id(("suggestion", index_id))
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .hover(|s| s.bg(rgb(0x365679)))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.act(&Action::Open(target.clone()), cx)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().text_color(rgb(0x71d7c5)).child(marker))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x9fb4c9))
+                        .child(truncate_label(&suggestion.url, 80)),
+                );
+            if selected {
+                row = row.bg(rgb(0x365679));
+            }
+            list = list.child(row);
+        }
+        section = section.child(list);
     }
+    section.into_any_element()
 }
 
 /// The tab strip: one cell per tab (title area + close button) with the
@@ -409,7 +584,24 @@ impl Render for Companion {
             ));
         }
         let mut seq = 0usize;
-        let address = address_field(self.edit.as_ref(), app.active().url.clone(), cx);
+        let suggestions = self
+            .edit
+            .as_ref()
+            .map(|edit| app.suggestions(edit.text()))
+            .unwrap_or_default();
+        self.nav.set_len(suggestions.len());
+        let nav = self.nav;
+        let dropdown_open = self.edit.is_some() && self.suggestions_open && !suggestions.is_empty();
+        let bookmarked = app.is_bookmarked();
+        let address = address_field(
+            self.edit.as_ref(),
+            app.active().url.clone(),
+            &suggestions,
+            nav,
+            dropdown_open,
+            bookmarked,
+            cx,
+        );
         // Built before `button` (which borrows `cx`) so the strip can use
         // click listeners too.
         let strip = tab_strip(app, cx);
@@ -676,6 +868,8 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             message: String::new(),
                             approval: ApprovalIntent::default(),
                             restart,
+                            nav: SuggestionNav::default(),
+                            suggestions_open: false,
                         }
                     })
                 },

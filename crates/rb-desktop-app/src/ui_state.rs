@@ -307,6 +307,104 @@ fn next_boundary(text: &str, index: usize) -> usize {
         .map(|ch| index + ch.len_utf8())
         .unwrap_or(text.len())
 }
+
+/// Keyboard selection over the current omnibox suggestion list. The list
+/// itself is always supplied by the controller; this only tracks which row
+/// (if any) Return should navigate to.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuggestionNav {
+    len: usize,
+    selected: Option<usize>,
+}
+
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+impl SuggestionNav {
+    pub fn new(len: usize) -> Self {
+        Self {
+            len,
+            selected: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Keep the row count in step with the controller's latest list. A
+    /// selection that no longer exists is dropped rather than clamped, so
+    /// stale rows never turn into a navigation target.
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len;
+        if self.selected.is_some_and(|selected| selected >= self.len) {
+            self.selected = None;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn up(&mut self) {
+        if self.is_empty() {
+            self.selected = None;
+            return;
+        }
+        self.selected = Some(match self.selected {
+            None => self.len - 1,
+            Some(0) => self.len - 1,
+            Some(selected) if selected >= self.len => self.len - 1,
+            Some(selected) => selected - 1,
+        });
+    }
+
+    pub fn down(&mut self) {
+        if self.is_empty() {
+            self.selected = None;
+            return;
+        }
+        self.selected = Some(match self.selected {
+            None => 0,
+            Some(selected) if selected + 1 >= self.len => 0,
+            Some(selected) => selected + 1,
+        });
+    }
+
+    /// The URL Return should navigate to, or `None` when the typed text is
+    /// still the submission (including a selection that outlived its list).
+    pub fn selected_url<'a>(
+        &self,
+        suggestions: &'a [crate::suggest::Suggestion],
+    ) -> Option<&'a str> {
+        self.selected
+            .and_then(|selected| suggestions.get(selected))
+            .map(|suggestion| suggestion.url.as_str())
+    }
+}
+
+/// Shorten a label to at most `max_chars` characters, marking the cut with an
+/// ellipsis. Counts characters, never bytes, so multibyte text stays valid.
+#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
+pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max_chars - 1).collect();
+    shortened.push('…');
+    shortened
+}
+
 #[derive(Serialize)]
 pub struct ExtensionRow<'a> {
     pub id: &'a str,
@@ -552,4 +650,199 @@ fn only_single_text_clipboard_entries_can_be_submitted() {
         edit.paste(Some(&ClipboardItem::new_string("valid".into())));
         assert_eq!(edit.submission(), Ok("https://example.org/valid"));
     }
+}
+
+#[cfg(test)]
+fn suggestion(url: &str) -> crate::suggest::Suggestion {
+    crate::suggest::Suggestion {
+        url: url.into(),
+        title: String::new(),
+        kind: crate::suggest::SuggestionKind::History,
+    }
+}
+
+#[test]
+fn suggestion_nav_starts_with_nothing_selected() {
+    let nav = SuggestionNav::new(8);
+    assert_eq!(nav.selected(), None);
+    assert_eq!(nav.len(), 8);
+    assert!(!nav.is_empty());
+}
+
+#[test]
+fn suggestion_nav_down_selects_the_first_row() {
+    let mut nav = SuggestionNav::new(3);
+    nav.down();
+    assert_eq!(nav.selected(), Some(0));
+}
+
+#[test]
+fn suggestion_nav_up_from_nothing_wraps_to_the_last_row() {
+    let mut nav = SuggestionNav::new(3);
+    nav.up();
+    assert_eq!(nav.selected(), Some(2));
+}
+
+#[test]
+fn suggestion_nav_down_wraps_past_the_last_row() {
+    let mut nav = SuggestionNav::new(3);
+    nav.down();
+    nav.down();
+    nav.down();
+    assert_eq!(nav.selected(), Some(2));
+    nav.down();
+    assert_eq!(nav.selected(), Some(0));
+}
+
+#[test]
+fn suggestion_nav_up_wraps_past_the_first_row() {
+    let mut nav = SuggestionNav::new(3);
+    nav.up();
+    nav.up();
+    assert_eq!(nav.selected(), Some(1));
+    nav.up();
+    assert_eq!(nav.selected(), Some(0));
+    nav.up();
+    assert_eq!(nav.selected(), Some(2));
+}
+
+#[test]
+fn suggestion_nav_up_from_the_first_row_wraps_to_the_last() {
+    let mut nav = SuggestionNav::new(5);
+    nav.down();
+    assert_eq!(nav.selected(), Some(0));
+    nav.up();
+    assert_eq!(nav.selected(), Some(4));
+}
+
+#[test]
+fn suggestion_nav_walking_down_visits_each_row_in_order() {
+    let mut nav = SuggestionNav::new(4);
+    for expected in [0, 1, 2, 3] {
+        nav.down();
+        assert_eq!(nav.selected(), Some(expected));
+    }
+}
+
+#[test]
+fn suggestion_nav_moves_on_an_empty_list_stay_empty() {
+    let mut nav = SuggestionNav::new(0);
+    assert!(nav.is_empty());
+    nav.down();
+    assert_eq!(nav.selected(), None);
+    nav.up();
+    assert_eq!(nav.selected(), None);
+}
+
+#[test]
+fn suggestion_nav_reset_clears_the_selection() {
+    let mut nav = SuggestionNav::new(3);
+    nav.down();
+    nav.down();
+    nav.reset();
+    assert_eq!(nav.selected(), None);
+}
+
+#[test]
+fn suggestion_nav_typing_resets_after_a_move() {
+    let mut nav = SuggestionNav::new(3);
+    nav.down();
+    nav.reset();
+    // A later move starts from the top again, as a fresh list would.
+    nav.down();
+    assert_eq!(nav.selected(), Some(0));
+}
+
+#[test]
+fn suggestion_nav_shrinking_the_list_drops_an_out_of_range_selection() {
+    let mut nav = SuggestionNav::new(4);
+    for _ in 0..4 {
+        nav.down();
+    }
+    assert_eq!(nav.selected(), Some(3));
+    nav.set_len(2);
+    assert_eq!(nav.selected(), None);
+    assert_eq!(nav.len(), 2);
+}
+
+#[test]
+fn suggestion_nav_keeping_the_list_keeps_a_valid_selection() {
+    let mut nav = SuggestionNav::new(4);
+    nav.down();
+    nav.down();
+    assert_eq!(nav.selected(), Some(1));
+    nav.set_len(4);
+    assert_eq!(nav.selected(), Some(1));
+}
+
+#[test]
+fn suggestion_nav_set_len_to_zero_clears_the_selection() {
+    let mut nav = SuggestionNav::new(3);
+    nav.down();
+    nav.set_len(0);
+    assert_eq!(nav.selected(), None);
+}
+
+#[test]
+fn suggestion_nav_selected_url_is_none_without_a_selection() {
+    let nav = SuggestionNav::new(2);
+    let rows = [
+        suggestion("https://a.example/"),
+        suggestion("https://b.example/"),
+    ];
+    assert_eq!(nav.selected_url(&rows), None);
+}
+
+#[test]
+fn suggestion_nav_selected_url_returns_the_selected_row() {
+    let mut nav = SuggestionNav::new(2);
+    nav.down();
+    nav.down();
+    let rows = [
+        suggestion("https://a.example/"),
+        suggestion("https://b.example/"),
+    ];
+    assert_eq!(nav.selected_url(&rows), Some("https://b.example/"));
+}
+
+#[test]
+fn suggestion_nav_selected_url_is_none_when_the_list_is_shorter() {
+    let mut nav = SuggestionNav::new(4);
+    for _ in 0..4 {
+        nav.down();
+    }
+    let rows = [suggestion("https://a.example/")];
+    // Selection outlived its list: Return falls back to the typed text.
+    assert_eq!(nav.selected_url(&rows), None);
+}
+
+#[test]
+fn suggestion_nav_enter_uses_typed_text_without_a_selection() {
+    let mut nav = SuggestionNav::new(3);
+    let rows = [suggestion("https://a.example/")];
+    assert_eq!(nav.selected_url(&rows), None);
+    nav.reset();
+    assert_eq!(nav.selected_url(&rows), None);
+}
+
+#[test]
+fn truncate_label_keeps_text_that_fits() {
+    assert_eq!(truncate_label("example.org", 11), "example.org");
+}
+
+#[test]
+fn truncate_label_marks_a_shortened_label() {
+    assert_eq!(truncate_label("https://example.org/path", 8), "https:/…");
+}
+
+#[test]
+fn truncate_label_counts_characters_not_bytes() {
+    // 4 multibyte characters under a 3-character budget must cut cleanly.
+    assert_eq!(truncate_label("日本語の", 3), "日本…");
+    assert_eq!(truncate_label("日本語", 3), "日本語");
+}
+
+#[test]
+fn truncate_label_handles_a_zero_budget() {
+    assert_eq!(truncate_label("example.org", 0), "");
 }

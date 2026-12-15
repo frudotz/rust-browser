@@ -400,12 +400,10 @@ pub(crate) mod native {
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
         static FIND_REQUESTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
-        static EVENTS: RefCell<PendingEvents> = const {
-            RefCell::new(PendingEvents {
-                events: Vec::new(),
-                finds: HashMap::new(),
-            })
-        };
+        static EVENTS: RefCell<PendingEvents> = RefCell::new(PendingEvents {
+            events: Vec::new(),
+            finds: HashMap::new(),
+        });
         static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }

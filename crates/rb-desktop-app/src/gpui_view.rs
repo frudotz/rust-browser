@@ -249,7 +249,7 @@ impl Companion {
         }
         cx.notify();
     }
-    fn page_input(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> Result<bool> {
+    fn page_input(&mut self, event: &KeyDownEvent, _: &mut Context<Self>) -> Result<bool> {
         let key = &event.keystroke;
         let command = key.modifiers.platform || key.modifiers.control;
         let mut guard = self.shell.borrow_mut();
@@ -257,55 +257,11 @@ impl Companion {
             return Ok(false);
         };
         let id = app.active().id;
-        let finding = self.edit.is_none() && app.finds.contains_key(&id);
-        match page_key(&key.key, command, key.modifiers.shift, finding) {
-            Some(PageKey::OpenFind) => {
-                self.edit = None;
-                self.suggestions_open = false;
-                app.finds.entry(id).or_default();
-            }
+        match page_key(&key.key, command) {
             Some(PageKey::Zoom(delta)) => {
                 let level = zoom_step(app.active_zoom().round() as i8, delta);
                 app.control(Command::Zoom(level))?;
                 self.zoom_label = Some((id, std::time::Instant::now()));
-            }
-            Some(PageKey::CloseFind) => {
-                app.finds.remove(&id);
-                app.control(Command::StopFinding)?;
-            }
-            Some(PageKey::Repeat(forward)) => {
-                if let Some(query) = app.finds.get(&id).map(|bar| bar.query.clone())
-                    && !query.is_empty()
-                {
-                    app.control(Command::RepeatFind(&query, forward))?;
-                }
-            }
-            None if finding && (!command || key.key == "v") => {
-                let Some(bar) = app.finds.get_mut(&id) else {
-                    return Ok(false);
-                };
-                let before = bar.query.clone();
-                if command {
-                    if let Some([gpui::ClipboardEntry::String(value)]) = cx
-                        .read_from_clipboard()
-                        .as_ref()
-                        .map(gpui::ClipboardItem::entries)
-                    {
-                        bar.edit(Some(value.text()));
-                    }
-                } else if key.key == "backspace" {
-                    bar.edit(None);
-                } else if let Some(text) = &key.key_char {
-                    bar.edit(Some(text));
-                }
-                if bar.query != before {
-                    let query = bar.query.clone();
-                    app.control(if query.is_empty() {
-                        Command::StopFinding
-                    } else {
-                        Command::Find(&query)
-                    })?;
-                }
             }
             None => return Ok(false),
         }
@@ -861,26 +817,6 @@ impl Render for Companion {
             .child(row().child(button("Go".into(), Action::Go)).child(
                 "⌘L to enter an address • Return to go • ⌘T new tab • ⌘W close • ⌘Tab cycle",
             ));
-        if self.edit.is_none()
-            && let Some(bar) = app.finds.get(&active.id)
-        {
-            let tail: String = bar
-                .query
-                .chars()
-                .rev()
-                .take(36)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            page = page.child(
-                row()
-                    .child("Find")
-                    .child(div().bg(rgb(0x273348)).px_2().child(format!("{tail}│")))
-                    .child(bar.result.clone())
-                    .child("Enter ↓   ⇧Enter ↑   Esc close"),
-            );
-        }
         if let Some((id, _)) = self.zoom_label
             && id == active.id
         {

@@ -14,73 +14,7 @@ pub enum Command<'a> {
     Forward,
     Reload,
     Stop,
-    Find(&'a str),
-    RepeatFind(&'a str, bool),
-    StopFinding,
     Zoom(i8),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FindResult {
-    pub identifier: i32,
-    pub count: i32,
-    pub ordinal: i32,
-    pub final_update: bool,
-}
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-#[derive(Default)]
-struct FindSlots(HashMap<u64, FindSlot>);
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-#[derive(Default)]
-struct FindSlot {
-    request: Option<u64>,
-    // Inclusive while receiving incremental updates, advanced on a new request.
-    minimum_id: Option<i32>,
-    received: bool,
-    pending: Option<FindResult>,
-}
-
-#[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
-impl FindSlots {
-    fn begin(&mut self, tab: u64, request: Option<u64>) {
-        let slot = self.0.entry(tab).or_default();
-        if slot.received {
-            slot.minimum_id = slot.minimum_id.map(|id| id.wrapping_add(1));
-        }
-        slot.received = false;
-        slot.request = request;
-        slot.pending = None;
-    }
-
-    fn update(&mut self, tab: u64, result: FindResult) {
-        let Some(slot) = self.0.get_mut(&tab) else {
-            return;
-        };
-        if slot
-            .minimum_id
-            .is_some_and(|id| result.identifier.wrapping_sub(id) < 0)
-        {
-            return;
-        }
-        slot.minimum_id = Some(result.identifier);
-        slot.received = true;
-        if slot.request.is_some() {
-            slot.pending = Some(result);
-        }
-    }
-
-    fn drain(&mut self) -> Vec<(u64, u64, FindResult)> {
-        self.0
-            .iter_mut()
-            .filter_map(|(&tab, slot)| Some((tab, slot.request?, slot.pending.take()?)))
-            .collect()
-    }
-
-    fn close(&mut self, tab: u64) {
-        self.0.remove(&tab);
-    }
 }
 
 pub enum Event {
@@ -106,12 +40,6 @@ pub enum Event {
 pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
-    fn send_find(&mut self, tab: u64, command: Command<'_>, _request: u64) -> io::Result<()> {
-        self.send(tab, command)
-    }
-    fn drain_find(&mut self) -> Vec<(u64, u64, FindResult)> {
-        Vec::new()
-    }
     fn zoom(&self, _tab: u64) -> f64 {
         0.0
     }
@@ -185,95 +113,6 @@ fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, E
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn saturated_blank_queue_preserves_order() {
-        let mut events = Vec::new();
-        let mut overflow = false;
-        for tab in 0..1025 {
-            overflow |= !enqueue_event(&mut events, tab, Event::Address("about:blank".into()));
-        }
-        overflow |= !enqueue_event(&mut events, 7, Event::Closed);
-        overflow |= !enqueue_event(
-            &mut events,
-            8,
-            Event::Download {
-                name: "file".into(),
-                source: "url".into(),
-                file: tempfile::tempfile().unwrap(),
-            },
-        );
-        let mut drained = drain_events(&mut events, overflow).into_iter();
-        for tab in 0..1025 {
-            assert!(
-                matches!(drained.next(), Some((id, Event::Address(url))) if id == tab && url == "about:blank")
-            );
-        }
-        assert!(matches!(drained.next(), Some((7, Event::Closed))));
-        assert!(matches!(drained.next(), Some((8, Event::Download { .. }))));
-        assert!(matches!(drained.next(), Some((0, Event::QueueOverflow))));
-        assert!(drained.next().is_none());
-    }
-
-    fn result(identifier: i32) -> FindResult {
-        FindResult {
-            identifier,
-            count: identifier,
-            ordinal: identifier / 2,
-            final_update: identifier % 2 == 0,
-        }
-    }
-
-    #[test]
-    fn find_latest_wins_in_both_orders() {
-        for order in [[5, 6], [6, 5]] {
-            let mut slots = FindSlots::default();
-            slots.begin(7, Some(1));
-            slots.update(7, result(5));
-            slots.begin(7, Some(2));
-            for id in order.into_iter().cycle().take(4096) {
-                slots.update(7, result(id));
-            }
-            assert_eq!(slots.0.len(), 1);
-            assert_eq!(slots.drain(), vec![(7, 2, result(6))]);
-            slots.update(7, result(5));
-            assert!(slots.drain().is_empty());
-            slots.update(7, result(i32::MAX));
-            slots.update(7, result(i32::MIN));
-            slots.update(7, result(i32::MAX));
-            assert_eq!(slots.drain(), vec![(7, 2, result(i32::MIN))]);
-        }
-    }
-
-    #[test]
-    fn find_restart_rejects_unread_and_replayed_results() {
-        let mut slots = FindSlots::default();
-        slots.begin(7, Some(1));
-        slots.update(7, result(5));
-        slots.begin(7, None);
-        slots.begin(7, Some(2));
-        slots.update(7, result(5));
-        assert!(slots.drain().is_empty());
-        slots.update(
-            7,
-            FindResult {
-                final_update: false,
-                ..result(6)
-            },
-        );
-        slots.update(7, result(6));
-        assert_eq!(slots.drain(), vec![(7, 2, result(6))]);
-    }
-
-    #[test]
-    fn find_close_clears_slot() {
-        let mut slots = FindSlots::default();
-        slots.begin(7, Some(1));
-        slots.update(7, result(5));
-        slots.close(7);
-        slots.update(7, result(6));
-        assert!(slots.0.is_empty());
-    }
 
     #[test]
     fn native_event_queue_preserves_closed_behind_update_overflow() {
@@ -420,7 +259,6 @@ pub(crate) mod native {
     // The CEF UI thread is the GPUI main thread. Queue callbacks separately because
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
-        static FIND_SLOTS: RefCell<FindSlots> = RefCell::new(FindSlots::default());
         static EVENTS: RefCell<Vec<(u64,Event)>> = const { RefCell::new(Vec::new()) };
         static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -459,26 +297,6 @@ pub(crate) mod native {
         i32::from(normalize_address(&unsafe { text(url, MAX_EVENT_TEXT_BYTES + 1) }).is_ok())
     }
     #[unsafe(no_mangle)]
-    extern "C" fn rb_find_result(
-        tab: u64,
-        identifier: i32,
-        count: i32,
-        ordinal: i32,
-        final_update: i32,
-    ) {
-        FIND_SLOTS.with_borrow_mut(|slots| {
-            slots.update(
-                tab,
-                FindResult {
-                    identifier,
-                    count,
-                    ordinal,
-                    final_update: final_update != 0,
-                },
-            )
-        });
-    }
-    #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_event(tab: u64, kind: i32, value: *const c_char, flags: i32) {
         let event = match kind {
             0 => Event::Address(unsafe { text(value, rb_storage::session::MAX_TAB_URL_BYTES + 1) }),
@@ -488,10 +306,7 @@ pub(crate) mod native {
                 back: flags & 2 != 0,
                 forward: flags & 4 != 0,
             },
-            3 => {
-                FIND_SLOTS.with_borrow_mut(|slots| slots.close(tab));
-                Event::Closed
-            }
+            3 => Event::Closed,
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
             6 => Event::DiscardCancelled,
@@ -499,32 +314,6 @@ pub(crate) mod native {
         };
         push_event(tab, event);
     }
-    #[test]
-    fn native_close_removes_find_state_before_poll() {
-        FIND_SLOTS.with_borrow_mut(|slots| slots.begin(7, Some(1)));
-        rb_find_result(7, 6, 12, 3, 1);
-        rb_find_result(7, 5, 99, 4, 0);
-        assert!(EVENTS.with_borrow(Vec::is_empty));
-        assert_eq!(
-            FIND_SLOTS.with_borrow_mut(FindSlots::drain),
-            vec![(
-                7,
-                1,
-                FindResult {
-                    identifier: 6,
-                    count: 12,
-                    ordinal: 3,
-                    final_update: true,
-                }
-            )]
-        );
-        rb_find_result(7, 6, 12, 4, 1);
-        // SAFETY: Closed has no text payload.
-        unsafe { rb_event(7, 3, std::ptr::null(), 0) };
-        assert!(FIND_SLOTS.with_borrow(|slots| slots.0.is_empty()));
-        assert!(matches!(EVENTS.take().as_slice(), [(7, Event::Closed)]));
-    }
-
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rb_download(tab: u64, id: u32, name: *const c_char, url: *const c_char) {
         let Some(path) = STAGING.with_borrow(|dir| dir.as_ref().map(|p| p.join(id.to_string())))
@@ -646,10 +435,6 @@ pub(crate) mod native {
                 Command::Forward => (5, ""),
                 Command::Reload => (6, ""),
                 Command::Stop => (7, ""),
-                Command::Find(query) => (9, query),
-                Command::RepeatFind(query, true) => (10, query),
-                Command::RepeatFind(query, false) => (11, query),
-                Command::StopFinding => (12, ""),
                 Command::Zoom(_) => (13, ""),
             };
             let level = if let Command::Zoom(level) = command {
@@ -659,15 +444,6 @@ pub(crate) mod native {
             };
             let url = CString::new(url)?;
             success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
-        }
-        fn send_find(&mut self, tab: u64, command: Command<'_>, request: u64) -> io::Result<()> {
-            // CEF may call back synchronously. Invalidate unread results before dispatch.
-            let active = !matches!(command, Command::StopFinding);
-            FIND_SLOTS.with_borrow_mut(|slots| slots.begin(tab, active.then_some(request)));
-            self.send(tab, command)
-        }
-        fn drain_find(&mut self) -> Vec<(u64, u64, FindResult)> {
-            FIND_SLOTS.with_borrow_mut(FindSlots::drain)
         }
         fn zoom(&self, tab: u64) -> f64 {
             unsafe { rb_zoom(tab) }
@@ -695,7 +471,6 @@ pub(crate) mod native {
             success(unsafe { rb_shutdown() })?;
             STAGING.set(None);
             self.staging.take();
-            FIND_SLOTS.take();
             EVENTS.take();
             EVENT_OVERFLOW.set(false);
             Ok(())

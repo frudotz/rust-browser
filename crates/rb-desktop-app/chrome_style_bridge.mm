@@ -5,8 +5,6 @@
 #include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_resource_request_handler_capi.h"
-#include "include/capi/cef_find_handler_capi.h"
-#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -16,7 +14,6 @@
 #include <vector>
 #include <cstdio>
 
-extern "C" void rb_find_result(uint64_t tab, int identifier, int count, int ordinal, int final_update);
 extern "C" void rb_event(uint64_t tab, int kind, const char* text, int flags);
 extern "C" int rb_filter_enabled();
 extern "C" int rb_permit_frame_read();
@@ -45,7 +42,6 @@ cef_life_span_handler_t life;
 cef_load_handler_t load;
 cef_request_handler_t request;
 cef_resource_request_handler_t cancel_resource;
-cef_find_handler_t finder;
 cef_command_handler_t commands;
 cef_download_handler_t downloads;
 cef_browser_view_delegate_t views;
@@ -229,12 +225,6 @@ uint64_t lookup(cef_browser_t* browser) {
 }
 
 void init_handlers() {
-  init_base(&finder.base, sizeof(finder));
-  finder.on_find_result = [](auto*, cef_browser_t* b, int identifier, int count, const cef_rect_t*,
-                             int ordinal, int final_update) {
-    rb_find_result(lookup(b), identifier, count, ordinal, final_update);
-    release(b);
-  };
   // The handler tables have static lifetime. CEF transfers one reference for
   // each ref-counted callback argument. Retain the creation refs until close.
   init_base(&life.base, sizeof(life));
@@ -452,7 +442,6 @@ void init_handlers() {
     release(cb); release(item); release(b);
   };
   init_base(&client.base, sizeof(client));
-  client.get_find_handler = [](auto*) { return &finder; };
   client.get_command_handler = [](auto*) { return &commands; };
   client.get_display_handler = [](auto*) { return &display; };
   client.get_load_handler = [](auto*) { return &load; };
@@ -613,19 +602,6 @@ extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
     case 5: b->go_forward(b); break;
     case 6: b->reload(b); break;
     case 7: b->stop_load(b); break;
-    case 9: case 10: case 11: case 12: {
-      if (op != 12 && (!url || !*url || strnlen(url, 257) > 256)) return 0;
-      auto* host = b->get_host(b);
-      if (!host) return 0;
-      if (op == 12) {
-        host->stop_finding(host, 1);
-      } else {
-        Text query(url);
-        host->find(host, &query.value, op != 11, 0, op != 9);
-      }
-      release(host);
-      break;
-    }
     case 13: {
       if (level < -3 || level > 5) return 0;
       auto* host = b->get_host(b);

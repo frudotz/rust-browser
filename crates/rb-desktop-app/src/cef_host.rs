@@ -23,7 +23,7 @@ pub enum Command<'a> {
 pub enum Event {
     Address(String),
     Title(String),
-    FindResult(String),
+    FindResult(i32, String),
     Loading {
         busy: bool,
         back: bool,
@@ -44,6 +44,9 @@ pub enum Event {
 pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
+    fn zoom(&self, _tab: u64) -> f64 {
+        0.0
+    }
     fn pending_download(&self, _tab: u64) -> bool {
         true
     }
@@ -61,12 +64,24 @@ const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 #[cfg(any(test, all(feature = "gpui-window", target_os = "macos")))]
 fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
+    // Preserve the first callback for each distinct search. A burst of
+    // intermediate updates for one ID needs only one queue entry.
+    if let Event::FindResult(identifier, label) = &event
+        && let Some((_, Event::FindResult(_, queued))) =
+            events.iter_mut().rev().find(|(id, item)| {
+                *id == tab && matches!(item, Event::FindResult(other, _) if other == identifier)
+            })
+    {
+        if !label.is_empty() {
+            queued.clone_from(label);
+        }
+        return true;
+    }
     let update_kind = |event: &Event| match event {
         Event::Address(url) if url != "about:blank" => Some(0),
         Event::Address(_) => None,
         Event::Title(_) => Some(1),
         Event::Loading { .. } => Some(2),
-        Event::FindResult(_) => Some(3),
         _ => None,
     };
     let mut overflowed = false;
@@ -115,6 +130,20 @@ fn drain_events(events: &mut Vec<(u64, Event)>, overflowed: bool) -> Vec<(u64, E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_updates_coalesce_only_within_the_same_tab_and_search() {
+        let mut events = Vec::new();
+        for (tab, id, label) in [(1, 5, ""), (1, 6, "1/2"), (2, 5, "1/3"), (1, 5, "1/9")] {
+            assert!(enqueue_event(
+                &mut events,
+                tab,
+                Event::FindResult(id, label.into())
+            ));
+        }
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], (1, Event::FindResult(5, label)) if label == "1/9"));
+    }
 
     #[test]
     fn native_event_queue_preserves_closed_behind_update_overflow() {
@@ -277,6 +306,7 @@ pub(crate) mod native {
             user: *const c_char,
             pass: *const c_char,
         ) -> i32;
+        fn rb_zoom(id: u64) -> f64;
         fn rb_command(id: u64, op: i32, url: *const c_char, level: i32) -> i32;
         fn rb_shutdown() -> i32;
         fn rb_list_open_tabs(out: *mut u64, capacity: usize) -> usize;
@@ -314,7 +344,7 @@ pub(crate) mod native {
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
             6 => Event::DiscardCancelled,
-            7 if !value.is_null() => Event::FindResult(unsafe { text(value, 32) }),
+            7 if !value.is_null() => Event::FindResult(flags, unsafe { text(value, 32) }),
             _ => return,
         };
         push_event(tab, event);
@@ -453,6 +483,9 @@ pub(crate) mod native {
             };
             let url = CString::new(url)?;
             success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
+        }
+        fn zoom(&self, tab: u64) -> f64 {
+            unsafe { rb_zoom(tab) }
         }
         fn pending_download(&self, tab: u64) -> bool {
             // SAFETY: Called on the CEF UI thread with a scalar ID. The bridge checks membership.

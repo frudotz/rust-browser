@@ -32,7 +32,6 @@ struct Tab {
   cef_browser_view_t* view = nullptr;
   cef_window_t* window = nullptr;
   cef_browser_t* browser = nullptr;
-  int zoom = 0;
   bool pending_close_for_download = false;
 };
 std::map<uint64_t, Tab> tabs;
@@ -228,18 +227,9 @@ uint64_t lookup(cef_browser_t* browser) {
   return 0;
 }
 
-// Chromium shares host zoom within the in-memory request context. Restore
-// the visible tab's level on activation and after cross-site navigation.
-void apply_zoom(cef_browser_t* b, int level) {
-  auto* host = b->get_host(b);
-  if (!host) return;
-  if (host->get_zoom_level(host) != level) host->set_zoom_level(host, level);
-  release(host);
-}
-
 void init_handlers() {
   init_base(&finder.base, sizeof(finder));
-  finder.on_find_result = [](auto*, cef_browser_t* b, int, int count, const cef_rect_t*,
+  finder.on_find_result = [](auto*, cef_browser_t* b, int identifier, int count, const cef_rect_t*,
                              int ordinal, int final_update) {
     if (final_update && count >= 0) {
       char label[32];
@@ -247,7 +237,9 @@ void init_handlers() {
         snprintf(label, sizeof(label), "%d/%d", ordinal, count);
       else
         snprintf(label, sizeof(label), "%s", count ? "found" : "not found");
-      rb_event(lookup(b), 7, label, 0);
+      rb_event(lookup(b), 7, label, identifier);
+    } else {
+      rb_event(lookup(b), 7, "", identifier);
     }
     release(b);
   };
@@ -330,10 +322,6 @@ void init_handlers() {
   };
   init_base(&load.base, sizeof(load));
   load.on_loading_state_change = [](auto*, cef_browser_t* b, int busy, int back, int forward) {
-    auto it = tabs.find(lookup(b));
-    if (!busy && it != tabs.end() && it->second.window &&
-        it->second.window->base.base.is_visible(&it->second.window->base.base))
-      apply_zoom(b, it->second.zoom);
     rb_event(lookup(b), 2, "", busy | (back << 1) | (forward << 2));
     release(b);
   };
@@ -544,6 +532,18 @@ extern "C" int rb_pending_download(uint64_t id) {
                   [id](const auto& entry) { return entry.second.tab == id; });
 }
 
+// Chromium owns host zoom. Never copy it between WebContents on activation.
+extern "C" double rb_zoom(uint64_t id) {
+  auto it = tabs.find(id);
+  if (stopped || it == tabs.end() || !it->second.browser) return 0;
+  auto* b = it->second.browser;
+  auto* host = b->get_host(b);
+  if (!host) return 0;
+  double level = host->get_zoom_level(host);
+  release(host);
+  return level;
+}
+
 extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
   if (stopped || (terminating && op != 3)) return 0;
   if (op == 0) {
@@ -601,7 +601,6 @@ extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
     case 2:
       for (auto& [key,other] : tabs)
         if (key != id && other.window) other.window->hide(other.window);
-      apply_zoom(b, t.zoom);
       t.window->show(t.window);
       break;
     case 8:
@@ -635,11 +634,14 @@ extern "C" int rb_command(uint64_t id, int op, const char* url, int level) {
       release(host);
       break;
     }
-    case 13:
+    case 13: {
       if (level < -3 || level > 5) return 0;
-      t.zoom = level;
-      apply_zoom(b, level);
+      auto* host = b->get_host(b);
+      if (!host) return 0;
+      host->set_zoom_level(host, level);
+      release(host);
       break;
+    }
     default: return 0;
   }
   return 1;

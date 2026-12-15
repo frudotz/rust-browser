@@ -265,7 +265,7 @@ impl Companion {
                 app.finds.entry(id).or_default();
             }
             Some(PageKey::Zoom(delta)) => {
-                let level = zoom_step(app.zooms.get(&id).copied().unwrap_or_default(), delta);
+                let level = zoom_step(app.active_zoom().round() as i8, delta);
                 app.control(Command::Zoom(level))?;
                 self.zoom_label = Some((id, std::time::Instant::now()));
             }
@@ -883,12 +883,11 @@ impl Render for Companion {
         }
         if let Some((id, _)) = self.zoom_label
             && id == active.id
-            && let Some(level) = app.zooms.get(&id)
         {
             page = page.child(
                 div()
                     .text_sm()
-                    .child(format!("Zoom {}", zoom_percent(*level))),
+                    .child(format!("Host zoom {}", zoom_percent(app.active_zoom()))),
             );
         }
         if let Some(Err(reason)) = self.edit.as_ref().map(AddressEdit::submission) {

@@ -104,6 +104,15 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+// CEF Find returns void. Allow only one request without a known callback ID
+// per browser. While waiting, retain the latest edit (or stop) for dispatch.
+#[derive(Default)]
+struct FindSession {
+    last_id: Option<i32>,
+    awaiting_id: bool,
+    pending: Option<(String, Option<bool>)>,
+}
+
 /// Owns the engine until shutdown, keeping its launch lease or ephemeral proxy alive.
 pub struct Controller<E: BrowserEngineAdapter> {
     engine: E,
@@ -111,7 +120,7 @@ pub struct Controller<E: BrowserEngineAdapter> {
     session: Session,
     pub notice: Option<String>,
     pub finds: std::collections::HashMap<u64, crate::ui_state::FindBar>,
-    pub zooms: std::collections::HashMap<u64, i8>,
+    searches: std::collections::HashMap<u64, FindSession>,
     pub downloads: DownloadManager,
     history: Option<HistoryStore>,
     bookmarks: Option<BookmarkStore>,
@@ -185,7 +194,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
             finds: Default::default(),
-            zooms: Default::default(),
+            searches: Default::default(),
             downloads: DownloadManager::default(),
             history,
             bookmarks,
@@ -430,6 +439,36 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         let address = self.address(input)?;
         self.control(Command::Navigate(&address))
     }
+    pub fn active_zoom(&self) -> f64 {
+        self.engine.zoom(self.active().id)
+    }
+
+    fn search(&mut self, id: u64, query: &str, repeat: Option<bool>) -> Result<()> {
+        let session = self.searches.entry(id).or_default();
+        if let Some(bar) = self.finds.get_mut(&id) {
+            bar.search_id = None;
+            bar.awaiting_id = false;
+            bar.result.clear();
+        }
+        if session.awaiting_id {
+            session.pending = Some((query.to_owned(), repeat));
+            return Ok(());
+        }
+        let command = if query.is_empty() {
+            Command::StopFinding
+        } else if let Some(forward) = repeat {
+            Command::RepeatFind(query, forward)
+        } else {
+            Command::Find(query)
+        };
+        self.engine.send(id, command)?;
+        session.awaiting_id = !query.is_empty();
+        if let Some(bar) = self.finds.get_mut(&id) {
+            bar.awaiting_id = session.awaiting_id && bar.query == query;
+        }
+        Ok(())
+    }
+
     pub fn control(&mut self, command: Command<'_>) -> Result<()> {
         let target = self.active().id;
         self.poll()?;
@@ -456,9 +495,11 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             Command::Back | Command::Forward | Command::Stop | Command::Reload => {}
             _ => return Err("Invalid navigation control".into()),
         }
-        self.engine.send(self.active().id, command)?;
-        if let Command::Zoom(level) = command {
-            self.zooms.insert(target, level);
+        match command {
+            Command::Find(query) => self.search(target, query, None)?,
+            Command::RepeatFind(query, forward) => self.search(target, query, Some(forward))?,
+            Command::StopFinding => self.search(target, "", None)?,
+            _ => self.engine.send(self.active().id, command)?,
         }
         self.poll()?;
         Ok(())
@@ -557,7 +598,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
     // turns a requested discard into a suspended shell entry.
     fn browser_closed(&mut self, id: u64) -> bool {
         self.finds.remove(&id);
-        self.zooms.remove(&id);
+        self.searches.remove(&id);
         if self.lifecycle.finish_discard(id) {
             if self.lifecycle.user_close.remove(&id) {
                 self.lifecycle.forget(id);
@@ -681,9 +722,27 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 Event::Closed | Event::DiscardCancelled => {
                     unreachable!("closed events are handled in the first pass")
                 }
-                Event::FindResult(result) => {
+                Event::FindResult(identifier, result) => {
+                    let Some(session) = self.searches.get_mut(&id) else {
+                        continue;
+                    };
+                    if session.awaiting_id && session.last_id.is_none_or(|last| identifier > last) {
+                        session.last_id = Some(identifier);
+                        session.awaiting_id = false;
+                        if let Some((query, repeat)) = session.pending.take() {
+                            self.search(id, &query, repeat)?;
+                            continue;
+                        }
+                        if let Some(bar) = self.finds.get_mut(&id)
+                            && bar.awaiting_id
+                        {
+                            bar.awaiting_id = false;
+                            bar.search_id = Some(identifier);
+                        }
+                    }
                     if let Some(bar) = self.finds.get_mut(&id)
-                        && !bar.query.is_empty()
+                        && bar.search_id == Some(identifier)
+                        && !result.is_empty()
                     {
                         bar.result = result;
                     }
@@ -881,6 +940,8 @@ mod tests {
     struct ScriptedEngine {
         events: VecDeque<(u64, Event)>,
         open: Vec<u64>,
+        hosts: std::collections::HashMap<u64, String>,
+        levels: std::collections::HashMap<String, i8>,
         fail_navigate: bool,
         downloading: bool,
         hold_discard: bool,
@@ -892,6 +953,9 @@ mod tests {
     }
 
     impl BrowserEngineAdapter for ScriptedEngine {
+        fn zoom(&self, tab: u64) -> f64 {
+            f64::from(*self.levels.get(&self.hosts[&tab]).unwrap_or(&0))
+        }
         fn pending_download(&self, _: u64) -> bool {
             self.download_checks.set(self.download_checks.get() + 1);
             self.downloading
@@ -902,7 +966,20 @@ mod tests {
         }
 
         fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()> {
+            if let Command::Open(url) | Command::Navigate(url) = command {
+                self.hosts.insert(
+                    tab,
+                    url::Url::parse(url)
+                        .unwrap()
+                        .host_str()
+                        .unwrap_or_default()
+                        .into(),
+                );
+            }
             match command {
+                Command::Zoom(level) => {
+                    self.levels.insert(self.hosts[&tab].clone(), level);
+                }
                 Command::Open(url) => {
                     self.opened_in.push((tab, self.storage.clone()));
                     if !self.open.contains(&tab) {
@@ -958,27 +1035,68 @@ mod tests {
             ScriptedEngine::default(),
         )
         .unwrap();
-        let first = app.open_tab(BLANK).unwrap();
+        let first = app.open_tab("https://example.com/a").unwrap();
         app.control(Command::Zoom(5)).unwrap();
         assert!(app.control(Command::Zoom(6)).is_err());
         assert!(app.control(Command::Zoom(-4)).is_err());
         assert!(app.control(Command::Find(&"x".repeat(257))).is_err());
         assert!(app.control(Command::RepeatFind("a\nb", true)).is_err());
-        app.finds.entry(first).or_default().edit(Some("text"));
-        let second = app.open_tab(BLANK).unwrap();
-        app.control(Command::Zoom(0)).unwrap();
-        assert_eq!(app.zooms[&first], 5);
-        assert_eq!(app.zooms[&second], 0);
-        app.engine
-            .events
-            .push_back((first, Event::FindResult("2/3".into())));
-        app.poll().unwrap();
-        assert_eq!(app.finds[&first].result, "2/3");
-        assert!(!app.finds.contains_key(&second));
+        let second = app.open_tab("https://example.com/b").unwrap();
+        assert_eq!(app.active_zoom(), 5.0);
+        app.control(Command::Zoom(2)).unwrap();
+        app.activate(first).unwrap();
+        assert_eq!(app.active_zoom(), 2.0);
+        app.control(Command::Navigate("https://other.example/"))
+            .unwrap();
+        assert_eq!(app.active_zoom(), 0.0);
+        app.control(Command::Zoom(-2)).unwrap();
+        app.activate(second).unwrap();
+        assert_eq!(app.active_zoom(), 2.0);
+        app.activate(first).unwrap();
+        assert_eq!(app.active_zoom(), -2.0);
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn delayed_find_results_across_edits_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let first = app.open_tab(BLANK).unwrap();
+        let deliver = |app: &mut Controller<ScriptedEngine>, id, label: &str| {
+            app.engine
+                .events
+                .push_back((first, Event::FindResult(id, label.into())));
+            app.poll().unwrap();
+        };
+        app.finds.entry(first).or_default().edit(Some("a"));
+        app.control(Command::Find("a")).unwrap();
+        app.finds.get_mut(&first).unwrap().edit(Some("b"));
+        app.control(Command::Find("ab")).unwrap();
+        deliver(&mut app, 41, "1/9");
+        assert!(app.finds[&first].result.is_empty());
+        deliver(&mut app, 42, "");
+        deliver(&mut app, 41, "2/9");
+        assert!(app.finds[&first].result.is_empty());
+        deliver(&mut app, 42, "1/2");
+        assert_eq!(app.finds[&first].result, "1/2");
+        app.finds.remove(&first);
+        app.control(Command::StopFinding).unwrap();
+        app.finds.entry(first).or_default().edit(Some("ab"));
+        app.control(Command::Find("ab")).unwrap();
+        deliver(&mut app, 42, "2/2");
+        assert!(app.finds[&first].result.is_empty());
+        deliver(&mut app, 47, "1/3");
+        assert_eq!(app.finds[&first].result, "1/3");
         app.close(first).unwrap();
         app.poll().unwrap();
         assert!(!app.finds.contains_key(&first));
-        assert!(!app.zooms.contains_key(&first));
+        assert!(!app.searches.contains_key(&first));
         app.shutdown().unwrap();
     }
 

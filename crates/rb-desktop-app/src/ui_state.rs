@@ -1381,14 +1381,16 @@ pub fn zoom_step(level: i8, delta: i8) -> i8 {
     }
 }
 
-pub fn zoom_percent(level: i8) -> String {
-    format!("{:.0}%", 100.0 * 1.2_f64.powi(level.into()))
+pub fn zoom_percent(level: impl Into<f64>) -> String {
+    format!("{:.0}%", 100.0 * 1.2_f64.powf(level.into()))
 }
 
 #[derive(Default, Clone)]
 pub struct FindBar {
     pub query: String,
     pub result: String,
+    pub awaiting_id: bool,
+    pub search_id: Option<i32>,
 }
 
 impl FindBar {
@@ -1405,6 +1407,8 @@ impl FindBar {
             self.query.pop();
         }
         if self.query.len() != old {
+            self.awaiting_id = false;
+            self.search_id = None;
             self.result.clear();
         }
     }

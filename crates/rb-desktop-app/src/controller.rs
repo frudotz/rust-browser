@@ -105,9 +105,10 @@ fn unix_now() -> i64 {
 }
 
 // CEF Find returns void. Allow only one request without a known callback ID
-// per browser. While waiting, retain the latest edit (or stop) for dispatch.
+// per browser. While waiting, retain the latest edit for dispatch.
 #[derive(Default)]
 struct FindSession {
+    request: u64,
     last_id: Option<i32>,
     awaiting_id: bool,
     pending: Option<(String, Option<bool>)>,
@@ -120,6 +121,7 @@ pub struct Controller<E: BrowserEngineAdapter> {
     session: Session,
     pub notice: Option<String>,
     pub finds: std::collections::HashMap<u64, crate::ui_state::FindBar>,
+    next_find_request: u64,
     searches: std::collections::HashMap<u64, FindSession>,
     pub downloads: DownloadManager,
     history: Option<HistoryStore>,
@@ -194,6 +196,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             lifecycle: Lifecycle::new(std::env::var("RB_TAB_DISCARD").as_deref() == Ok("1")),
             notice: None,
             finds: Default::default(),
+            next_find_request: 0,
             searches: Default::default(),
             downloads: DownloadManager::default(),
             history,
@@ -450,7 +453,7 @@ impl<E: BrowserEngineAdapter> Controller<E> {
             bar.awaiting_id = false;
             bar.result.clear();
         }
-        if session.awaiting_id {
+        if session.awaiting_id && !query.is_empty() {
             session.pending = Some((query.to_owned(), repeat));
             return Ok(());
         }
@@ -461,7 +464,11 @@ impl<E: BrowserEngineAdapter> Controller<E> {
         } else {
             Command::Find(query)
         };
-        self.engine.send(id, command)?;
+        self.next_find_request = self.next_find_request.wrapping_add(1);
+        session.request = self.next_find_request;
+        session.pending = None;
+        session.awaiting_id = false;
+        self.engine.send_find(id, command, session.request)?;
         session.awaiting_id = !query.is_empty();
         if let Some(bar) = self.finds.get_mut(&id) {
             bar.awaiting_id = session.awaiting_id && bar.query == query;
@@ -722,11 +729,18 @@ impl<E: BrowserEngineAdapter> Controller<E> {
                 Event::Closed | Event::DiscardCancelled => {
                     unreachable!("closed events are handled in the first pass")
                 }
-                Event::FindResult(identifier, result) => {
+                Event::FindResult(request, identifier, result) => {
                     let Some(session) = self.searches.get_mut(&id) else {
                         continue;
                     };
-                    if session.awaiting_id && session.last_id.is_none_or(|last| identifier > last) {
+                    if request != session.request {
+                        continue;
+                    }
+                    if session.awaiting_id
+                        && session
+                            .last_id
+                            .is_none_or(|last| identifier.wrapping_sub(last) > 0)
+                    {
                         session.last_id = Some(identifier);
                         session.awaiting_id = false;
                         if let Some((query, repeat)) = session.pending.take() {
@@ -947,12 +961,22 @@ mod tests {
         hold_discard: bool,
         pending: Option<u64>,
         download_checks: std::cell::Cell<usize>,
+        find_commands: Vec<(u64, String)>,
         requests: usize,
         storage: std::path::PathBuf,
         opened_in: Vec<(u64, std::path::PathBuf)>,
     }
 
     impl BrowserEngineAdapter for ScriptedEngine {
+        fn send_find(&mut self, tab: u64, command: Command<'_>, request: u64) -> io::Result<()> {
+            let query = match command {
+                Command::Find(q) | Command::RepeatFind(q, _) => q,
+                Command::StopFinding => "",
+                _ => unreachable!(),
+            };
+            self.find_commands.push((request, query.into()));
+            self.send(tab, command)
+        }
         fn zoom(&self, tab: u64) -> f64 {
             f64::from(*self.levels.get(&self.hosts[&tab]).unwrap_or(&0))
         }
@@ -1058,6 +1082,78 @@ mod tests {
     }
 
     #[test]
+    fn find_recovers_without_first_callback_and_survives_rollover() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let tab = app.open_tab(BLANK).unwrap();
+        let deliver = |app: &mut Controller<ScriptedEngine>, request, id, label: &str| {
+            app.engine
+                .events
+                .push_back((tab, Event::FindResult(request, id, label.into())));
+            app.poll().unwrap();
+        };
+        app.finds.entry(tab).or_default().edit(Some("a"));
+        app.control(Command::Find("a")).unwrap();
+        let old = app.engine.find_commands[0].0;
+        app.control(Command::Find("ab")).unwrap();
+        app.finds.remove(&tab);
+        app.control(Command::StopFinding).unwrap();
+        assert_eq!(app.engine.find_commands[1].1, "");
+        app.finds.entry(tab).or_default().edit(Some("b"));
+        app.control(Command::Find("b")).unwrap();
+        assert_eq!(app.engine.find_commands[2].1, "b");
+        let current = app.engine.find_commands[2].0;
+        deliver(&mut app, old, 17, "1/9");
+        assert!(app.finds[&tab].result.is_empty());
+        deliver(&mut app, current, i32::MAX, "1/2");
+        assert_eq!(app.finds[&tab].result, "1/2");
+        assert_eq!(app.engine.find_commands.len(), 3);
+        app.control(Command::RepeatFind("b", true)).unwrap();
+        let next = app.engine.find_commands[3].0;
+        deliver(&mut app, next, i32::MIN, "2/2");
+        assert_eq!(app.finds[&tab].result, "2/2");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn closing_tab_mid_find_does_not_block_reopened_search() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Controller::boot(
+            root.path(),
+            ProfileKind::Human,
+            false,
+            ScriptedEngine::default(),
+        )
+        .unwrap();
+        let first = app.open_tab(BLANK).unwrap();
+        app.finds.entry(first).or_default().edit(Some("a"));
+        app.control(Command::Find("a")).unwrap();
+        let old = app.engine.find_commands[0].0;
+        app.close(first).unwrap();
+        app.poll().unwrap();
+        assert!(!app.searches.contains_key(&first));
+        let second = app.open_tab(BLANK).unwrap();
+        app.finds.entry(second).or_default().edit(Some("b"));
+        app.control(Command::Find("b")).unwrap();
+        let current = app.engine.find_commands[1].0;
+        app.engine
+            .events
+            .push_back((first, Event::FindResult(old, 8, "1/8".into())));
+        app.engine
+            .events
+            .push_back((second, Event::FindResult(current, 1, "1/1".into())));
+        app.poll().unwrap();
+        assert_eq!(app.finds[&second].result, "1/1");
+        app.shutdown().unwrap();
+    }
+
+    #[test]
     fn delayed_find_results_across_edits_and_reopen() {
         let root = tempfile::tempdir().unwrap();
         let mut app = Controller::boot(
@@ -1069,9 +1165,10 @@ mod tests {
         .unwrap();
         let first = app.open_tab(BLANK).unwrap();
         let deliver = |app: &mut Controller<ScriptedEngine>, id, label: &str| {
-            app.engine
-                .events
-                .push_back((first, Event::FindResult(id, label.into())));
+            app.engine.events.push_back((
+                first,
+                Event::FindResult(app.searches[&first].request, id, label.into()),
+            ));
             app.poll().unwrap();
         };
         app.finds.entry(first).or_default().edit(Some("a"));

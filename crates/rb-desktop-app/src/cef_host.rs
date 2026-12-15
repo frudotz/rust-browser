@@ -23,7 +23,7 @@ pub enum Command<'a> {
 pub enum Event {
     Address(String),
     Title(String),
-    FindResult(i32, String),
+    FindResult(u64, i32, String),
     Loading {
         busy: bool,
         back: bool,
@@ -44,6 +44,9 @@ pub enum Event {
 pub trait BrowserEngineAdapter {
     fn start(&mut self, launch: &PreparedCefLaunch) -> io::Result<()>;
     fn send(&mut self, tab: u64, command: Command<'_>) -> io::Result<()>;
+    fn send_find(&mut self, tab: u64, command: Command<'_>, _request: u64) -> io::Result<()> {
+        self.send(tab, command)
+    }
     fn zoom(&self, _tab: u64) -> f64 {
         0.0
     }
@@ -66,10 +69,10 @@ const MAX_EVENT_TEXT_BYTES: usize = 4096;
 fn enqueue_event(events: &mut Vec<(u64, Event)>, tab: u64, event: Event) -> bool {
     // Preserve the first callback for each distinct search. A burst of
     // intermediate updates for one ID needs only one queue entry.
-    if let Event::FindResult(identifier, label) = &event
-        && let Some((_, Event::FindResult(_, queued))) =
+    if let Event::FindResult(request, identifier, label) = &event
+        && let Some((_, Event::FindResult(_, _, queued))) =
             events.iter_mut().rev().find(|(id, item)| {
-                *id == tab && matches!(item, Event::FindResult(other, _) if other == identifier)
+                *id == tab && matches!(item, Event::FindResult(token, other, _) if token == request && other == identifier)
             })
     {
         if !label.is_empty() {
@@ -138,11 +141,16 @@ mod tests {
             assert!(enqueue_event(
                 &mut events,
                 tab,
-                Event::FindResult(id, label.into())
+                Event::FindResult(1, id, label.into())
             ));
         }
-        assert_eq!(events.len(), 3);
-        assert!(matches!(&events[0], (1, Event::FindResult(5, label)) if label == "1/9"));
+        assert!(enqueue_event(
+            &mut events,
+            1,
+            Event::FindResult(2, 5, "1/4".into())
+        ));
+        assert_eq!(events.len(), 4);
+        assert!(matches!(&events[0], (1, Event::FindResult(1, 5, label)) if label == "1/9"));
     }
 
     #[test]
@@ -290,6 +298,7 @@ pub(crate) mod native {
     // The CEF UI thread is the GPUI main thread. Queue callbacks separately because
     // CEF may invoke them synchronously inside a command while the view is borrowed.
     thread_local! {
+        static FIND_REQUESTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
         static EVENTS: RefCell<Vec<(u64,Event)>> = const { RefCell::new(Vec::new()) };
         static EVENT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -340,11 +349,21 @@ pub(crate) mod native {
                 back: flags & 2 != 0,
                 forward: flags & 4 != 0,
             },
-            3 => Event::Closed,
+            3 => {
+                FIND_REQUESTS.with_borrow_mut(|requests| requests.remove(&tab));
+                Event::Closed
+            }
             4 => Event::Blocked,
             5 => Event::InvalidNavigation,
             6 => Event::DiscardCancelled,
-            7 if !value.is_null() => Event::FindResult(flags, unsafe { text(value, 32) }),
+            7 if !value.is_null() => {
+                let Some(request) =
+                    FIND_REQUESTS.with_borrow(|requests| requests.get(&tab).copied())
+                else {
+                    return;
+                };
+                Event::FindResult(request, flags, unsafe { text(value, 32) })
+            }
             _ => return,
         };
         push_event(tab, event);
@@ -484,6 +503,18 @@ pub(crate) mod native {
             let url = CString::new(url)?;
             success(unsafe { rb_command(tab, op, url.as_ptr(), level) })
         }
+        fn send_find(&mut self, tab: u64, command: Command<'_>, request: u64) -> io::Result<()> {
+            // Chromium suppresses aborted sessions in FindTabHelper. Stamp callbacks
+            // before queueing so already delivered replies cannot cross a restart.
+            FIND_REQUESTS.with_borrow_mut(|requests| {
+                if matches!(command, Command::StopFinding) {
+                    requests.remove(&tab);
+                } else {
+                    requests.insert(tab, request);
+                }
+            });
+            self.send(tab, command)
+        }
         fn zoom(&self, tab: u64) -> f64 {
             unsafe { rb_zoom(tab) }
         }
@@ -510,6 +541,7 @@ pub(crate) mod native {
             success(unsafe { rb_shutdown() })?;
             STAGING.set(None);
             self.staging.take();
+            FIND_REQUESTS.take();
             EVENTS.take();
             EVENT_OVERFLOW.set(false);
             Ok(())

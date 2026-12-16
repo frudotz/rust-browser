@@ -31,6 +31,10 @@ pub const DISABLED_TEXT: u32 = 0x5f7189;
 /// keyboard-selected row is unmistakable next to the blue pointer [`HOVER`]
 /// wash — the two states must never render identically.
 pub const SELECTION: u32 = 0x294a4f;
+/// Fixed favicon placeholder tile (S6): a small rounded box that carries the
+/// first letter of the tab's host. Distinct from inactive-tab [`CONTROL`] and
+/// [`HOVER`] so the tile reads on both active and inactive tabs.
+pub const BADGE_SURFACE: u32 = 0x2b4a66;
 
 // ---------------------------------------------------------------------------
 // Text
@@ -261,6 +265,7 @@ mod tests {
             "PRESSED",
             "DISABLED_TEXT",
             "SELECTION",
+            "BADGE_SURFACE",
             "TEXT",
             "MUTED",
             "MUTED_SUBTLE",
@@ -315,6 +320,7 @@ mod tests {
             ("HOVER", super::HOVER),
             ("PRESSED", super::PRESSED),
             ("SELECTION", super::SELECTION),
+            ("BADGE_SURFACE", super::BADGE_SURFACE),
         ];
         for (name, surface) in surfaces {
             let ratio = contrast_ratio(super::TEXT, surface);
@@ -347,6 +353,7 @@ mod tests {
             ("TEXT on SELECTION", super::TEXT, super::SELECTION),
             ("MUTED_SUBTLE on BG", super::MUTED_SUBTLE, super::BG),
             ("MUTED_SUBTLE on HOVER", super::MUTED_SUBTLE, super::HOVER),
+            ("TEXT on BADGE_SURFACE", super::TEXT, super::BADGE_SURFACE),
         ];
         for (label, fg, bg) in pairs {
             let ratio = contrast_ratio(fg, bg);

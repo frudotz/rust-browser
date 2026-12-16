@@ -1,0 +1,62 @@
+name: Windows x64 preview
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-build.yml'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'pins.json'
+      - 'scripts/*package_windows.py'
+      - 'poc/stage-d-chrome-style/build_bridge.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PRODUCT_NAME: ${{ vars.PRODUCT_NAME }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+      - name: Select product name
+        run: |
+          if (!$env:PRODUCT_NAME) {
+            "PRODUCT_NAME=$(Get-Content -Raw crates/rb-desktop-app/PRODUCT_NAME)" >> $env:GITHUB_ENV
+          }
+      - run: python scripts/test_package_windows.py
+      - name: Fetch and verify pinned CEF standard distribution
+        run: |
+          $cef = python scripts/package_windows.py --download "$env:RUNNER_TEMP/cef"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CEF_ROOT=$cef" >> $env:GITHUB_ENV
+      - name: Build sandbox bootstrap DLL
+        run: |
+          cmake -S crates/rb-desktop-app/windows -B build -A x64 "-DCEF_ROOT=$env:CEF_ROOT" -DUSE_SANDBOX=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target WindowProbe --parallel 4
+      - run: cargo build --locked --release -p rb-desktop-app --features gpui-window
+      - run: python scripts/package_windows.py --host build/Release/WindowProbe.dll
+      - name: Test unpacked preview
+        timeout-minutes: 5
+        run: |
+          $name = $env:PRODUCT_NAME
+          Expand-Archive -LiteralPath "dist/$name-windows-x64.zip" -DestinationPath smoke
+          icacls "smoke/$name" /grant '*S-1-15-2-2:(OI)(CI)(RX)'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($mode in '--native-smoke','--cef-smoke') {
+            & "smoke/$name/$name.exe" $mode
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PRODUCT_NAME }}-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0

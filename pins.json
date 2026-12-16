@@ -3,6 +3,7 @@
   "rust_version": "1.100.1",
   "cef_crate": "158.1.1+158.0.7",
   "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "cef_windows64_standard_sha256": "8053a019ecee15f7c0bb45bdd5d9a9b2176409fec18b47ce5679181f0ef92e53",
   "cef_macosarm64_minimal_sha1": "065a3f6ef3b792f634a000043e66904435a40b9f",
   "chromium_cef_version": "158.0.8127.108",
   "chrome_stable_macos_observed": "160.0.8195.19",

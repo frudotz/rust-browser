@@ -1,0 +1,21 @@
+[
+ {
+  "channel": "Stable",
+  "chromium_main_branch_position": 1739869,
+  "hashes": {
+   "angle": "0f0b90f0b5bf61cc630870d5d4bf0c07d906e975",
+   "chromium": "4d790f9eb4c8abe65b8aaa3feba664e7c734ba56",
+   "dawn": "69bfa246b5d7369f73c807d37648e25370f4db40",
+   "devtools": "3d48567555b6795967c376050698efe2bf4f0f98",
+   "pdfium": "8ebce9f265a884d64320228ce83b383d7d5b6c06",
+   "skia": "8a65fa27c104d1bb5a58df5ec3e0c1655053fcf6",
+   "v8": "4593f4dc1e9b7c400645778417f394ba6d52f64b",
+   "webrtc": "a9a462f4232b49f63ed3b22b0ff57725c82625ec"
+  },
+  "milestone": 159,
+  "platform": "Mac",
+  "previous_version": "158.0.8127.37",
+  "time": 1795028027121,
+  "version": "159.0.8154.13"
+ }
+]

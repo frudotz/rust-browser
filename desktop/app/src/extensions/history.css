@@ -1,0 +1,13 @@
+/* History, laid out as the settings are: a bar across the top, here holding
+   the search, and under it the days, in cards, in a column of the same width. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; }
+
+.bar { flex-shrink: 0; padding: 12px 28px; border-bottom: 1px solid var(--stroke); }
+.bar input[type="search"] { display: block; max-width: 584px; margin: 0 auto; }
+
+.panes { flex: 1; min-height: 0; overflow-y: auto; }
+.panes main { max-width: 640px; padding: 24px 28px 40px; }
+#days > h2.group:first-child { margin-top: 0; }
+.row { padding: 14px 0; }
+#more { display: block; margin: 16px auto 0; }

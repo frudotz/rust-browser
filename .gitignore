@@ -11,3 +11,5 @@ benchmarks/raw/*.ok
 knowledge/
 
 dist/
+desktop/vendor/
+desktop/target/

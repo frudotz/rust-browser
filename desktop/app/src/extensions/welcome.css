@@ -1,0 +1,236 @@
+/* The first-run page. On a first start it is the whole window: the browser
+   draws nothing else until it is finished (see `onboarding` in browser.rs),
+   and paints the strip above it, where the window is dragged from, in
+   `--page`. So that colour is in style.rs too, as ONBOARDING_GROUND. */
+:root {
+  --page: #f4f4f2;
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --sky: 0.3;
+  --foot: 44px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page: #0d0d0d; --sky: 0.42; }
+}
+html, body { height: 100%; }
+/* Only a window too short for a step scrolls, and then as a whole. */
+html { overflow: hidden auto; scrollbar-width: none; overscroll-behavior: none; }
+body {
+  user-select: none;
+  cursor: default;
+  font-size: 14px;
+}
+
+/* The planet, far larger than the window and mostly off its right edge. It
+   drifts a little from step to step. */
+.sky {
+  position: fixed; inset: 0; overflow: hidden; pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent 46%, #000 74%);
+  mask-image: linear-gradient(90deg, transparent 46%, #000 74%);
+  opacity: 0;
+  animation: dawn 1600ms 120ms var(--ease) forwards;
+}
+#planet {
+  --x: 53vw; --s: 1;
+  position: absolute; top: 50%; left: 50%; margin: 0;
+  /* 82 rows of it (ROWS in planet.js), a little taller than the window. */
+  font: calc(116vh / 82) / 1 ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: pre; letter-spacing: 0;
+  color: var(--text); opacity: var(--sky);
+  /* Leaning a little to the left. */
+  transform: translate3d(calc(-50% + var(--x)), -50%, 0) rotate(-9deg) scale(var(--s));
+  transition: transform 1200ms var(--ease);
+  will-change: transform;
+}
+body[data-step="hello"] #planet { --x: 42vw; --s: 1.06; }
+body[data-step="done"] #planet { --x: 46vw; --s: 1.02; }
+@keyframes dawn { to { opacity: 1; } }
+
+/* Everything is in one column down the left: where you are at the top, the
+   step under it, and its buttons at the bottom of the window. The planet has
+   the rest. */
+main {
+  position: relative;
+  max-width: none; margin: 0;
+  /* As tall as the window, and taller only when a step does not fit. A line
+     on its way in or out is cut at the edge, not something to scroll to. */
+  min-height: 100%; overflow: clip;
+  padding: 60px clamp(36px, 5.2vw, 80px) 0;
+  display: flex; flex-direction: column;
+}
+.rail, .step { width: min(560px, 47vw); min-width: min(420px, 100%); }
+.step {
+  display: none;
+  flex: 1; flex-direction: column;
+}
+.step.on { display: flex; }
+/* The first is only a few words, and they sit in the middle. */
+.step[data-step="hello"] { justify-content: center; padding-bottom: 62px; }
+
+/* A step's lines come up one after the other, and go as one. */
+.step.on > * { animation: rise 560ms var(--ease) both; }
+.step.on > :nth-child(2) { animation-delay: 50ms; }
+.step.on > :nth-child(3) { animation-delay: 100ms; }
+.step.on > :nth-child(4) { animation-delay: 150ms; }
+.step.on > :nth-child(5) { animation-delay: 200ms; }
+.step.on > :nth-child(n + 6) { animation-delay: 250ms; }
+body[data-dir="back"] .step.on > * { animation-name: sink; }
+.step.out { animation: leave 160ms ease-in forwards; }
+body[data-dir="back"] .step.out { animation-name: leave-back; }
+@keyframes rise { from { opacity: 0; transform: translate3d(0, 14px, 0); } }
+@keyframes sink { from { opacity: 0; transform: translate3d(0, -14px, 0); } }
+@keyframes leave { to { opacity: 0; transform: translate3d(0, -10px, 0); } }
+@keyframes leave-back { to { opacity: 0; transform: translate3d(0, 10px, 0); } }
+
+h1 { font-size: 36px; line-height: 1.08; font-weight: 500; letter-spacing: -0.025em; margin: 0 0 12px; }
+h1.big { font-size: clamp(48px, 6.4vw, 76px); line-height: 1; font-weight: 400; letter-spacing: -0.035em; margin-bottom: 22px; }
+.lead { margin: 0 0 26px; color: var(--dim); font-size: 16px; line-height: 1.45; max-width: 30em; }
+.note { font-size: 12.5px; line-height: 1.45; }
+.step > .note, .outcome > .note { margin-top: 14px; max-width: 34em; }
+
+/* A step's buttons, at the bottom: the way on is the wide one. The space
+   under them is theirs, so it comes along when a short window scrolls. */
+.actions { flex: none; display: flex; align-items: center; gap: 10px; margin-top: auto; padding: 24px 0 var(--foot); }
+.step[data-step="hello"] .actions { margin-top: 8px; padding-top: 0; }
+button { height: 44px; padding: 0 22px; border-radius: 13px; font-size: 14.5px; cursor: default; transition: background 0.15s, color 0.15s, opacity 0.15s, transform 0.15s var(--ease); }
+button:active:not(:disabled) { transform: scale(0.98); }
+.actions button { background: var(--card); border: 1px solid var(--stroke); color: var(--text); order: -1; }
+.actions button:hover { background: var(--hover); }
+.actions button.primary { flex: 1; order: 0; border-color: transparent; background: var(--accent); color: var(--on-accent); font-weight: 550; }
+.actions button.primary:disabled { opacity: 0.35; }
+.step[data-step="hello"] .actions button.primary { flex: none; padding: 0 26px; }
+/* A question with two answers that weigh the same, as usage counts is: both
+   as wide, neither filled, and in the order they are written. */
+.actions.even button { flex: 1; order: 0; }
+button.quiet { height: 32px; padding: 0 12px; border-radius: 8px; background: var(--hover); color: var(--text); font-size: 13px; }
+button.quiet:disabled { background: none; }
+button:focus-visible { outline: 2px solid var(--stroke); outline-offset: 2px; }
+button.primary:focus-visible { outline-color: var(--dim); }
+
+.list { margin: 0; padding: 0 16px; list-style: none; border: 1px solid var(--stroke); border-radius: 14px; background: var(--card); }
+.item { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 0; }
+.item + .item { border-top: 1px solid var(--stroke); }
+.item > div { flex: 1; min-width: 0; }
+.item .title { font-weight: 500; }
+.item .note { margin: 2px 0 0; }
+.switch { flex: none; margin: 0; }
+
+/* The browsers found, each a card with its own icon, two to a row: three
+   of them and Other, whose list opens beside the cards, over the planet. */
+.picker { position: relative; }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.menu {
+  position: absolute; left: calc(100% + 14px); top: 0; z-index: 2;
+  /* As tall as its list, down to a little above the window's foot. */
+  width: 232px; max-height: min(420px, calc(100vh - 300px)); padding: 6px;
+  overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--stroke) transparent;
+  border: 1px solid var(--stroke); border-radius: 18px;
+  background: color-mix(in srgb, var(--page) 86%, var(--text));
+  box-shadow: 0 18px 50px #00000059;
+  animation: unfold 220ms var(--ease) both;
+}
+@keyframes unfold { from { opacity: 0; transform: translate3d(-8px, 0, 0) scale(0.98); } }
+.menu .row {
+  display: flex; align-items: center; justify-content: flex-start; gap: 12px;
+  width: 100%; height: 44px; padding: 0 10px; border-radius: 12px;
+  background: none; color: var(--text); font-size: 14.5px; text-align: left;
+}
+.menu .row + .row { border-top: 0; }
+.menu .row:hover, .menu .row[aria-pressed="true"] { background: var(--hover); }
+.menu .row img, .menu .row .initial { flex: none; width: 26px; height: 26px; border-radius: 7px; font-size: 13px; }
+.menu .row .initial { display: grid; place-items: center; background: var(--hover); }
+.tile {
+  display: flex; align-items: center; gap: 14px;
+  height: 80px; padding: 0 20px 0 18px; border-radius: 22px;
+  background: none; border: 1px solid var(--stroke); color: var(--text); text-align: left;
+  transition: background 0.2s, border-color 0.2s, transform 0.2s var(--ease);
+}
+.tile:hover { background: var(--card); }
+.tile img, .tile .initial { flex: none; width: 46px; height: 46px; }
+.tile .initial { display: grid; place-items: center; border-radius: 13px; background: var(--hover); font-size: 22px; font-weight: 500; }
+.tile .words { flex: 1; min-width: 0; }
+.tile .name { display: block; font-size: 15.5px; font-weight: 500; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .sub { display: block; margin-top: 2px; font-size: 12.5px; color: var(--dim); }
+/* The round mark of the one picked. */
+.tile::after {
+  content: ""; flex: none; width: 22px; height: 22px; border-radius: 50%;
+  border: 1.5px solid var(--dim); opacity: 0.55;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+.tile[aria-pressed="true"] { border-color: var(--text); background: var(--card); }
+.tile[aria-pressed="true"]::after {
+  opacity: 1; border-color: var(--accent);
+  background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23808080' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.2 8.4 2.5 2.5 5.1-5.6'/%3E%3C/svg%3E") center / 15px no-repeat;
+}
+.tile:disabled { opacity: 0.6; }
+/* The card the rest are behind: a few of their icons, overlapping, and an
+   arrow to where its list opens. */
+.tile.other::after {
+  width: 22px; height: 22px; border: 0; border-radius: 0; opacity: 0.6;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23909090' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3.5 10.5 8 6 12.5'/%3E%3C/svg%3E") center / 16px no-repeat;
+  transition: transform 0.25s var(--ease), opacity 0.15s;
+}
+.tile.other[aria-expanded="true"] { background: var(--card); }
+.tile.other[aria-expanded="true"]::after { opacity: 1; transform: translate3d(3px, 0, 0); }
+.tile.other .stack { flex: none; display: flex; align-items: center; height: 46px; }
+.tile.other .stack > * { width: 30px; height: 30px; border-radius: 8px; font-size: 14px; }
+.tile.other .stack > * + * { margin-left: -10px; }
+
+.facts { margin: 0; padding-left: 18px; color: var(--dim); font-size: 13.5px; line-height: 1.5; }
+.facts li + li { margin-top: 5px; }
+.address { color: var(--text); user-select: text; }
+.tips .item { font-size: 14px; }
+kbd { flex: none; font: 12px -apple-system, BlinkMacSystemFont, sans-serif; color: var(--dim); background: var(--hover); border-radius: 6px; padding: 3px 7px; }
+.status { margin: 14px 2px 0; font-size: 13px; color: var(--dim); }
+.warnings { margin: 8px 0 0; padding-left: 18px; color: var(--dim); font-size: 12px; }
+.warnings li { overflow-wrap: anywhere; }
+/* How an import went. It can be long, a line for each thing left behind, so
+   it has the room that is left and scrolls in it: the buttons under it stay
+   in the window. It keeps a few lines' height, and past that the window
+   scrolls instead. */
+.outcome {
+  flex: 1 1 0; min-height: 0; overflow: hidden auto;
+  scrollbar-width: thin; scrollbar-color: var(--stroke) transparent;
+}
+.outcome:has(> :not([hidden])) { min-height: 76px; }
+/* A gap that stays above it, so lines scrolled away do not touch what is
+   over them. */
+.outcome { margin-top: 10px; }
+.outcome > .status { margin-top: 4px; }
+/* Its lines come up as they are said. */
+.outcome > * { animation: rise 560ms var(--ease) both; }
+/* While there is more of it below, its last lines fade out. */
+.outcome::after {
+  content: ""; display: block; position: sticky; bottom: 0;
+  height: 28px; margin-top: -28px; pointer-events: none; opacity: 0;
+  background: linear-gradient(transparent, var(--page));
+  animation: more linear both; animation-timeline: scroll();
+}
+@keyframes more { from, 85% { opacity: 1; } to { opacity: 0; } }
+
+/* Where you are, as a bar that fills, and the way back under it. */
+.rail { flex: none; height: 66px; animation: rise 700ms 200ms var(--ease) both; }
+.bar { width: 100%; height: 4px; border-radius: 2px; background: var(--stroke); overflow: hidden; }
+.bar i { display: block; width: var(--p, 0%); height: 100%; border-radius: 2px; background: var(--text); transition: width 800ms var(--ease); }
+.back { display: flex; align-items: center; gap: 4px; height: 28px; margin: 12px 0 0 -8px; padding: 0 10px 0 6px; border-radius: 8px; font-size: 13px; }
+
+/* Finished: it all lets go before the browser comes in around it. */
+body.leaving main, body.leaving .rail { opacity: 0; transform: translate3d(0, -8px, 0); transition: opacity 320ms ease-in, transform 320ms ease-in; }
+body.leaving .sky { opacity: 0; animation: none; transition: opacity 520ms ease-in; }
+body.leaving #planet { --s: 1.12; }
+
+@media (max-width: 860px) {
+  .sky { -webkit-mask-image: none; mask-image: none; }
+  #planet { --x: 44vw; opacity: calc(var(--sky) * 0.4); }
+  /* The planet is behind the words here, and the fade would paint over it. */
+  .outcome::after { display: none; }
+}
+@media (max-height: 640px) {
+  :root { --foot: 28px; }
+  main { padding-top: 48px; }
+  h1.big { font-size: 48px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .step.on > *, .outcome > *, .step.out, .rail, .sky { animation-duration: 1ms; animation-delay: 0ms; }
+  #planet, body.leaving main, body.leaving .rail, body.leaving .sky { transition-duration: 1ms; }
+}

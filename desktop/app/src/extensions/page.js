@@ -1,0 +1,45 @@
+// What the browser's own pages share. A page shows what the browser sends it and says
+// what was pressed: core.js carries both ways. Nearly everything shown started
+// out on some website, so it goes in as text, through `node`, never as markup.
+const orbit = (() => {
+  const page = document.documentElement.dataset.page;
+  const channel = new BroadcastChannel('orbit-pages');
+  // How long a dangerous button waits for the second press.
+  const CONFIRM_WINDOW = 3000;
+
+  const node = (tag, className, text) => {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  };
+
+  return {
+    node,
+    send: (action, details) => channel.postMessage({ ...details, page, action }),
+    listen: (listener) => channel.addEventListener('message', ({ data }) => {
+      if (data.to === page) listener(data);
+    }),
+    // Runs `action` on a second press, soon after a first that only asks.
+    confirmed(button, question, action) {
+      const label = button.textContent;
+      let timer;
+      button.onclick = () => {
+        if (button.classList.contains('armed')) {
+          clearTimeout(timer);
+          button.classList.remove('armed');
+          button.textContent = label;
+          action();
+          return;
+        }
+        button.classList.add('armed');
+        button.textContent = question;
+        timer = setTimeout(() => {
+          button.classList.remove('armed');
+          button.textContent = label;
+        }, CONFIRM_WINDOW);
+      };
+    },
+    isWeb: (url) => /^https?:\/\//i.test(url),
+  };
+})();

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+# A separate workspace (Zed's); only its gpui crates are used, as path deps.
+exclude = ["vendor"]
+members = [
+    "crates/gpui-cef",
+    "crates/orbit-agent",
+    "crates/ztracing-stub",
+    "crates/ztracing-stub/macro",
+    "app",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.10"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+# runtime_shaders: hand the shader source to Metal at runtime instead of
+# compiling it with `xcrun metal` at build time, which removes the need for a
+# full Xcode.app install.
+# gpui comes from a local copy of Zed at a pinned revision, patched so its
+# surface element can draw BGRA frames (CEF's zero-copy IOSurfaces) with
+# rounded corners, and with its GPL-3.0 `ztracing` swapped for our no-op
+# `crates/ztracing-stub`. `scripts/vendor-gpui.sh` recreates it from
+# `patches/gpui-bgra-surfaces.patch`, `patches/gpui-ztracing-stub.patch` and
+# `patches/gpui-bare-popups.patch` (pop-ups with no title bar at all).
+gpui = { path = "vendor/zed/crates/gpui" }
+gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit"] }
+cef = "158"
+log = "0.4"
+parking_lot = "0.12"
+
+# The bundler (cef build_util) always builds the dev profile, and unoptimized
+# gpui and pixel copying make the UI visibly laggy. Optimize all dependencies
+# fully and our own crates lightly; our code still compiles quickly.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# What a release is built with. The heavy lifting happens inside CEF's own
+# binaries, so full LTO would mostly buy longer builds. Thin LTO keeps gpui's
+# rendering fast, and unwinding stays on so a panic on a background thread
+# does not take every tab down. Line tables go into a .dSYM next to the
+# binary, which is what makes a crash report readable.
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+strip = "debuginfo"

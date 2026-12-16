@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en" data-page="settings">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0 -8'/%3E%3Cpath d='M12 3v3m0 12v3m-9 -9h3m12 0h3m-3.6 -6.4l-2.1 2.1m-6.6 6.6l-2.1 2.1m0 -10.8l2.1 2.1m6.6 6.6l2.1 2.1'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="page.css">
+<link rel="stylesheet" href="settings.css">
+<script src="page.js" defer></script>
+<script src="settings.js" defer></script>
+</head>
+<body>
+<nav class="tabs" role="tablist" aria-label="Settings">
+  <button role="tab" id="tab-general" data-tab="general" aria-controls="pane-general" aria-selected="true">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></svg>
+    <span>General</span>
+  </button>
+  <button role="tab" id="tab-search" data-tab="search" aria-controls="pane-search" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></svg>
+    <span>Search</span>
+  </button>
+  <button role="tab" id="tab-tabs" data-tab="tabs" aria-controls="pane-tabs" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"/><path d="M4 9h16"/><path d="M9 4v5"/></svg>
+    <span>Tabs</span>
+  </button>
+  <button role="tab" id="tab-links" data-tab="links" aria-controls="pane-links" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6 -6"/><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/></svg>
+    <span>Links</span>
+  </button>
+  <button role="tab" id="tab-privacy" data-tab="privacy" aria-controls="pane-privacy" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/></svg>
+    <span>Privacy</span>
+  </button>
+  <button role="tab" id="tab-agents" data-tab="agents" aria-controls="pane-agents" aria-selected="false" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2z"/><path d="M12 4v4"/><path d="M9.5 12.5v1"/><path d="M14.5 12.5v1"/><path d="M10 16h4"/></svg>
+    <span>Agents</span>
+  </button>
+  <button role="tab" id="tab-data" data-tab="data" aria-controls="pane-data" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/></svg>
+    <span>Data</span>
+  </button>
+  <button role="tab" id="tab-experimental" data-tab="experimental" aria-controls="pane-experimental" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 9h4"/><path d="M10 3v6l-4 11a.7 .7 0 0 0 .5 1h11a.7 .7 0 0 0 .5 -1l-4 -11v-6"/></svg>
+    <span>Experimental</span>
+  </button>
+</nav>
+<div class="panes">
+<main>
+  <p id="error" class="error" role="alert" hidden></p>
+
+  <section class="pane" id="pane-general" role="tabpanel" aria-labelledby="tab-general">
+  <section class="card">
+    <div class="row">
+      <div>
+        Default browser
+        <p class="note" id="default-note"></p>
+      </div>
+      <button id="default-browser">Make Default</button>
+    </div>
+    <div class="row">
+      <div>
+        Open {{short_name}} when you log in
+        <p class="note">You can also change this in System Settings, under Login Items.</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="open-at-login" aria-label="Open {{short_name}} when you log in"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Downloads folder
+        <p class="note"><span id="downloads-dir"></span>. Takes effect after a restart.</p>
+      </div>
+      <button id="downloads-pick">Change</button>
+    </div>
+    <div class="row" id="passwords-row" hidden>
+      <div>
+        Passwords
+        <p class="note">The sign-ins you chose to save, to look at, change, delete or import. Each profile keeps its own: this opens the list of the Space in front.</p>
+      </div>
+      <button id="passwords">Open</button>
+    </div>
+    <div class="row">
+      <div>
+        <label for="languages">Languages</label>
+        <p class="note">For websites and spell check, in order, like en-US, sv-SE. Takes effect after a restart.</p>
+      </div>
+      <input type="text" id="languages" placeholder="en-US, sv-SE" size="18">
+    </div>
+    <div class="row">
+      <div>
+        Translating pages
+        <p class="note">{{short_name}} has no translator of its own. Immersive Translate does whole pages. Google Translate's extension only does selected text.</p>
+      </div>
+      <a href="https://chromewebstore.google.com/detail/bpoadfkcbjbfhfodiogcnhhhpibjhbnh">Get Immersive Translate</a>
+    </div>
+  </section>
+
+  <h2 class="group" id="app-icon-title">App icon</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        <div class="icons" id="app-icons" role="radiogroup" aria-labelledby="app-icon-title"></div>
+        <p class="note">On the Dock while {{short_name}} is open. Finder, and the Dock once you quit, show the first one.</p>
+      </div>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-search" role="tabpanel" aria-labelledby="tab-search" hidden>
+  <section class="card">
+    <div class="row">
+      <div><label for="engine">Search engine</label></div>
+      <select id="engine"></select>
+    </div>
+    <div class="row" id="custom-row">
+      <div>
+        <label for="custom-template">Custom engine</label>
+        <p class="note">Its address, with %s where the search goes.</p>
+      </div>
+      <input type="text" id="custom-name" placeholder="Name" aria-label="Custom engine name" size="10">
+      <input type="text" id="custom-template" placeholder="https://example.com/?q=%s" size="24">
+      <button id="custom-save">Save</button>
+    </div>
+    <div class="row">
+      <div>
+        Search suggestions
+        <p class="note">Sends what you type in the command bar to your search engine. Addresses and keyword searches are never sent.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="suggestions" aria-label="Search suggestions"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Keyword searches
+        <p class="note">Type the keyword, a space, then what to look for: "gh rust" searches GitHub.</p>
+        <div id="keywords"></div>
+      </div>
+    </div>
+    <div class="row">
+      <input type="text" id="keyword-word" placeholder="gh" aria-label="Keyword" size="5">
+      <input type="text" id="keyword-name" placeholder="GitHub" aria-label="Keyword search name" size="10">
+      <input type="text" id="keyword-template" placeholder="https://github.com/search?q=%s" aria-label="Keyword search address" size="24">
+      <button id="keyword-add">Add</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-tabs" role="tabpanel" aria-labelledby="tab-tabs" hidden>
+  <section class="card">
+    <div class="row">
+      <div><label for="today-archive">Archive Today tabs after</label></div>
+      <select id="today-archive" data-choice="today_archive_hours"></select>
+    </div>
+    <div class="row">
+      <div><label for="tab-sleep">Put idle tabs to sleep after</label></div>
+      <select id="tab-sleep" data-choice="tab_sleep_minutes"></select>
+    </div>
+    <div class="row">
+      <div>
+        Picture in Picture
+        <p class="note">A video you are watching floats above your other windows when you leave its tab, and goes back in when you return.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="float_videos" aria-label="Picture in Picture when leaving a tab"><span></span></label>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-links" role="tabpanel" aria-labelledby="tab-links" hidden>
+  <section class="card">
+    <div class="row">
+      <div>
+        Spaces for sites
+        <p class="note">A link from Mail, Slack or anywhere else opens in the space you are in. A site listed here opens in its own space instead: github.com takes all of GitHub, github.com/acme only what is under it.</p>
+        <div id="routes"></div>
+      </div>
+    </div>
+    <div class="row">
+      <input type="text" id="route-site" placeholder="github.com/acme" aria-label="Site" size="24">
+      <select id="route-space" aria-label="Space"></select>
+      <button id="route-add">Add</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
+  <section class="card">
+    <div class="row"><div><p class="note">The two switches below only reach the Main profile. A Space with its own profile keeps its own cookie rules and sends no Do Not Track.</p></div></div>
+    <div class="row">
+      <div>
+        Block third-party cookies
+        <p class="note">Some sign-ins and embedded services stop working with this on.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="block_third_party_cookies" aria-label="Block third-party cookies"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Send Do Not Track
+        <p class="note">Asks websites not to track you. They are free to ignore it.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="do_not_track" aria-label="Send Do Not Track"><span></span></label>
+    </div>
+    <div class="row" id="usage-row" hidden>
+      <div>
+        Send anonymous usage counts
+        <p class="note">Once when installed and at most once a day: only {{short_name}}'s and macOS's versions and the kind of processor. No ID, no IP address kept, nothing about the sites you visit. Crash reports are always asked about separately. <a href="{{website_url}}/privacy">Exactly what's sent</a></p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="usage_counts" aria-label="Send anonymous usage counts"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Phishing and malware
+        <p class="note">{{short_name}} does not check pages against Google Safe Browsing: that needs an API key it does not have, so nothing warns you about a dangerous site. uBlock Origin Lite blocks many known bad sites. A filtering DNS such as Quad9, set in System Settings, helps too.</p>
+      </div>
+      <a href="https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh">Get uBlock Origin Lite</a>
+    </div>
+  </section>
+
+  <section id="sites-section" hidden>
+    <h2 class="group">Site permissions</h2>
+    <div class="card" id="sites"></div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
+  <section class="card">
+    <div class="row"><div><p class="note">An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent opens a window of its own in {{short_name}} and browses in it. You see what it does there, and can take the window over at any time. To stop agents altogether, turn them off under Experimental.</p></div></div>
+    <div class="row" id="agent-setup">
+      <div>
+        <label for="agent-kind">Connect an agent</label>
+        <p class="note" id="agent-how"></p>
+      </div>
+      <select id="agent-kind" aria-label="In which form">
+        <option value="config">MCP config</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+      </select>
+      <button id="agent-copy">Copy</button>
+      <code class="command" id="agent-command"></code>
+    </div>
+  </section>
+
+  <h2 class="group" id="agent-spaces-title">Spaces agents can use</h2>
+  <section class="card">
+    <div class="row"><div><p class="note">An agent starts in a space of its own, signed in nowhere. In a space of yours it is signed in as you are there, on every site. Ask first puts the question in the agent's window each time one wants in.</p></div></div>
+    <div id="agent-spaces"></div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-data" role="tabpanel" aria-labelledby="tab-data" hidden>
+  <h2 class="group">Clear browsing data</h2>
+  <section class="card">
+    <div class="row">
+      <div><label for="clear-range">From</label></div>
+      <select id="clear-range">
+        <option value="1">The last hour</option>
+        <option value="24">The last day</option>
+        <option value="168">The last week</option>
+        <option value="672">The last four weeks</option>
+        <option value="0">All time</option>
+      </select>
+    </div>
+    <div class="row"><div>History<p class="note">Also what came from Arc, and the Downloads list. Downloads from before this launch only go with All time.</p></div><label class="switch"><input type="checkbox" data-clear="history" aria-label="Clear history" checked><span></span></label></div>
+    <div class="row"><div>Cookies</div><label class="switch"><input type="checkbox" data-clear="cookies" aria-label="Clear cookies"><span></span></label></div>
+    <div class="row"><div>Site data<p class="note">Local storage, databases and service workers.</p></div><label class="switch"><input type="checkbox" data-clear="site" aria-label="Clear site data"><span></span></label></div>
+    <div class="row"><div>Cache</div><label class="switch"><input type="checkbox" data-clear="cache" aria-label="Clear cache" checked><span></span></label></div>
+    <div class="row">
+      <div><p class="note" id="clear-note">Clearing cookies signs you out of websites. This clears the Main profile only: Spaces with their own profile keep their data.</p></div>
+      <button id="clear">Clear Data</button>
+    </div>
+  </section>
+
+  <h2 class="group">Move to another Mac</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        Spaces, pins and settings
+        <p class="note">As a file. Importing adds to what is here. Passwords, cookies and history do not come along.</p>
+      </div>
+      <button id="import">Import</button>
+      <button id="export">Export</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-experimental" role="tabpanel" aria-labelledby="tab-experimental" hidden>
+  <section class="card">
+    <div class="row"><div><p class="note">These work, but may change or break. Tell us what you find.</p></div></div>
+    <div class="row">
+      <div>
+        Let agents use {{short_name}}
+        <p class="note">AI tools you run on this Mac, such as Claude Code, can browse in a window of their own. Set them up under Agents once this is on.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="agents" aria-label="Let agents use {{short_name}}"><span></span></label>
+    </div>
+  </section>
+  </section>
+</main>
+</div>
+</body>
+</html>

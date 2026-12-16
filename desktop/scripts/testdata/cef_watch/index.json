@@ -1,0 +1,137 @@
+{
+ "macosarm64": {
+  "versions": [
+   {
+    "cef_version": "158.0.3+g8c29be2+chromium-158.0.8127.18",
+    "channel": "stable",
+    "chromium_version": "158.0.8127.18",
+    "files": [
+     {
+      "last_modified": "2026-11-20T05:17:11.257000Z",
+      "name": "cef_binary_158.0.3+g8c29be2+chromium-158.0.8127.18_macosarm64.tar.bz2",
+      "sha1": "84a00358fdc20a8628716769bd7c8f68331e5b5d",
+      "size": 316053773,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "289b33a8be8a12a3"
+   },
+   {
+    "cef_version": "156.0.31+ge603d97+chromium-156.0.8078.100",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.100",
+    "files": [
+     {
+      "last_modified": "2026-11-18T05:27:19.229000Z",
+      "name": "cef_binary_156.0.31+ge603d97+chromium-156.0.8078.100_macosarm64.tar.bz2",
+      "sha1": "3e6b33a30672188f09539383715a1df76b742571",
+      "size": 312244444,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "3b66cadf26145637"
+   },
+   {
+    "cef_version": "156.0.30+g6028375+chromium-156.0.8078.96",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.96",
+    "files": [
+     {
+      "last_modified": "2026-11-13T05:30:50.669000Z",
+      "name": "cef_binary_156.0.30+g6028375+chromium-156.0.8078.96_macosarm64.tar.bz2",
+      "sha1": "269bb579ada39eefab3c13baf82b3fd46dd42581",
+      "size": 312211060,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "3b66cadf26145637"
+   },
+   {
+    "cef_version": "158.0.3+g8c29be2+chromium-158.0.8127.18",
+    "channel": "beta",
+    "chromium_version": "158.0.8127.18",
+    "files": [
+     {
+      "last_modified": "2026-11-13T05:29:42.356000Z",
+      "name": "cef_binary_158.0.3+g8c29be2+chromium-158.0.8127.18_macosarm64_beta.tar.bz2",
+      "sha1": "27a1ad25e2c9e325405997e47cc84607d4002707",
+      "size": 316057057,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "289b33a8be8a12a3"
+   },
+   {
+    "cef_version": "158.0.1+g6ee3fb9+chromium-158.0.8127.18",
+    "channel": "beta",
+    "chromium_version": "158.0.8127.18",
+    "files": [
+     {
+      "last_modified": "2026-11-11T05:40:21.132000Z",
+      "name": "cef_binary_158.0.1+g6ee3fb9+chromium-158.0.8127.18_macosarm64_beta.tar.bz2",
+      "sha1": "44c8a2e55712bcfbd8be01e04162321e1df924ad",
+      "size": 316058298,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "289b33a8be8a12a3"
+   },
+   {
+    "cef_version": "156.0.15+gcf671c0+chromium-156.0.8078.80",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.80",
+    "files": [
+     {
+      "last_modified": "2026-10-31T05:44:31.153000Z",
+      "name": "cef_binary_156.0.15+gcf671c0+chromium-156.0.8078.80_macosarm64.tar.bz2",
+      "sha1": "77fc8778dfd008c6c85c1668b38462597804dc89",
+      "size": 312261239,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "3b66cadf26145637"
+   },
+   {
+    "cef_version": "156.0.14+g4fa4ab5+chromium-156.0.8078.48",
+    "channel": "stable",
+    "chromium_version": "156.0.8078.48",
+    "files": [
+     {
+      "last_modified": "2026-10-24T04:22:48.037000Z",
+      "name": "cef_binary_156.0.14+g4fa4ab5+chromium-156.0.8078.48_macosarm64.tar.bz2",
+      "sha1": "dd97a0bf9f25686b135858ea809780dfb9b57006",
+      "size": 312251761,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "3b66cadf26145637"
+   }
+  ]
+ },
+ "macosx64": {
+  "versions": [
+   {
+    "cef_version": "999.0.1+gdeadbee+chromium-999.0.1.1",
+    "channel": "stable",
+    "chromium_version": "999.0.1.1",
+    "files": [],
+    "sandbox_compat": "289b33a8be8a12a3"
+   },
+   {
+    "cef_version": "158.0.3+g8c29be2+chromium-158.0.8127.18",
+    "channel": "stable",
+    "chromium_version": "158.0.8127.18",
+    "files": [
+     {
+      "last_modified": "2026-11-20T07:32:56.659000Z",
+      "name": "cef_binary_158.0.3+g8c29be2+chromium-158.0.8127.18_macosx64.tar.bz2",
+      "sha1": "ffab54918f2ec04326f267b665bb4f5cc2733d92",
+      "size": 358870177,
+      "type": "standard"
+     }
+    ],
+    "sandbox_compat": "289b33a8be8a12a3"
+   }
+  ]
+ }
+}

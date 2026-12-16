@@ -1,0 +1,70 @@
+{
+  "measured": "2026-11-25 14:45",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Safari": {
+      "version": "26.6.2",
+      "profile": "the owner's own",
+      "ten_sites_in": "the profile's own window",
+      "launch_seconds": [
+        0.851,
+        0.913,
+        0.836,
+        0.852,
+        0.791,
+        0.82,
+        0.789
+      ],
+      "launch_median": 0.836,
+      "runs": [
+        {
+          "at_rest_mb": 285.2,
+          "at_rest_processes": 17,
+          "before_sites_mb": 285.5,
+          "with_sites_mb": 1440.1,
+          "with_sites_processes": 27,
+          "ten_sites_add_mb": 1154.6
+        },
+        {
+          "at_rest_mb": 285.0,
+          "at_rest_processes": 17,
+          "before_sites_mb": 285.0,
+          "with_sites_mb": 1317.7,
+          "with_sites_processes": 25,
+          "ten_sites_add_mb": 1032.7
+        },
+        {
+          "at_rest_mb": 241.8,
+          "at_rest_processes": 16,
+          "before_sites_mb": 241.8,
+          "with_sites_mb": 1345.3,
+          "with_sites_processes": 25,
+          "ten_sites_add_mb": 1103.5
+        }
+      ],
+      "at_rest_median_mb": 285,
+      "ten_sites_add_median_mb": 1104
+    }
+  }
+}

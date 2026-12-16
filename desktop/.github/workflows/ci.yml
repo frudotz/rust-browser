@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt
+      # Cargo reads every path dependency's manifest, and vendor/ is not in git.
+      - run: bash scripts/vendor-gpui.sh
+      # Not --all: that takes in the vendored Zed, which is not ours to format.
+      - run: cargo fmt --check
+
+  smoke-script:
+    name: Smoke test script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Its WebSocket client, test site and reporting. The real run needs the
+      # app, and happens in the macOS job.
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+  macos:
+    name: macOS (CEF backend)
+    runs-on: macos-latest
+    env:
+      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
+      CEF_PATH: ${{ github.workspace }}/.cef
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: brew install ninja
+
+      # gpui comes from a patched copy of Zed that is not in git.
+      - name: Vendor gpui
+        run: bash scripts/vendor-gpui.sh
+
+      # The download and the libcef_dll_wrapper build dominate the job, so keep
+      # the extracted distribution around between runs.
+      - name: Cache the CEF distribution
+        uses: actions/cache@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-158.0.6
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+      - name: Check rustdoc links
+        run: cargo doc -p gpui-cef --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # CEF locates its framework and helper processes through the bundle layout,
+      # so a bundle that fails to assemble means the demo cannot start at all.
+      - name: Build the .app bundle
+        run: cargo run -p xtask
+
+      # The first place the app actually runs. On failure the step log ends
+      # with a table of what failed and the app's log, and the same goes into
+      # the job summary and the smoke-test artifact, with CEF's log and any
+      # crash report.
+      - name: Smoke test the bundle
+        run: python3 scripts/smoke_test.py --bundle target/bundle/orbit-browser.app --out smoke/dev
+
+      # Slow, thin LTO over all of gpui, so only once a change has landed. It
+      # is run as well as built because its layout differs from the dev bundle:
+      # a sealed signature and the versioned framework.
+      - name: Build the release bundle
+        if: github.event_name == 'push'
+        run: cargo run -p xtask -- release
+
+      - name: Smoke test the release bundle
+        if: github.event_name == 'push'
+        run: python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app" --out smoke/release
+
+      - name: Upload the smoke test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test
+          path: smoke
+          if-no-files-found: warn

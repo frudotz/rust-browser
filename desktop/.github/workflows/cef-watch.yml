@@ -1,0 +1,32 @@
+name: CEF watch
+
+# Opens or updates an issue labelled cef-update when Chrome, CEF or the cef
+# crate has shipped something newer than the pinned CEF. Chrome's releases are
+# its security fixes, and they only reach the browser through a CEF bump.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+# Only what it needs: reading the repo to find the pins, and the issue.
+# contents: read is what actions/checkout needs while the repo is private.
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: cef-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/cef_watch.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

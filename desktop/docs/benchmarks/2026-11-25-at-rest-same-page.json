@@ -1,0 +1,99 @@
+{
+  "measured": "2026-11-25 14:35",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Orbit": {
+      "version": "0.1.1",
+      "one_tab": [
+        {
+          "mb": 464.0,
+          "processes": 7
+        },
+        {
+          "mb": 464.0,
+          "processes": 7
+        },
+        {
+          "mb": 464.0,
+          "processes": 7
+        }
+      ],
+      "one_tab_median_mb": 464
+    },
+    "Chrome": {
+      "version": "158.0.8127.38",
+      "one_tab": [
+        {
+          "mb": 500.8,
+          "processes": 13
+        },
+        {
+          "mb": 471.8,
+          "processes": 13
+        },
+        {
+          "mb": 479.8,
+          "processes": 13
+        }
+      ],
+      "one_tab_median_mb": 480
+    },
+    "Brave": {
+      "version": "158.1.100.59",
+      "one_tab": [
+        {
+          "mb": 222.0,
+          "processes": 6
+        },
+        {
+          "mb": 226.0,
+          "processes": 6
+        },
+        {
+          "mb": 222.0,
+          "processes": 6
+        }
+      ],
+      "one_tab_median_mb": 222
+    },
+    "Zen": {
+      "version": "1.23.4b",
+      "one_tab": [
+        {
+          "mb": 837.0,
+          "processes": 12
+        },
+        {
+          "mb": 858.0,
+          "processes": 12
+        },
+        {
+          "mb": 1015.0,
+          "processes": 12
+        }
+      ],
+      "one_tab_median_mb": 858
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "measured": "2026-11-25 12:01",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Orbit": {
+      "version": "0.1.1",
+      "launch_seconds": [
+        0.548,
+        0.407,
+        0.439,
+        0.401,
+        0.393,
+        0.394,
+        0.361,
+        0.417,
+        0.353,
+        0.391,
+        0.405
+      ],
+      "launch_median": 0.401,
+      "one_tab": [
+        {
+          "mb": 455.0,
+          "processes": 7
+        }
+      ],
+      "one_tab_median_mb": 455
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "measured": "2026-11-25 15:45",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Helium": {
+      "version": "0.22.4.1",
+      "launch_seconds": [
+        0.474,
+        0.489,
+        0.417,
+        0.462,
+        0.409,
+        0.797,
+        0.493
+      ],
+      "launch_median": 0.474,
+      "one_tab": [
+        {
+          "mb": 399.7,
+          "processes": 7
+        },
+        {
+          "mb": 387.7,
+          "processes": 7
+        },
+        {
+          "mb": 376.0,
+          "processes": 7
+        }
+      ],
+      "one_tab_median_mb": 388,
+      "ten_tabs": [
+        {
+          "mb": 2176.6,
+          "processes": 18
+        },
+        {
+          "mb": 2239.9,
+          "processes": 18
+        },
+        {
+          "mb": 2329.6,
+          "processes": 18
+        }
+      ],
+      "ten_tabs_median_mb": 2240
+    }
+  }
+}

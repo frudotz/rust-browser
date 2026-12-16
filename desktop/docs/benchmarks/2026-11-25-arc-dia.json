@@ -1,0 +1,115 @@
+{
+  "measured": "2026-11-25 09:10",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Arc": {
+      "version": "1.174.3",
+      "profile": "the owner's own",
+      "ten_sites_in": "a private window",
+      "launch_seconds": [
+        2.525,
+        2.552,
+        2.648,
+        2.554,
+        2.547,
+        2.561,
+        2.569
+      ],
+      "launch_median": 2.554,
+      "runs": [
+        {
+          "at_rest_mb": 933.0,
+          "at_rest_processes": 9,
+          "before_sites_mb": 800.0,
+          "with_sites_mb": 2987.7,
+          "with_sites_processes": 23,
+          "ten_sites_add_mb": 2187.7
+        },
+        {
+          "at_rest_mb": 931.0,
+          "at_rest_processes": 9,
+          "before_sites_mb": 804.0,
+          "with_sites_mb": 2758.6,
+          "with_sites_processes": 21,
+          "ten_sites_add_mb": 1954.6
+        },
+        {
+          "at_rest_mb": 1019.0,
+          "at_rest_processes": 9,
+          "before_sites_mb": 838.0,
+          "with_sites_mb": 3241.7,
+          "with_sites_processes": 23,
+          "ten_sites_add_mb": 2403.7
+        }
+      ],
+      "at_rest_median_mb": 933,
+      "ten_sites_add_median_mb": 2188
+    },
+    "Dia": {
+      "version": "1.58.2",
+      "profile": "the owner's own",
+      "ten_sites_in": "the profile's own window",
+      "runs": [
+        {
+          "at_rest_mb": 746.7,
+          "at_rest_processes": 12,
+          "before_sites_mb": 745.7,
+          "with_sites_mb": 2727.3,
+          "with_sites_processes": 22,
+          "ten_sites_add_mb": 1981.7
+        },
+        {
+          "at_rest_mb": 478.3,
+          "at_rest_processes": 9,
+          "before_sites_mb": 478.3,
+          "with_sites_mb": 2560.0,
+          "with_sites_processes": 20,
+          "ten_sites_add_mb": 2081.6
+        },
+        {
+          "at_rest_mb": 281.2,
+          "at_rest_processes": 9,
+          "before_sites_mb": 280.2,
+          "with_sites_mb": 2514.0,
+          "with_sites_processes": 20,
+          "ten_sites_add_mb": 2233.8
+        }
+      ],
+      "at_rest_median_mb": 478,
+      "ten_sites_add_median_mb": 2082,
+      "launch_seconds": [
+        1.178,
+        1.214,
+        1.284,
+        1.209,
+        1.265,
+        1.274,
+        1.261
+      ],
+      "launch_median": 1.261,
+      "note": "Launches are from the first run of this day, whose memory part failed on closing the tabs it had opened; memory is from the second."
+    }
+  },
+  "note": "Arc and Dia, on their owner's own profiles. Orbit and Zen on empty profiles are in 2026-11-24.json."
+}

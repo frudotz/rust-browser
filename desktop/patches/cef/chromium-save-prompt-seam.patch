@@ -1,0 +1,325 @@
+diff --git a/chrome/browser/ui/passwords/manage_passwords_ui_controller.cc b/chrome/browser/ui/passwords/manage_passwords_ui_controller.cc
+index a08356885e..3123ccb224 100644
+--- a/chrome/browser/ui/passwords/manage_passwords_ui_controller.cc
++++ b/chrome/browser/ui/passwords/manage_passwords_ui_controller.cc
+@@ -9,10 +9,11 @@
+ #include <string>
+ #include <utility>
+ 
+ #include "base/auto_reset.h"
+ #include "base/functional/bind.h"
++#include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/no_destructor.h"
+ #include "base/notimplemented.h"
+@@ -102,10 +103,11 @@
+ #include "components/user_education/common/feature_promo/feature_promo_controller.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/l10n/l10n_util.h"
++#include "url/origin.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/browser/password_manager/password_manager_util_win.h"
+ #elif BUILDFLAG(IS_MAC)
+ #include "base/time/time.h"
+@@ -177,10 +179,13 @@ void MaybeShowPasswordManagerShortcutIPH(BrowserWindowInterface* browser) {
+   }
+   BrowserUserEducationInterface::From(browser)->MaybeShowFeaturePromo(
+       feature_engagement::kIPHPasswordManagerShortcutFeature);
+ }
+ 
++ManagePasswordsUIController::EmbedderSavePromptDelegate*
++    g_embedder_save_prompt_delegate = nullptr;
++
+ std::optional<password_manager::BrowserSavePasswordProgressLogger>
+ GetSaveProgressLogger(password_manager::PasswordManagerClient* client) {
+   if (!client) {
+     return std::nullopt;
+   }
+@@ -1275,10 +1280,11 @@ void ManagePasswordsUIController::UpdateBubbleAndIconVisibility() {
+ 
+   BrowserWindowInterface* browser =
+       GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
+           web_contents());
+   if (!browser) {
++    UpdateEmbedderSavePrompt();
+     return;
+   }
+ 
+   tabs::TabInterface* const tab_interface =
+       tabs::TabInterface::MaybeGetFromContents(web_contents());
+@@ -1413,10 +1419,141 @@ void ManagePasswordsUIController::PrimaryPageChanged(content::Page& page) {
+   ClearPopUpFlagForBubble();
+   passwords_data_.OnInactive();
+   UpdateBubbleAndIconVisibility();
+ }
+ 
++void ManagePasswordsUIController::DidFinishNavigation(
++    content::NavigationHandle* navigation_handle) {
++  // The bubble closes when the user turns to something else. The embedder's
++  // prompt has no such moment, and stays through what a sign-in does next:
++  // its redirects, and links followed in the page. Going elsewhere from the
++  // browser's own controls is the user moving on.
++  if (!embedder_prompt_id_ || !navigation_handle->IsInPrimaryMainFrame() ||
++      !navigation_handle->HasCommitted() ||
++      navigation_handle->IsSameDocument() ||
++      navigation_handle->IsRendererInitiated()) {
++    return;
++  }
++  OnNoInteraction();
++  CloseEmbedderSavePrompt("navigation");
++  PrimaryPageChanged(web_contents()->GetPrimaryPage());
++}
++
++// static
++void ManagePasswordsUIController::SetEmbedderSavePromptDelegate(
++    EmbedderSavePromptDelegate* delegate) {
++  g_embedder_save_prompt_delegate = delegate;
++}
++
++void ManagePasswordsUIController::UpdateEmbedderSavePrompt() {
++  const password_manager::ui::State state = GetState();
++  const bool pending =
++      state == password_manager::ui::PENDING_PASSWORD_STATE ||
++      state == password_manager::ui::PENDING_PASSWORD_UPDATE_STATE;
++  if (embedder_prompt_id_ && (!pending || !IsShowingBubble())) {
++    CloseEmbedderSavePrompt(pending ? "replaced" : "no longer pending");
++  }
++  if (!g_embedder_save_prompt_delegate || !pending ||
++      !IsAutomaticallyOpeningBubble()) {
++    return;
++  }
++
++  static int next_prompt_id = 0;
++  embedder_prompt_id_ = ++next_prompt_id;
++  // As for a bubble on screen: IsShowingBubble() is what keeps the pending
++  // form through the navigations a sign-in ends with.
++  bubble_status_ = BubbleStatus::SHOWN;
++
++  const password_manager::PasswordForm& form = GetPendingPassword();
++  EmbedderSavePrompt prompt;
++  prompt.id = embedder_prompt_id_;
++  prompt.origin = url::Origin::Create(form.url).Serialize();
++  prompt.username = base::UTF16ToUTF8(form.username_value);
++  prompt.is_update =
++      state == password_manager::ui::PENDING_PASSWORD_UPDATE_STATE;
++  prompt.is_blocklisted = passwords_data_.form_manager() &&
++                          passwords_data_.form_manager()->IsBlocklisted();
++  LOG(WARNING) << "bark-passwords: prompt offered, id " << prompt.id << ", "
++               << (prompt.is_update ? "update" : "save") << " for "
++               << prompt.origin;
++  if (!g_embedder_save_prompt_delegate->OnSavePrompt(web_contents(), prompt)) {
++    embedder_prompt_id_ = 0;
++    bubble_status_ = BubbleStatus::NOT_SHOWN;
++  }
++}
++
++void ManagePasswordsUIController::CloseEmbedderSavePrompt(const char* reason) {
++  if (!embedder_prompt_id_) {
++    return;
++  }
++  const int prompt_id = std::exchange(embedder_prompt_id_, 0);
++  if (IsShowingBubble()) {
++    bubble_status_ = BubbleStatus::NOT_SHOWN;
++  }
++  LOG(WARNING) << "bark-passwords: prompt gone, id " << prompt_id << " ("
++               << reason << ")";
++  if (g_embedder_save_prompt_delegate) {
++    g_embedder_save_prompt_delegate->OnSavePromptGone(web_contents(),
++                                                      prompt_id);
++  }
++}
++
++bool ManagePasswordsUIController::OnEmbedderSavePromptAnswer(
++    int prompt_id,
++    EmbedderSavePromptAnswer answer) {
++  if (!embedder_prompt_id_ || prompt_id != embedder_prompt_id_) {
++    LOG(WARNING) << "bark-passwords: stale answer ignored, id " << prompt_id
++                 << ", waiting on " << embedder_prompt_id_;
++    return false;
++  }
++  const password_manager::ui::State state = GetState();
++  const bool is_update =
++      state == password_manager::ui::PENDING_PASSWORD_UPDATE_STATE;
++  if (!is_update && state != password_manager::ui::PENDING_PASSWORD_STATE) {
++    // GetPendingPassword() CHECKs the state, so nothing below may run.
++    LOG(WARNING) << "bark-passwords: stale answer ignored, id " << prompt_id
++                 << ", nothing is pending";
++    embedder_prompt_id_ = 0;
++    OnBubbleHidden();
++    return false;
++  }
++  LOG(WARNING) << "bark-passwords: answer received, id " << prompt_id
++               << ", answer " << static_cast<int>(answer);
++  // Answered, so not one that goes away by itself.
++  embedder_prompt_id_ = 0;
++  switch (answer) {
++    case EmbedderSavePromptAnswer::kSave: {
++      // Copies: SavePassword() writes to the form these come from.
++      const password_manager::PasswordForm& form = GetPendingPassword();
++      const std::u16string username = form.username_value;
++      const password_manager::PasswordString password = form.password_value;
++      SavePassword(username, password);
++      break;
++    }
++    case EmbedderSavePromptAnswer::kNever:
++      if (is_update) {
++        OnNopeUpdateClicked();
++      } else {
++        NeverSavePassword();
++      }
++      break;
++    case EmbedderSavePromptAnswer::kNotNow:
++    case EmbedderSavePromptAnswer::kUpdateDeclined:
++      if (is_update) {
++        OnNopeUpdateClicked();
++      } else {
++        OnNotNowClicked();
++      }
++      break;
++    case EmbedderSavePromptAnswer::kClosed:
++      OnNoInteraction();
++      break;
++  }
++  OnBubbleHidden();
++  return true;
++}
++
+ void ManagePasswordsUIController::OnVisibilityChanged(
+     content::Visibility visibility) {
+   // The page action icon (and its pinned toolbar button) is shared at the
+   // window level. When this tab becomes visible, we must push our tab-specific
+   // state to the shared icon/action item to ensure it correctly reflects our
+@@ -1578,10 +1715,11 @@ void ManagePasswordsUIController::ShowBubble() {
+   }
+ }
+ 
+ void ManagePasswordsUIController::HideBubble(bool initiated_by_bubble_manager) {
+   is_mouse_hovered_ = false;
++  CloseEmbedderSavePrompt("hidden");
+   if (TabDialogs* tab_dialogs = TabDialogs::FromWebContents(web_contents())) {
+     tab_dialogs->HideManagePasswordsBubble();
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/passwords/manage_passwords_ui_controller.h b/chrome/browser/ui/passwords/manage_passwords_ui_controller.h
+index 2815920fb2..e659834927 100644
+--- a/chrome/browser/ui/passwords/manage_passwords_ui_controller.h
++++ b/chrome/browser/ui/passwords/manage_passwords_ui_controller.h
+@@ -6,10 +6,11 @@
+ #define CHROME_BROWSER_UI_PASSWORDS_MANAGE_PASSWORDS_UI_CONTROLLER_H_
+ 
+ #include <list>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/auto_reset.h"
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+@@ -268,10 +269,56 @@ class ManagePasswordsUIController
+   void ShowChangePasswordBubble(const std::u16string& username,
+                                 const std::u16string& new_password) override;
+ 
+   void ShowAutoSignInToast();
+ 
++  // An embedder whose tabs have no Browser window has nowhere for the save
++  // and update bubbles to show. It can draw the prompt itself: the delegate
++  // is told what to ask, and the answer comes back through
++  // OnEmbedderSavePromptAnswer(). The password itself is never handed out.
++  struct EmbedderSavePrompt {
++    // Never zero, and never used twice in a process.
++    int id = 0;
++    std::string origin;
++    std::string username;
++    bool is_update = false;
++    bool is_blocklisted = false;
++  };
++
++  class EmbedderSavePromptDelegate {
++   public:
++    // False when the embedder has nowhere to show it, which leaves the
++    // prompt unoffered.
++    virtual bool OnSavePrompt(content::WebContents* web_contents,
++                              const EmbedderSavePrompt& prompt) = 0;
++    // The prompt went away without an answer: a navigation, another
++    // submission, or the tab closing. Not called for an answered prompt.
++    virtual void OnSavePromptGone(content::WebContents* web_contents,
++                                  int prompt_id) = 0;
++
++   protected:
++    virtual ~EmbedderSavePromptDelegate() = default;
++  };
++
++  // The values are part of the embedder's C interface.
++  enum class EmbedderSavePromptAnswer {
++    kSave = 0,
++    kNever = 1,
++    kNotNow = 2,
++    kClosed = 3,
++    kUpdateDeclined = 4,
++  };
++
++  // `delegate` has to outlive every tab. Null restores the stock behaviour.
++  static void SetEmbedderSavePromptDelegate(
++      EmbedderSavePromptDelegate* delegate);
++
++  // Acts on the embedder's answer as the bubble's buttons would. False when
++  // `prompt_id` is not the prompt that is waiting, which is then left alone.
++  bool OnEmbedderSavePromptAnswer(int prompt_id,
++                                  EmbedderSavePromptAnswer answer);
++
+  protected:
+   // Called when a PasswordForm is autofilled, when a new PasswordForm is
+   // submitted, or when a navigation occurs to update the visibility of the
+   // manage passwords icon and bubble.
+   virtual void UpdateBubbleAndIconVisibility();
+@@ -309,19 +356,28 @@ class ManagePasswordsUIController
+   // Returns whether the bubble is currently open.
+   bool IsShowingBubbleForTest() const { return IsShowingBubble(); }
+ 
+   // content::WebContentsObserver:
+   void PrimaryPageChanged(content::Page& page) override;
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override;
+   void OnVisibilityChanged(content::Visibility visibility) override;
+ 
+   PasswordChangeDelegate* GetPasswordChangeDelegate() const override;
+ 
+   PasswordsLeakDialogDelegate* GetPasswordsLeakDialogDelegate() override;
+ 
+  private:
+   void OnReauthCompleted();
+ 
++  // Offers the pending save or update to the embedder's delegate, and takes
++  // back an offer the state has moved on from. For tabs without a Browser.
++  void UpdateEmbedderSavePrompt();
++
++  // Takes back the prompt the embedder is showing, unanswered.
++  void CloseEmbedderSavePrompt(const char* reason);
++
+   enum class BubbleStatus {
+     NOT_SHOWN,
+     // The bubble is to be popped up in the next call to
+     // UpdateBubbleAndIconVisibility().
+     SHOULD_POP_UP,
+@@ -428,10 +484,14 @@ class ManagePasswordsUIController
+   std::unique_ptr<password_manager::PostSaveCompromisedHelper>
+       post_save_compromised_helper_;
+ 
+   BubbleStatus bubble_status_ = BubbleStatus::NOT_SHOWN;
+ 
++  // The prompt the embedder is showing for this tab, zero when none. While
++  // set, `bubble_status_` is SHOWN, as it would be for the bubble.
++  int embedder_prompt_id_ = 0;
++
+   // The timer that controls whether the fallback for saving should be
+   // available. Should be reset once the fallback is not needed (an automatic
+   // popup will be shown or the user saved/updated the password with the
+   // fallback).
+   base::OneShotTimer save_fallback_timer_;

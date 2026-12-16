@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- What the disk image's window shows behind its two icons: 660 by 400.
+     `sh xtask/dmg/render.sh` draws it with Chrome, once and at twice the
+     size, into background.tiff. Finder puts the app's icon over the left
+     ring and the Applications folder over the right one (see settings.py). -->
+<html lang="en">
+<meta charset="utf-8" />
+<!-- Light, because Finder writes the icons' names in black over a picture,
+     in dark mode too, and where it puts them changes between macOS versions:
+     a plate under each name did not stay under it. -->
+<style>
+  @font-face { font-family: "Inter"; src: url("/website/public/fonts/Inter.woff2") format("woff2"); font-weight: 100 900; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 660px; height: 400px; overflow: hidden; background: #f4f4f2; }
+  body { position: relative; font-family: "Inter", sans-serif; color: #161616; -webkit-font-smoothing: antialiased; }
+  /* The planet from the site, far off in a corner. */
+  pre {
+    position: absolute; left: 330px; top: 150px;
+    font: 500 9px/9px ui-monospace, "SF Mono", Menlo, monospace;
+    color: #161616; opacity: 0.09; white-space: pre;
+    transform: rotate(-12deg);
+  }
+  .brand { position: absolute; left: 0; right: 0; top: 34px; display: flex; justify-content: center; align-items: center; gap: 10px; font-size: 17px; font-weight: 500; letter-spacing: -0.01em; }
+  .brand img { width: 36px; height: 26px; filter: invert(1); }
+  /* Between the two icons, whose middles are at 180 and 480 across, 200 down. */
+  .arrow { position: absolute; left: 270px; top: 180px; width: 120px; height: 40px; }
+  .say { position: absolute; left: 0; right: 0; bottom: 40px; text-align: center; font-size: 14px; color: #6b6b6b; letter-spacing: -0.005em; }
+</style>
+<pre id="planet"></pre>
+<div class="brand"><img src="/website/public/mark.svg" alt="" />Orbit</div>
+<svg class="arrow" viewBox="0 0 120 40" fill="none" stroke="#161616" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Three heads, each surer than the last: the way to go, without a line. -->
+  <path d="M30 10l10 10l-10 10" opacity="0.22" />
+  <path d="M55 10l10 10l-10 10" opacity="0.5" />
+  <path d="M80 10l10 10l-10 10" opacity="0.95" />
+</svg>
+<p class="say">Drag Orbit to Applications</p>
+<script type="module">
+  import { planet } from '/website/src/scripts/planet.js';
+  document.getElementById('planet').textContent = planet(7.5);
+  await document.fonts.ready;
+</script>
+</html>

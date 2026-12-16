@@ -1,0 +1,401 @@
+//! Windows backend: WebView2 as a native child window, via wry.
+//!
+//! Unlike the CEF backend on macOS, WebView2 exposes no public off-screen
+//! rendering API. So this parents a **native child window** to the gpui window
+//! and keeps it aligned with whatever rect gpui laid out.
+//!
+//! What that costs, relative to the CEF backend:
+//!
+//! - The child window is always in front of everything gpui draws. Nothing can
+//!   be layered on top of the webview.
+//! - No clipping or rounded corners. It is a rectangle.
+//! - It catches up a frame late, so during fast scrolling it can visibly lag
+//!   behind the rest of the window.
+//!
+//! Input goes straight to WebView2, so none of the CEF backend's event
+//! forwarding is needed.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use gpui::{
+    div, prelude::*, App, Bounds, Context, Element, ElementId, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Render, Style, Window,
+};
+use wry::{
+    dpi::{LogicalPosition, LogicalSize},
+    PageLoadEvent, Rect, WebView, WebViewBuilder,
+};
+
+use crate::{Error, RuntimeOptions, WebviewOptions};
+
+/// The WebView2 runtime needs no process-wide setup, so [`Runtime`] holds
+/// nothing. It exists to match the macOS API.
+#[derive(Clone)]
+pub struct Runtime;
+
+impl Runtime {
+    /// Does nothing. Present so the same call sequence works on both platforms.
+    pub fn start(&self, _cx: &mut App) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Not yet: WebView2 keeps cookies in its own profile, which this backend
+    /// does not reach into.
+    pub fn set_cookies(&self, _cookies: &[crate::CookieSpec]) -> crate::Result<usize> {
+        Err(Error::Unsupported("setting cookies with WebView2"))
+    }
+
+    /// Does nothing: WebView2 needs no process-wide teardown.
+    pub fn shutdown(self) {}
+}
+
+/// Does nothing. Present so the same call sequence works on both platforms.
+pub fn init(_options: RuntimeOptions) -> crate::Result<Runtime> {
+    Ok(Runtime)
+}
+
+/// A webview, as a gpui entity.
+pub struct Webview {
+    webview: Option<WebView>,
+    focus_handle: gpui::FocusHandle,
+    /// The last rect pushed to the child window; `set_bounds` is only called
+    /// when it changes.
+    last_bounds: Option<Bounds<Pixels>>,
+    url: String,
+    /// Whether a page is loading, updated from wry's page load callback.
+    is_loading: Rc<Cell<bool>>,
+    /// Messages that arrived while gpui was busy, emitted on the next render.
+    inbox: Rc<RefCell<Vec<String>>>,
+}
+
+impl Webview {
+    /// Creates the webview and starts loading the first page.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, options: WebviewOptions) -> Self {
+        let is_loading = Rc::new(Cell::new(true));
+        let inbox: Rc<RefCell<Vec<String>>> = Rc::default();
+        let entity = cx.weak_entity();
+        let app = cx.to_async();
+
+        let builder = WebViewBuilder::new()
+            .with_url(&options.url)
+            .with_transparent(options.transparent)
+            // The page posts through its console, as on macOS; this hands the
+            // prefixed lines to wry's IPC channel instead.
+            .with_initialization_script(console_bridge_script())
+            .with_ipc_handler({
+                let inbox = inbox.clone();
+                move |request| {
+                    let message = request.body().clone();
+                    // WebView2 calls back from the message loop, where gpui is
+                    // normally not mid-update; when it is, the message waits for
+                    // the next render.
+                    let mut app = app.clone();
+                    let emitted = entity.update(&mut app, |_, cx| {
+                        cx.emit(crate::WebviewEvent::Message(message.clone()));
+                    });
+                    if emitted.is_err() {
+                        inbox.borrow_mut().push(message);
+                    }
+                }
+            })
+            .with_on_page_load_handler({
+                let is_loading = is_loading.clone();
+                move |event, _url| {
+                    is_loading.set(matches!(event, PageLoadEvent::Started));
+                }
+            })
+            .with_bounds(Rect {
+                position: LogicalPosition::new(0., 0.).into(),
+                size: LogicalSize::new(
+                    f32::from(window.viewport_size().width) as f64,
+                    f32::from(window.viewport_size().height) as f64,
+                )
+                .into(),
+            });
+
+        let webview = match builder.build_as_child(&window) {
+            Ok(webview) => Some(webview),
+            Err(err) => {
+                log::error!("{}", Error::Backend(err.to_string()));
+                None
+            }
+        };
+
+        Self {
+            webview,
+            focus_handle: cx.focus_handle(),
+            last_bounds: None,
+            url: options.url,
+            is_loading,
+            inbox,
+        }
+    }
+
+    /// Navigates to another URL.
+    pub fn target_id(&self) -> Option<String> {
+        None
+    }
+
+    pub fn load_url(&self, url: &str) {
+        if let Some(webview) = &self.webview {
+            if let Err(err) = webview.load_url(url) {
+                log::error!("failed to load a page: {err}");
+                log::debug!("the page that failed was {url}");
+            }
+        }
+    }
+
+    /// Reloads the current page. WebView2 has no direct API for it, so this goes
+    /// through script.
+    pub fn reload(&self) {
+        self.eval("location.reload()");
+    }
+
+    /// Goes back in history.
+    pub fn go_back(&self) {
+        self.eval("history.back()");
+    }
+
+    /// Goes forward in history.
+    pub fn go_forward(&self) {
+        self.eval("history.forward()");
+    }
+
+    /// Runs JavaScript in the page.
+    pub fn eval(&self, script: &str) {
+        if let Some(webview) = &self.webview {
+            if let Err(err) = webview.evaluate_script(script) {
+                log::error!("failed to evaluate script: {err}");
+            }
+        }
+    }
+
+    /// Stops the current load.
+    pub fn stop(&self) {
+        self.eval("window.stop()");
+    }
+
+    /// WebView2 cannot bypass the cache through wry; this is a plain reload.
+    pub fn reload_ignoring_cache(&self) {
+        self.reload();
+    }
+
+    /// Not supported on this backend yet.
+    pub fn zoom(&self, _zoom: crate::Zoom) {}
+
+    /// Not supported on this backend yet.
+    pub fn find(&self, _text: &str, _forward: bool) {}
+
+    /// Not supported on this backend yet.
+    pub fn stop_finding(&self) {}
+
+    /// Not supported on this backend yet.
+    pub fn show_dev_tools(&self) {}
+
+    /// WebView2 handles editing shortcuts natively, so this does nothing.
+    pub fn edit(&self, _command: crate::EditCommand) {}
+
+    /// Not supported on this backend yet.
+    pub fn set_hidden(&self, _hidden: bool) {}
+
+    /// Device requests the page is waiting on. Not supported on this backend.
+    pub fn permission_requests(&self) -> Vec<crate::PermissionRequest> {
+        Vec::new()
+    }
+
+    /// Not supported on this backend.
+    pub fn answer_permission(&self, _id: u64, _allow: bool) {}
+
+    /// Not supported on this backend: always nothing.
+    pub fn media_access(&self) -> crate::MediaAccess {
+        crate::MediaAccess::default()
+    }
+
+    /// Not supported on this backend.
+    pub fn set_audio_muted(&self, _muted: bool) {}
+
+    /// Not supported on this backend.
+    pub fn is_audio_muted(&self) -> bool {
+        false
+    }
+
+    /// The child window is native, so gpui cannot draw over it.
+    pub fn is_windowed(&self) -> bool {
+        true
+    }
+
+    /// Not supported on this backend yet.
+    pub fn favicon(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        None
+    }
+
+    /// Whether a page is currently loading.
+    pub fn is_loading(&self) -> bool {
+        self.is_loading.get()
+    }
+
+    /// Whether there is history to go back to.
+    ///
+    /// WebView2's history state is not reachable through wry, so this backend
+    /// **always returns `true`**. Buttons in the UI stay enabled and
+    /// `history.back()` simply does nothing when there is no history. This
+    /// differs from the macOS (CEF) backend.
+    pub fn can_go_back(&self) -> bool {
+        true
+    }
+
+    /// Whether there is history to go forward to. Always `true`, for the same
+    /// reason as [`Webview::can_go_back`].
+    pub fn can_go_forward(&self) -> bool {
+        true
+    }
+
+    /// The current page title.
+    ///
+    /// Not available on this backend, so it always returns an empty string.
+    /// This differs from the macOS (CEF) backend.
+    pub fn title(&self) -> String {
+        String::new()
+    }
+
+    /// The current URL.
+    pub fn url(&self) -> String {
+        self.webview
+            .as_ref()
+            .and_then(|webview| webview.url().ok())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    /// Shows or hides the child window, e.g. when switching tabs.
+    pub fn set_visible(&self, visible: bool) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.set_visible(visible);
+        }
+    }
+
+    /// Keeps the child window aligned with gpui's layout.
+    fn sync_bounds(&mut self, bounds: Bounds<Pixels>) {
+        if self.last_bounds == Some(bounds) {
+            return;
+        }
+        self.last_bounds = Some(bounds);
+
+        let Some(webview) = &self.webview else { return };
+        let _ = webview.set_bounds(Rect {
+            position: LogicalPosition::new(
+                f32::from(bounds.origin.x) as f64,
+                f32::from(bounds.origin.y) as f64,
+            )
+            .into(),
+            size: LogicalSize::new(
+                f32::from(bounds.size.width) as f64,
+                f32::from(bounds.size.height) as f64,
+            )
+            .into(),
+        });
+    }
+}
+
+/// A script, run before each page's own, that forwards console lines carrying
+/// [`crate::MESSAGE_PREFIX`] to wry's IPC channel.
+fn console_bridge_script() -> String {
+    format!(
+        "(() => {{ const prefix = {prefix:?}; const debug = console.debug; \
+         console.debug = function (...args) {{ \
+           const line = args.map(String).join(' '); \
+           if (line.startsWith(prefix)) {{ window.ipc.postMessage(line.slice(prefix.length)); return; }} \
+           return debug.apply(this, args); \
+         }}; }})();",
+        prefix = crate::MESSAGE_PREFIX,
+    )
+}
+
+impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
+
+impl gpui::Focusable for Webview {
+    fn focus_handle(&self, _cx: &App) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Webview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for message in std::mem::take(&mut *self.inbox.borrow_mut()) {
+            cx.emit(crate::WebviewEvent::Message(message));
+        }
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(WebviewBoundsTracker {
+                webview: cx.entity(),
+            })
+    }
+}
+
+/// An element that does nothing but report its laid-out rect back to the webview
+/// entity. WebView2's child window does the drawing, so nothing is painted here.
+struct WebviewBoundsTracker {
+    webview: gpui::Entity<Webview>,
+}
+
+impl Element for WebviewBoundsTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.).into();
+        style.size.height = gpui::relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.webview
+            .update(cx, |webview, _| webview.sync_bounds(bounds));
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for WebviewBoundsTracker {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}

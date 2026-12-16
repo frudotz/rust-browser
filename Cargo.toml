@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef_host", "poc/stage-d-chrome-style"]
+exclude = ["desktop", "poc/gpui-cef", "poc/phase02/blitz_doc_engine", "poc/phase02/gpui_cef_host", "poc/stage-d-chrome-style"]
 members = [
     "crates/rb-core",
     "crates/rb-extensions",

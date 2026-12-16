@@ -1,0 +1,50 @@
+/* Settings: a row of tabs across the top, as a Mac's own settings windows
+   have, and under it the one tab chosen, in cards. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; }
+
+/* They wrap rather than run off the side when the window is narrow. */
+.tabs {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; flex-shrink: 0;
+  padding: 2px 16px 12px; border-bottom: 1px solid var(--stroke);
+}
+.tabs button {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  min-width: 78px; padding: 8px 10px 7px; border: 1px solid transparent; border-radius: 10px;
+  color: var(--dim); font-size: 12px; line-height: 1.2;
+}
+.tabs button:hover { background: var(--hover); color: var(--text); }
+.tabs button[aria-selected="true"] { background: var(--card); border-color: var(--stroke); color: var(--accent); }
+.tabs svg {
+  width: 23px; height: 23px; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+
+.panes { flex: 1; min-height: 0; overflow-y: auto; }
+.panes main { max-width: 640px; padding: 24px 28px 40px; }
+.pane > .card + .card, .pane > section + .card { margin-top: 16px; }
+.pane > h2.group:first-child { margin-top: 0; }
+.row { padding: 14px 0; }
+
+/* The app's icons to pick from. They are pixel drawings, kept sharp. */
+.icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px; }
+.icons button {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 8px 4px 7px; border: 1px solid transparent; border-radius: 10px;
+  color: var(--dim); font-size: 12px; line-height: 1.2;
+}
+.icons button[aria-checked="true"] { background: var(--hover); border-color: var(--accent); color: var(--text); }
+.icons img { width: 64px; height: 64px; image-rendering: pixelated; }
+.icons + .note { margin-top: 10px; }
+
+/* A command or a piece of a config file to copy: as written, scrolling
+   sideways before it wraps. */
+.command {
+  display: block; margin-top: 8px; padding: 8px 10px; overflow-x: auto; white-space: pre;
+  border: 1px solid var(--stroke); border-radius: 8px; background: var(--hover);
+  font: 12px ui-monospace, Menlo, monospace; color: var(--text); user-select: all;
+}
+#agent-spaces .row:first-child { border-top: 1px solid var(--stroke); }
+/* What to copy has the card's whole width, under the words about it. */
+#agent-setup { flex-wrap: wrap; }
+#agent-setup .command { flex: 0 0 100%; box-sizing: border-box; margin-top: 0; }

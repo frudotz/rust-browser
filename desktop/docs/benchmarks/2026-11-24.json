@@ -1,0 +1,156 @@
+{
+  "measured": "2026-11-24 23:03",
+  "machine": {
+    "model": "Mac15,6",
+    "chip": "Apple M3 Pro",
+    "memory_gb": 18,
+    "macos": "26.6.2"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Orbit": {
+      "version": "0.1.1",
+      "launch_seconds": [
+        0.576,
+        0.385,
+        0.55,
+        0.356,
+        0.529,
+        0.386,
+        0.566
+      ],
+      "launch_median": 0.529,
+      "one_tab": [
+        {
+          "mb": 452.0,
+          "processes": 7
+        },
+        {
+          "mb": 452.0,
+          "processes": 7
+        },
+        {
+          "mb": 452.0,
+          "processes": 7
+        }
+      ],
+      "one_tab_median_mb": 452,
+      "ten_tabs": [
+        {
+          "mb": 1928.0,
+          "processes": 17
+        },
+        {
+          "mb": 2042.0,
+          "processes": 17
+        },
+        {
+          "mb": 1977.0,
+          "processes": 17
+        }
+      ],
+      "ten_tabs_median_mb": 1977
+    },
+    "Chrome": {
+      "version": "158.0.8127.38",
+      "launch_seconds": [
+        0.431,
+        0.482,
+        0.403,
+        0.432,
+        0.417,
+        0.467,
+        0.403
+      ],
+      "launch_median": 0.431,
+      "one_tab": [
+        {
+          "mb": 468.8,
+          "processes": 13
+        },
+        {
+          "mb": 482.9,
+          "processes": 13
+        },
+        {
+          "mb": 434.8,
+          "processes": 13
+        }
+      ],
+      "one_tab_median_mb": 469,
+      "ten_tabs": [
+        {
+          "mb": 1939.6,
+          "processes": 18
+        },
+        {
+          "mb": 2185.6,
+          "processes": 18
+        },
+        {
+          "mb": 2142.6,
+          "processes": 18
+        }
+      ],
+      "ten_tabs_median_mb": 2143
+    },
+    "Zen": {
+      "version": "1.23.4b",
+      "launch_seconds": [
+        0.965,
+        0.948,
+        1.126,
+        1.003,
+        0.963,
+        0.984,
+        1.018
+      ],
+      "launch_median": 0.984,
+      "one_tab": [
+        {
+          "mb": 978.0,
+          "processes": 12
+        },
+        {
+          "mb": 943.0,
+          "processes": 12
+        },
+        {
+          "mb": 921.0,
+          "processes": 12
+        }
+      ],
+      "one_tab_median_mb": 943,
+      "ten_tabs": [
+        {
+          "mb": 2856.0,
+          "processes": 24
+        },
+        {
+          "mb": 2898.0,
+          "processes": 24
+        },
+        {
+          "mb": 2841.0,
+          "processes": 24
+        }
+      ],
+      "ten_tabs_median_mb": 2856
+    }
+  }
+}

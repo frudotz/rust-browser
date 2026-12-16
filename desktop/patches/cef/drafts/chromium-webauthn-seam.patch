@@ -1,0 +1,258 @@
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_model.cc b/chrome/browser/webauthn/authenticator_request_dialog_model.cc
+index 102f22e..f11efab 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_model.cc
++++ b/chrome/browser/webauthn/authenticator_request_dialog_model.cc
+@@ -72,6 +72,9 @@ std::optional<content::GlobalRenderFrameHostId> FrameHostIdFromMaybeNull(
+   return render_frame_host->GetGlobalId();
+ }
+ 
++AuthenticatorRequestDialogModel::EmbedderViewFactory g_embedder_view_factory =
++    nullptr;
++
+ content::WebContents* GetWebContentsFromFrameHostId(
+     std::optional<content::GlobalRenderFrameHostId> frame_host_id) {
+   if (!frame_host_id) {
+@@ -134,6 +137,12 @@ std::u16string AuthenticatorRequestDialogModel::GetMechanismDescription(
+   return l10n_util::GetStringUTF16(message);
+ }
+ 
++// static
++void AuthenticatorRequestDialogModel::SetEmbedderViewFactory(
++    EmbedderViewFactory factory) {
++  g_embedder_view_factory = factory;
++}
++
+ AuthenticatorRequestDialogModel::AuthenticatorRequestDialogModel(
+     content::RenderFrameHost* render_frame_host)
+     : frame_host_id(FrameHostIdFromMaybeNull(render_frame_host)) {}
+@@ -163,7 +172,14 @@ void AuthenticatorRequestDialogModel::SetStep(Step step) {
+ 
+   const StepUIType ui_type = step_ui_type(step_);
+   auto* web_contents = GetWebContentsFromFrameHostId(frame_host_id);
+-  if (ui_type != StepUIType::DIALOG) {
++  if (!embedder_view_asked_ && g_embedder_view_factory && web_contents) {
++    embedder_view_asked_ = true;
++    embedder_view_ = g_embedder_view_factory(web_contents, this);
++  }
++  if (embedder_view_) {
++    // The embedder shows every step, including those Chrome shows nothing
++    // for, from the OnStepTransition() below.
++  } else if (ui_type != StepUIType::DIALOG) {
+     view_controller_.reset();
+     if (ui_type == StepUIType::WINDOW &&
+         previous_ui_type != StepUIType::WINDOW && web_contents) {
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_model.h b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+index 23b40bc..b8aee43 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_model.h
++++ b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+@@ -34,6 +34,7 @@
+ 
+ namespace content {
+ class RenderFrameHost;
++class WebContents;
+ }  // namespace content
+ 
+ namespace gfx {
+@@ -382,6 +383,18 @@ struct AuthenticatorRequestDialogModel
+       const device::DiscoverableCredentialMetadata& cred,
+       UIPresentation ui_presentation = UIPresentation::kModal);
+ 
++  // An embedder that draws this UI itself, such as CEF, whose pages have no
++  // Chrome window to hold the dialog. The factory is asked once per request,
++  // at its first step. What it returns stands in for Chrome's dialog and
++  // window for every step of that request, observing this model like a view
++  // does, and lives as long as the model. Returning null leaves the request
++  // to Chrome's own UI.
++  using EmbedderViewFactory =
++      std::unique_ptr<AuthenticatorRequestDialogViewController> (*)(
++          content::WebContents* web_contents,
++          AuthenticatorRequestDialogModel* model);
++  static void SetEmbedderViewFactory(EmbedderViewFactory factory);
++
+   explicit AuthenticatorRequestDialogModel(
+       content::RenderFrameHost* render_frame_host);
+   AuthenticatorRequestDialogModel(AuthenticatorRequestDialogModel&) = delete;
+@@ -528,6 +541,10 @@ struct AuthenticatorRequestDialogModel
+   Step step_ = Step::kNotStarted;
+   const std::optional<content::GlobalRenderFrameHostId> frame_host_id;
+   std::unique_ptr<AuthenticatorRequestDialogViewController> view_controller_;
++  // From the factory given to SetEmbedderViewFactory(). Declared after
++  // `observers`, so it is gone before they are.
++  std::unique_ptr<AuthenticatorRequestDialogViewController> embedder_view_;
++  bool embedder_view_asked_ = false;
+ };
+ 
+ std::ostream& operator<<(std::ostream& os,
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+index 64cc583..9994009 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -106,6 +106,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
++#include "chrome/browser/webauthn/chrome_web_authentication_delegate.h"
+ #include "device/fido/mac/credential_metadata.h"
+ #include "ui/views/widget/widget.h"
+ #endif
+@@ -1256,6 +1257,16 @@ void ChromeAuthenticatorRequestDelegate::ConfigureNSWindow(
+     if (window) {
+       discovery_factory->set_nswindow(window);
+     }
++    return;
++  }
++
++  // Embedders such as CEF put the WebContents' view into an NSWindow of their
++  // own, with no views::Widget around it. Without a window iCloud Keychain is
++  // not offered at all, so use the one the view is in.
++  const gfx::NativeWindow window =
++      GetNativeWindowOfView(web_contents->GetNativeView());
++  if (window) {
++    discovery_factory->set_nswindow(window);
+   }
+ }
+ void ChromeAuthenticatorRequestDelegate::ConfigureICloudKeychain(
+@@ -1270,7 +1281,13 @@ void ChromeAuthenticatorRequestDelegate::ConfigureICloudKeychain(
+       request_source == RequestSource::kWebAuthentication);
+   dialog_controller_->set_is_icloud_keychain_configured(
+       is_icloud_keychain_configured);
++  // Where iCloud Keychain stands in for the Touch ID authenticator, it is the
++  // only platform authenticator to create in.
++  const bool icloud_keychain_is_platform_authenticator =
++      request_source == RequestSource::kWebAuthentication &&
++      ChromeWebAuthenticationDelegate::ICloudKeychainIsPlatformAuthenticator();
+   dialog_controller_->set_should_create_in_icloud_keychain(
++      icloud_keychain_is_platform_authenticator ||
+       ShouldCreateInICloudKeychain(
+           request_source, is_active_profile_authenticator_user,
+           is_icloud_keychain_configured, rp_id == "google.com",
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
+index d3c2a9e..7da6513 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
+@@ -7,12 +7,21 @@
+ 
+ #include <memory>
+ 
++namespace gfx {
++class NativeView;
++class NativeWindow;
++}  // namespace gfx
++
+ // Returns true if iCloud Keychain is configured for passkeys on this device.
+ // When available, this queries Apple's
+ // `isDeviceConfiguredForPasskeys` API. Otherwise, it falls back to checking
+ // whether iCloud Drive is available as an approximation.
+ bool IsICloudKeychainConfiguredForPasskeys();
+ 
++// The NSWindow that `view` is in. Null for a view in no window, and for a
++// WebContents with no view of its own (off-screen rendering).
++gfx::NativeWindow GetNativeWindowOfView(gfx::NativeView view);
++
+ struct ScopedICloudKeychainOverride {
+   virtual ~ScopedICloudKeychainOverride() = 0;
+ };
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
+index 35124d9..819ecc5 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
+ 
++#import <AppKit/AppKit.h>
+ #import <Foundation/Foundation.h>
+ 
+ #include <memory>
+@@ -12,6 +13,7 @@
+ #include "base/feature_list.h"
+ #include "device/fido/mac/icloud_keychain.h"
+ #include "device/fido/public/features.h"
++#include "ui/gfx/native_ui_types.h"
+ 
+ static bool g_override = false;
+ static bool g_override_value = false;
+@@ -29,6 +31,11 @@ bool IsICloudKeychainConfiguredForPasskeys() {
+   return [NSFileManager defaultManager].ubiquityIdentityToken != nil;
+ }
+ 
++gfx::NativeWindow GetNativeWindowOfView(gfx::NativeView view) {
++  NSView* ns_view = view.GetNativeNSView();
++  return gfx::NativeWindow(ns_view ? ns_view.window : nil);
++}
++
+ ScopedICloudKeychainOverride::~ScopedICloudKeychainOverride() = default;
+ 
+ struct Override : public ScopedICloudKeychainOverride {
+diff --git a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+index 6fc50b6..04816a8 100644
+--- a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
++++ b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+@@ -82,6 +82,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "device/fido/mac/credential_metadata.h"
++#include "device/fido/mac/icloud_keychain.h"
+ #endif
+ 
+ namespace {
+@@ -243,6 +244,24 @@ bool ChromeWebAuthenticationDelegate::ShouldPermitIndividualAttestation(
+              browser_context, relying_party_id);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++namespace {
++// See SetICloudKeychainIsPlatformAuthenticator().
++bool g_icloud_keychain_is_platform_authenticator = false;
++}  // namespace
++
++// static
++void ChromeWebAuthenticationDelegate::SetICloudKeychainIsPlatformAuthenticator(
++    bool value) {
++  g_icloud_keychain_is_platform_authenticator = value;
++}
++
++// static
++bool ChromeWebAuthenticationDelegate::ICloudKeychainIsPlatformAuthenticator() {
++  return g_icloud_keychain_is_platform_authenticator;
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ bool ChromeWebAuthenticationDelegate::SupportsResidentKeys(
+     content::RenderFrameHost* render_frame_host) {
+   return true;
+@@ -289,6 +308,17 @@ void ChromeWebAuthenticationDelegate::
+                   return;
+                 }
+ 
++#if BUILDFLAG(IS_MAC)
++                // Chrome counts only its own Touch ID authenticator here. An
++                // embedder that shows the WebAuthn UI itself can have iCloud
++                // Keychain as its platform authenticator instead.
++                if (g_icloud_keychain_is_platform_authenticator &&
++                    device::fido::icloud_keychain::IsSupported()) {
++                  std::move(callback).Run(true);
++                  return;
++                }
++#endif  // BUILDFLAG(IS_MAC)
++
+                 // The enclave won't allow credentials for an account to be
+                 // stored in GPM _in_ that account. So we don't want to tell
+                 // accounts.google.com that there is a platform authenticator
+diff --git a/chrome/browser/webauthn/chrome_web_authentication_delegate.h b/chrome/browser/webauthn/chrome_web_authentication_delegate.h
+index 48be3ab..82a9db2 100644
+--- a/chrome/browser/webauthn/chrome_web_authentication_delegate.h
++++ b/chrome/browser/webauthn/chrome_web_authentication_delegate.h
+@@ -30,6 +30,12 @@ class ChromeWebAuthenticationDelegate final
+   // platform authenticator for the given Profile.
+   static TouchIdAuthenticatorConfig TouchIdAuthenticatorConfigForProfile(
+       Profile* profile);
++
++  // Makes isUserVerifyingPlatformAuthenticatorAvailable() true wherever
++  // iCloud Keychain can be used. For an embedder (CEF) that has no Touch ID
++  // authenticator of Chrome's, and shows the WebAuthn UI itself.
++  static void SetICloudKeychainIsPlatformAuthenticator(bool value);
++  static bool ICloudKeychainIsPlatformAuthenticator();
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+   ChromeWebAuthenticationDelegate();

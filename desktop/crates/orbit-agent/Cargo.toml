@@ -1,0 +1,20 @@
+[package]
+name = "orbit-agent"
+description = "How agents reach Orbit: the socket's protocol, and `orbit mcp`, the MCP server agents run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "orbit"
+path = "src/bin/orbit.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

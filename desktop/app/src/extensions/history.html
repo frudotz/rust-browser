@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-page="history">
+<head>
+<meta charset="utf-8">
+<title>History</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 8v4l2 2'/%3E%3Cpath d='M3.05 11a9 9 0 1 1 .5 4m-.5 5v-5h5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="page.css">
+<link rel="stylesheet" href="history.css">
+<script src="page.js" defer></script>
+<script src="history.js" defer></script>
+</head>
+<body>
+<div class="bar">
+  <input type="search" id="search" placeholder="Search history" aria-label="Search history">
+</div>
+<div class="panes">
+<main>
+  <section id="days" aria-live="polite"></section>
+  <p id="empty" class="empty" hidden>Nothing here.</p>
+  <button id="more" hidden>Show More</button>
+</main>
+</div>
+</body>
+</html>

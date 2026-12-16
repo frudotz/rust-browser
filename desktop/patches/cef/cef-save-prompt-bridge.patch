@@ -1,0 +1,235 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index dd0a558c0..46db4402d 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -616,6 +616,8 @@ source_set("libcef_static") {
+     "libcef/browser/download_manager_delegate.h",
+     "libcef/browser/download_manager_delegate_impl.cc",
+     "libcef/browser/download_manager_delegate_impl.h",
++    "libcef/browser/embedder_passwords.cc",
++    "libcef/browser/embedder_passwords.h",
+     "libcef/browser/file_dialog_manager.cc",
+     "libcef/browser/file_dialog_manager.h",
+     "libcef/browser/file_dialog_runner.cc",
+@@ -971,6 +973,7 @@ source_set("libcef_static") {
+     "//components/media_router/common/mojom:media_router",
+     "//components/navigation_interception",
+     "//components/network_session_configurator/common",
++    "//components/password_manager/content/common",
+     "//components/pdf/browser",
+     "//components/pdf/renderer",
+     "//components/plugins/renderer",
+diff --git a/libcef/browser/embedder_passwords.cc b/libcef/browser/embedder_passwords.cc
+new file mode 100644
+index 000000000..8708c1b57
+--- /dev/null
++++ b/libcef/browser/embedder_passwords.cc
+@@ -0,0 +1,132 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#include "cef/libcef/browser/embedder_passwords.h"
++
++#include <map>
++
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "cef/libcef/browser/browser_host_base.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "chrome/browser/ui/passwords/manage_passwords_ui_controller.h"
++#include "content/public/browser/web_contents.h"
++
++namespace {
++
++using PromptAnswer = ManagePasswordsUIController::EmbedderSavePromptAnswer;
++
++class SavePromptBridge
++    : public ManagePasswordsUIController::EmbedderSavePromptDelegate {
++ public:
++  static SavePromptBridge* Get() {
++    static base::NoDestructor<SavePromptBridge> instance;
++    return instance.get();
++  }
++
++  void SetHandler(const bark_passwords_handler_t* handler) {
++    if (handler) {
++      handler_ = *handler;
++      ManagePasswordsUIController::SetEmbedderSavePromptDelegate(this);
++    } else {
++      handler_ = {};
++      ManagePasswordsUIController::SetEmbedderSavePromptDelegate(nullptr);
++    }
++  }
++
++  // ManagePasswordsUIController::EmbedderSavePromptDelegate:
++  bool OnSavePrompt(
++      content::WebContents* web_contents,
++      const ManagePasswordsUIController::EmbedderSavePrompt& prompt) override {
++    CEF_REQUIRE_UIT();
++    auto browser = CefBrowserHostBase::GetBrowserForContents(web_contents);
++    if (!browser || !handler_.on_save_prompt) {
++      LOG(WARNING) << "bark-passwords: prompt " << prompt.id
++                   << " has no browser to show it";
++      return false;
++    }
++    const int browser_id = browser->GetIdentifier();
++    browser_ids_[prompt.id] = browser_id;
++    handler_.on_save_prompt(handler_.user_data, browser_id, prompt.id,
++                            prompt.origin.c_str(), prompt.username.c_str(),
++                            prompt.is_update, prompt.is_blocklisted);
++    return true;
++  }
++
++  void OnSavePromptGone(content::WebContents* web_contents,
++                        int prompt_id) override {
++    CEF_REQUIRE_UIT();
++    // From the offer: a closing browser can no longer be looked up.
++    const auto it = browser_ids_.find(prompt_id);
++    if (it == browser_ids_.end()) {
++      return;
++    }
++    const int browser_id = it->second;
++    browser_ids_.erase(it);
++    if (handler_.on_prompt_gone) {
++      handler_.on_prompt_gone(handler_.user_data, browser_id, prompt_id);
++    }
++  }
++
++  bool Answer(int browser_id, int prompt_id, int answer) {
++    if (answer < BARK_PASSWORDS_ANSWER_SAVE ||
++        answer > BARK_PASSWORDS_ANSWER_UPDATE_DECLINED) {
++      LOG(WARNING) << "bark-passwords: unknown answer " << answer;
++      return false;
++    }
++    const auto it = browser_ids_.find(prompt_id);
++    if (it == browser_ids_.end() || it->second != browser_id) {
++      LOG(WARNING) << "bark-passwords: stale answer ignored, id " << prompt_id
++                   << " is not waiting on browser " << browser_id;
++      return false;
++    }
++    auto browser = CefBrowserHostBase::GetBrowserForBrowserId(browser_id);
++    content::WebContents* web_contents =
++        browser ? browser->GetWebContents() : nullptr;
++    auto* controller =
++        web_contents
++            ? ManagePasswordsUIController::FromWebContents(web_contents)
++            : nullptr;
++    if (!controller) {
++      LOG(WARNING) << "bark-passwords: stale answer ignored, browser "
++                   << browser_id << " is gone";
++      browser_ids_.erase(it);
++      return false;
++    }
++    // Answered prompts are not reported as gone, so forget it here.
++    browser_ids_.erase(it);
++    return controller->OnEmbedderSavePromptAnswer(
++        prompt_id, static_cast<PromptAnswer>(answer));
++  }
++
++ private:
++  friend class base::NoDestructor<SavePromptBridge>;
++  SavePromptBridge() = default;
++  ~SavePromptBridge() override = default;
++
++  bark_passwords_handler_t handler_ = {};
++  // Which browser each waiting prompt was offered for.
++  std::map<int, int> browser_ids_;
++};
++
++}  // namespace
++
++CEF_EXPORT int bark_passwords_set_handler(
++    const bark_passwords_handler_t* handler) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  if (handler && handler->size < sizeof(bark_passwords_handler_t)) {
++    LOG(ERROR) << "bark-passwords: handler struct is too small";
++    return 0;
++  }
++  SavePromptBridge::Get()->SetHandler(handler);
++  LOG(WARNING) << "bark-passwords: handler " << (handler ? "set" : "cleared");
++  return 1;
++}
++
++CEF_EXPORT int bark_passwords_answer(int browser_id,
++                                     int prompt_id,
++                                     int answer) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  return SavePromptBridge::Get()->Answer(browser_id, prompt_id, answer);
++}
+diff --git a/libcef/browser/embedder_passwords.h b/libcef/browser/embedder_passwords.h
+new file mode 100644
+index 000000000..843d79620
+--- /dev/null
++++ b/libcef/browser/embedder_passwords.h
+@@ -0,0 +1,70 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_EMBEDDER_PASSWORDS_H_
++#define CEF_LIBCEF_BROWSER_EMBEDDER_PASSWORDS_H_
++#pragma once
++
++#include <stddef.h>
++
++#include "cef/include/internal/cef_export.h"
++
++// Chrome's password manager runs on Alloy-style browsers, but its save and
++// update bubbles need a Chrome window. These functions let the embedder draw
++// that prompt itself. They are found by name in the framework, and are not
++// part of the CEF API: nothing here goes through the translator.
++//
++// Everything is called on, and calls back on, the browser process UI thread,
++// after CefInitialize. The password is never passed across.
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct _bark_passwords_handler_t {
++  // sizeof(bark_passwords_handler_t), so the struct can grow.
++  size_t size;
++
++  // Chrome would show its save or update bubble for |browser_id| now. The
++  // strings are UTF-8 and only valid during the call. Answer later with
++  // bark_passwords_answer, not from inside the callback.
++  void(CEF_CALLBACK* on_save_prompt)(void* user_data,
++                                     int browser_id,
++                                     int prompt_id,
++                                     const char* origin,
++                                     const char* username,
++                                     int is_update,
++                                     int is_blocklisted);
++
++  // The prompt went away unanswered: the user navigated elsewhere, another
++  // sign-in replaced it, or the browser closed.
++  void(CEF_CALLBACK* on_prompt_gone)(void* user_data,
++                                     int browser_id,
++                                     int prompt_id);
++
++  void* user_data;
++} bark_passwords_handler_t;
++
++// What the user chose. Not now and update declined mean the same thing, each
++// for its kind of prompt, and either is taken for both.
++#define BARK_PASSWORDS_ANSWER_SAVE 0
++#define BARK_PASSWORDS_ANSWER_NEVER 1
++#define BARK_PASSWORDS_ANSWER_NOT_NOW 2
++#define BARK_PASSWORDS_ANSWER_CLOSED 3
++#define BARK_PASSWORDS_ANSWER_UPDATE_DECLINED 4
++
++// Sets the one handler, copying |handler|. Null takes it away again, and the
++// prompts go back to never being offered. Returns 1 on success.
++CEF_EXPORT int bark_passwords_set_handler(
++    const bark_passwords_handler_t* handler);
++
++// Answers prompt |prompt_id| of |browser_id|. Returns 1 if it was acted on,
++// and 0 for a prompt that is no longer the one waiting.
++CEF_EXPORT int bark_passwords_answer(int browser_id, int prompt_id, int answer);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // CEF_LIBCEF_BROWSER_EMBEDDER_PASSWORDS_H_

@@ -1,0 +1,800 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 46db440..e67f328 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -618,6 +618,8 @@ source_set("libcef_static") {
+     "libcef/browser/download_manager_delegate_impl.h",
+     "libcef/browser/embedder_passwords.cc",
+     "libcef/browser/embedder_passwords.h",
++    "libcef/browser/embedder_webauthn.cc",
++    "libcef/browser/embedder_webauthn.h",
+     "libcef/browser/file_dialog_manager.cc",
+     "libcef/browser/file_dialog_manager.h",
+     "libcef/browser/file_dialog_runner.cc",
+@@ -960,6 +962,8 @@ source_set("libcef_static") {
+     "//chrome:packed_resources",
+     "//chrome:resources",
+     "//chrome:strings",
++    "//chrome/browser/ui/webauthn",
++    "//chrome/browser/webauthn",
+     "//chrome/common:buildflags",
+     "//chrome/services/printing:lib",
+     "//components/certificate_transparency",
+diff --git a/libcef/browser/embedder_webauthn.cc b/libcef/browser/embedder_webauthn.cc
+new file mode 100644
+index 0000000..33ff4a2
+--- /dev/null
++++ b/libcef/browser/embedder_webauthn.cc
+@@ -0,0 +1,541 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#include "cef/libcef/browser/embedder_webauthn.h"
++
++#include <cstring>
++#include <map>
++#include <memory>
++#include <string>
++#include <variant>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
++#include "cef/libcef/browser/browser_host_base.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "chrome/browser/ui/webauthn/authenticator_request_dialog_view_controller.h"
++#include "chrome/browser/webauthn/authenticator_request_dialog_controller.h"
++#include "chrome/browser/webauthn/authenticator_request_dialog_model.h"
++#include "chrome/browser/webauthn/authenticator_request_scheduler.h"
++#include "chrome/browser/webauthn/chrome_authenticator_request_delegate.h"
++#include "content/public/browser/web_contents.h"
++#include "device/fido/pin.h"
++#include "device/fido/public/fido_types.h"
++
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/webauthn/chrome_web_authentication_delegate.h"
++#endif
++
++namespace {
++
++using Model = AuthenticatorRequestDialogModel;
++using Step = AuthenticatorRequestDialogModel::Step;
++using Mechanism = AuthenticatorRequestDialogModel::Mechanism;
++
++// Longer than any PIN a security key takes (63 bytes).
++constexpr size_t kMaxPinBytes = 255;
++
++int ShowFor(Step step, int* error) {
++  *error = BARK_WEBAUTHN_ERROR_NONE;
++  switch (step) {
++    case Step::kNotStarted:
++    case Step::kClosed:
++    case Step::kPlatformAuthenticator:
++    case Step::kPasswordOsAuth:
++      return BARK_WEBAUTHN_SHOW_NOTHING;
++    case Step::kPasskeyAutofill:
++      return BARK_WEBAUTHN_SHOW_AUTOFILL;
++    case Step::kMechanismSelection:
++      return BARK_WEBAUTHN_SHOW_CHOOSE;
++    case Step::kSelectPriorityMechanism:
++      return BARK_WEBAUTHN_SHOW_CONFIRM;
++    case Step::kCableV2QRCode:
++      return BARK_WEBAUTHN_SHOW_QR_CODE;
++    case Step::kCableV2Connecting:
++      return BARK_WEBAUTHN_SHOW_PHONE_CONNECTING;
++    case Step::kCableV2Connected:
++      return BARK_WEBAUTHN_SHOW_PHONE_CONNECTED;
++    case Step::kUsbInsertAndActivate:
++      return BARK_WEBAUTHN_SHOW_SECURITY_KEY;
++    case Step::kClientPinTapAgain:
++      return BARK_WEBAUTHN_SHOW_TOUCH_AGAIN;
++    case Step::kClientPinEntry:
++    case Step::kClientPinSetup:
++    case Step::kClientPinChange:
++      return BARK_WEBAUTHN_SHOW_PIN;
++    case Step::kRetryInternalUserVerification:
++      return BARK_WEBAUTHN_SHOW_RETRY_UV;
++    case Step::kInlineBioEnrollment:
++      return BARK_WEBAUTHN_SHOW_BIO_ENROLL;
++    case Step::kSelectAccount:
++    case Step::kPreSelectAccount:
++      return BARK_WEBAUTHN_SHOW_ACCOUNTS;
++    case Step::kBlePowerOnAutomatic:
++    case Step::kBlePowerOnManual:
++      return BARK_WEBAUTHN_SHOW_BLUETOOTH_OFF;
++    case Step::kBlePermissionMac:
++      return BARK_WEBAUTHN_SHOW_BLUETOOTH_DENIED;
++    case Step::kOffTheRecordInterstitial:
++      return BARK_WEBAUTHN_SHOW_PRIVATE_PROFILE;
++    case Step::kTimedOut:
++      *error = BARK_WEBAUTHN_ERROR_TIMED_OUT;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kKeyNotRegistered:
++      *error = BARK_WEBAUTHN_ERROR_KEY_NOT_REGISTERED;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kKeyAlreadyRegistered:
++      *error = BARK_WEBAUTHN_ERROR_KEY_ALREADY_REGISTERED;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kMissingCapability:
++      *error = BARK_WEBAUTHN_ERROR_MISSING_CAPABILITY;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kStorageFull:
++      *error = BARK_WEBAUTHN_ERROR_STORAGE_FULL;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kClientPinErrorSoftBlock:
++      *error = BARK_WEBAUTHN_ERROR_PIN_SOFT_BLOCK;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kClientPinErrorHardBlock:
++      *error = BARK_WEBAUTHN_ERROR_PIN_HARD_BLOCK;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kClientPinErrorAuthenticatorRemoved:
++      *error = BARK_WEBAUTHN_ERROR_KEY_REMOVED;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kErrorNoAvailableTransports:
++      *error = BARK_WEBAUTHN_ERROR_NO_TRANSPORTS;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kErrorNoPasskeys:
++      *error = BARK_WEBAUTHN_ERROR_NO_PASSKEYS;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kCableV2Error:
++      *error = BARK_WEBAUTHN_ERROR_PHONE;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    case Step::kErrorInternalUnrecognized:
++    case Step::kErrorGpmDisabled:
++    case Step::kErrorWindowsHelloNotEnabled:
++      *error = BARK_WEBAUTHN_ERROR_OTHER;
++      return BARK_WEBAUTHN_SHOW_ERROR;
++    default:
++      // Google Password Manager, passkey upgrade, the Chrome profile's Touch
++      // ID authenticator and Windows: none of them is set up here.
++      return BARK_WEBAUTHN_SHOW_UNSUPPORTED;
++  }
++}
++
++int SourceOf(device::AuthenticatorType type) {
++  switch (type) {
++    case device::AuthenticatorType::kOther:
++      return BARK_WEBAUTHN_SOURCE_SECURITY_KEY;
++    case device::AuthenticatorType::kICloudKeychain:
++      return BARK_WEBAUTHN_SOURCE_ICLOUD_KEYCHAIN;
++    case device::AuthenticatorType::kPhone:
++      return BARK_WEBAUTHN_SOURCE_PHONE;
++    default:
++      return BARK_WEBAUTHN_SOURCE_OTHER;
++  }
++}
++
++int KindOf(const Mechanism& mechanism, int* source) {
++  *source = BARK_WEBAUTHN_SOURCE_OTHER;
++  if (const auto* cred = std::get_if<Mechanism::Credential>(&mechanism.type)) {
++    *source = SourceOf(cred->value().source);
++    return cred->value().source == device::AuthenticatorType::kEnclave ||
++                   cred->value().source == device::AuthenticatorType::kTouchID
++               ? BARK_WEBAUTHN_MECHANISM_UNSUPPORTED
++               : BARK_WEBAUTHN_MECHANISM_ACCOUNT;
++  }
++  if (std::holds_alternative<Mechanism::ICloudKeychain>(mechanism.type)) {
++    return BARK_WEBAUTHN_MECHANISM_ICLOUD_KEYCHAIN;
++  }
++  if (std::holds_alternative<Mechanism::Hybrid>(mechanism.type)) {
++    return BARK_WEBAUTHN_MECHANISM_PHONE;
++  }
++  if (const auto* transport =
++          std::get_if<Mechanism::Transport>(&mechanism.type)) {
++    switch (transport->value()) {
++      case device::FidoTransportProtocol::kUsbHumanInterfaceDevice:
++      case device::FidoTransportProtocol::kNearFieldCommunication:
++        return BARK_WEBAUTHN_MECHANISM_SECURITY_KEY;
++      case device::FidoTransportProtocol::kHybrid:
++        return BARK_WEBAUTHN_MECHANISM_PHONE;
++      default:
++        return BARK_WEBAUTHN_MECHANISM_UNSUPPORTED;
++    }
++  }
++  if (std::holds_alternative<Mechanism::Password>(mechanism.type)) {
++    return BARK_WEBAUTHN_MECHANISM_PASSWORD;
++  }
++  return BARK_WEBAUTHN_MECHANISM_UNSUPPORTED;
++}
++
++int PinErrorOf(device::pin::PINEntryError error) {
++  switch (error) {
++    case device::pin::PINEntryError::kNoError:
++      return BARK_WEBAUTHN_PIN_ERROR_NONE;
++    case device::pin::PINEntryError::kInternalUvLocked:
++      return BARK_WEBAUTHN_PIN_ERROR_UV_LOCKED;
++    case device::pin::PINEntryError::kWrongPIN:
++      return BARK_WEBAUTHN_PIN_ERROR_WRONG;
++    case device::pin::PINEntryError::kTooShort:
++      return BARK_WEBAUTHN_PIN_ERROR_TOO_SHORT;
++    case device::pin::PINEntryError::kInvalidCharacters:
++      return BARK_WEBAUTHN_PIN_ERROR_INVALID_CHARACTERS;
++    case device::pin::PINEntryError::kSameAsCurrentPIN:
++      return BARK_WEBAUTHN_PIN_ERROR_SAME_AS_CURRENT;
++  }
++  return BARK_WEBAUTHN_PIN_ERROR_NONE;
++}
++
++class WebAuthnPrompt;
++
++class WebAuthnBridge {
++ public:
++  static WebAuthnBridge* Get() {
++    static base::NoDestructor<WebAuthnBridge> instance;
++    return instance.get();
++  }
++
++  void SetHandler(const bark_webauthn_handler_t* handler);
++
++  const bark_webauthn_handler_t& handler() const { return handler_; }
++
++  int Add(WebAuthnPrompt* prompt) {
++    const int id = ++last_prompt_id_;
++    prompts_[id] = prompt;
++    return id;
++  }
++
++  void Remove(int prompt_id) { prompts_.erase(prompt_id); }
++
++  WebAuthnPrompt* Find(int prompt_id) {
++    const auto it = prompts_.find(prompt_id);
++    return it == prompts_.end() ? nullptr : it->second.get();
++  }
++
++ private:
++  friend class base::NoDestructor<WebAuthnBridge>;
++  WebAuthnBridge() = default;
++
++  bark_webauthn_handler_t handler_ = {};
++  std::map<int, raw_ptr<WebAuthnPrompt>> prompts_;
++  int last_prompt_id_ = 0;
++};
++
++// Stands in for Chrome's dialog for one request, for its whole life: the
++// model owns it, see AuthenticatorRequestDialogModel::SetEmbedderViewFactory.
++class WebAuthnPrompt : public AuthenticatorRequestDialogViewController,
++                       public AuthenticatorRequestDialogModel::Observer {
++ public:
++  WebAuthnPrompt(int browser_id, Model* model)
++      : browser_id_(browser_id), model_(model) {
++    prompt_id_ = WebAuthnBridge::Get()->Add(this);
++    observation_.Observe(model);
++  }
++
++  ~WebAuthnPrompt() override {
++    WebAuthnBridge::Get()->Remove(prompt_id_);
++    const auto& handler = WebAuthnBridge::Get()->handler();
++    if (handler.on_prompt_gone) {
++      handler.on_prompt_gone(handler.user_data, browser_id_, prompt_id_);
++    }
++  }
++
++  int browser_id() const { return browser_id_; }
++
++  // AuthenticatorRequestDialogModel::Observer:
++  void OnStepTransition() override {
++    ++step_serial_;
++    Report();
++  }
++  void OnSheetModelChanged() override { Report(); }
++  void OnButtonsStateChanged() override { Report(); }
++  void OnModelDestroyed(Model* model) override { model_ = nullptr; }
++
++  // What the user did. Whatever it sets off can end the request, and so
++  // delete this, before it returns: nothing may follow it.
++  bool Act(int step_serial, int action, int index, const char* text);
++
++ private:
++  void Report();
++
++  const int browser_id_;
++  int prompt_id_ = 0;
++  int step_serial_ = 0;
++  raw_ptr<Model> model_;
++  // Which of model_->creds each reported account is.
++  std::vector<size_t> account_indices_;
++  base::ScopedObservation<Model, Model::Observer> observation_{this};
++};
++
++void WebAuthnPrompt::Report() {
++  const auto& handler = WebAuthnBridge::Get()->handler();
++  if (!model_ || !handler.on_state) {
++    return;
++  }
++  const Step step = model_->step();
++
++  bark_webauthn_state_t state = {};
++  state.size = sizeof(state);
++  state.prompt_id = prompt_id_;
++  state.step_serial = step_serial_;
++  state.show = ShowFor(step, &state.error);
++  state.is_create =
++      model_->request_type == device::FidoRequestType::kMakeCredential;
++  state.rp_id = model_->relying_party_id.c_str();
++  const std::string user_name =
++      state.is_create ? model_->user_entity.name.value_or("") : "";
++  state.user_name = user_name.c_str();
++  state.qr_code = step == Step::kCableV2QRCode && model_->cable_qr_string
++                      ? model_->cable_qr_string->c_str()
++                      : nullptr;
++  state.busy = model_->ui_disabled_;
++  state.offer_try_again = model_->offer_try_again_in_ui;
++  state.can_power_on_bluetooth = step == Step::kBlePowerOnAutomatic;
++  state.offer_security_key = model_->show_security_key_on_qr_sheet;
++  state.pin_mode = step == Step::kClientPinSetup    ? BARK_WEBAUTHN_PIN_SET
++                   : step == Step::kClientPinChange ? BARK_WEBAUTHN_PIN_CHANGE
++                                                    : BARK_WEBAUTHN_PIN_ENTER;
++  state.pin_error = PinErrorOf(model_->pin_error);
++  state.pin_min_length = static_cast<int>(model_->min_pin_length);
++  state.pin_attempts = model_->pin_attempts.value_or(-1);
++  state.uv_attempts = model_->uv_attempts.value_or(-1);
++  state.bio_samples_remaining = model_->bio_samples_remaining.value_or(-1);
++  state.bio_max_samples = model_->max_bio_samples.value_or(-1);
++
++  // Sized first: the structs point into these strings.
++  const size_t mechanism_count = model_->mechanisms.size();
++  std::vector<std::string> names(mechanism_count);
++  std::vector<std::string> descriptions(mechanism_count);
++  std::vector<bark_webauthn_mechanism_t> mechanisms(mechanism_count);
++  for (size_t i = 0; i < mechanism_count; ++i) {
++    const Mechanism& mechanism = model_->mechanisms[i];
++    names[i] = base::UTF16ToUTF8(mechanism.name);
++    descriptions[i] = base::UTF16ToUTF8(mechanism.description);
++    mechanisms[i].kind = KindOf(mechanism, &mechanisms[i].source);
++    mechanisms[i].name = names[i].c_str();
++    mechanisms[i].description = descriptions[i].c_str();
++  }
++  state.mechanism_count = mechanism_count;
++  state.mechanisms = mechanisms.data();
++  state.priority_mechanism =
++      model_->priority_mechanism_index
++          ? static_cast<int>(*model_->priority_mechanism_index)
++          : -1;
++
++  account_indices_.clear();
++  const bool lists_accounts = step == Step::kSelectAccount ||
++                              step == Step::kPreSelectAccount ||
++                              step == Step::kPasskeyAutofill;
++  if (lists_accounts) {
++    for (size_t i = 0; i < model_->creds.size(); ++i) {
++      const auto source = model_->creds[i].source;
++      // Google Password Manager is not set up here, and Chrome's own Touch
++      // ID authenticator is not available to the embedder.
++      if (source != device::AuthenticatorType::kEnclave &&
++          source != device::AuthenticatorType::kTouchID) {
++        account_indices_.push_back(i);
++      }
++    }
++  }
++  std::vector<bark_webauthn_account_t> accounts(account_indices_.size());
++  for (size_t i = 0; i < account_indices_.size(); ++i) {
++    const auto& cred = model_->creds[account_indices_[i]];
++    accounts[i].name = cred.user.name ? cred.user.name->c_str() : "";
++    accounts[i].display_name =
++        cred.user.display_name ? cred.user.display_name->c_str() : "";
++    accounts[i].source = SourceOf(cred.source);
++  }
++  state.account_count = accounts.size();
++  state.accounts = accounts.data();
++
++  handler.on_state(handler.user_data, browser_id_, &state);
++}
++
++bool WebAuthnPrompt::Act(int step_serial,
++                         int action,
++                         int index,
++                         const char* text) {
++  if (!model_ || step_serial != step_serial_) {
++    LOG(WARNING) << "bark-webauthn: stale action ignored, prompt "
++                 << prompt_id_;
++    return false;
++  }
++  const Step step = model_->step();
++  switch (action) {
++    case BARK_WEBAUTHN_ACTION_CANCEL:
++      model_->CancelAuthenticatorRequest();
++      return true;
++
++    case BARK_WEBAUTHN_ACTION_START_OVER:
++      model_->StartOver();
++      return true;
++
++    case BARK_WEBAUTHN_ACTION_CHOOSE: {
++      if ((step != Step::kMechanismSelection &&
++           step != Step::kSelectPriorityMechanism) ||
++          index < 0 ||
++          static_cast<size_t>(index) >= model_->mechanisms.size()) {
++        break;
++      }
++      const Mechanism& mechanism =
++          model_->mechanisms[static_cast<size_t>(index)];
++      int source;
++      if (KindOf(mechanism, &source) == BARK_WEBAUTHN_MECHANISM_UNSUPPORTED) {
++        break;
++      }
++      // A copy: running it can replace the list it is in.
++      const base::RepeatingClosure callback = mechanism.callback;
++      callback.Run();
++      return true;
++    }
++
++    case BARK_WEBAUTHN_ACTION_CONFIRM:
++      switch (step) {
++        case Step::kSelectPriorityMechanism:
++          model_->OnUserConfirmedPriorityMechanism();
++          return true;
++        case Step::kBlePowerOnManual:
++          model_->ContinueWithFlowAfterBleAdapterPowered();
++          return true;
++        case Step::kOffTheRecordInterstitial:
++          model_->OnOffTheRecordInterstitialAccepted();
++          return true;
++        case Step::kInlineBioEnrollment:
++          model_->OnBioEnrollmentDone();
++          return true;
++        default:
++          break;
++      }
++      break;
++
++    case BARK_WEBAUTHN_ACTION_ACCOUNT: {
++      if (index < 0 || static_cast<size_t>(index) >= account_indices_.size()) {
++        break;
++      }
++      const size_t cred_index = account_indices_[static_cast<size_t>(index)];
++      if (cred_index >= model_->creds.size()) {
++        break;
++      }
++      if (step == Step::kSelectAccount) {
++        model_->OnAccountSelected(cred_index);
++        return true;
++      }
++      if (step == Step::kPreSelectAccount || step == Step::kPasskeyAutofill) {
++        model_->OnAccountPreselectedIndex(cred_index);
++        return true;
++      }
++      break;
++    }
++
++    case BARK_WEBAUTHN_ACTION_PIN: {
++      if ((step != Step::kClientPinEntry && step != Step::kClientPinSetup &&
++           step != Step::kClientPinChange) ||
++          !text || strnlen(text, kMaxPinBytes + 1) > kMaxPinBytes) {
++        break;
++      }
++      model_->OnHavePIN(base::UTF8ToUTF16(text));
++      return true;
++    }
++
++    case BARK_WEBAUTHN_ACTION_POWER_ON_BLUETOOTH:
++      if (step != Step::kBlePowerOnAutomatic) {
++        break;
++      }
++      model_->PowerOnBleAdapter();
++      return true;
++
++    case BARK_WEBAUTHN_ACTION_BLUETOOTH_SETTINGS:
++      if (step != Step::kBlePermissionMac) {
++        break;
++      }
++      model_->OpenBlePreferences();
++      return true;
++
++    case BARK_WEBAUTHN_ACTION_OTHER_DEVICE: {
++      if (step != Step::kPasskeyAutofill) {
++        break;
++      }
++      auto browser = CefBrowserHostBase::GetBrowserForBrowserId(browser_id_);
++      content::WebContents* web_contents =
++          browser ? browser->GetWebContents() : nullptr;
++      ChromeAuthenticatorRequestDelegate* delegate =
++          web_contents
++              ? AuthenticatorRequestScheduler::GetRequestDelegate(web_contents)
++              : nullptr;
++      if (!delegate || delegate->dialog_model() != model_) {
++        break;
++      }
++      delegate->dialog_controller()->TransitionToModalWebAuthnRequest();
++      return true;
++    }
++
++    default:
++      break;
++  }
++  LOG(WARNING) << "bark-webauthn: action " << action
++               << " does not apply to prompt " << prompt_id_ << " now";
++  return false;
++}
++
++std::unique_ptr<AuthenticatorRequestDialogViewController> CreatePrompt(
++    content::WebContents* web_contents,
++    Model* model) {
++  CEF_REQUIRE_UIT();
++  if (!WebAuthnBridge::Get()->handler().on_state) {
++    return nullptr;
++  }
++  auto browser = CefBrowserHostBase::GetBrowserForContents(web_contents);
++  if (!browser) {
++    // Not one of ours: Chrome's own UI, as before.
++    return nullptr;
++  }
++  return std::make_unique<WebAuthnPrompt>(browser->GetIdentifier(), model);
++}
++
++void WebAuthnBridge::SetHandler(const bark_webauthn_handler_t* handler) {
++  handler_ = handler ? *handler : bark_webauthn_handler_t{};
++  const bool on = !!handler;
++  AuthenticatorRequestDialogModel::SetEmbedderViewFactory(on ? &CreatePrompt
++                                                             : nullptr);
++#if BUILDFLAG(IS_MAC)
++  ChromeWebAuthenticationDelegate::SetICloudKeychainIsPlatformAuthenticator(on);
++#endif
++}
++
++}  // namespace
++
++CEF_EXPORT int bark_webauthn_set_handler(
++    const bark_webauthn_handler_t* handler) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  if (handler && (handler->size < sizeof(bark_webauthn_handler_t) ||
++                  !handler->on_state || !handler->on_prompt_gone)) {
++    LOG(ERROR) << "bark-webauthn: handler struct is too small or incomplete";
++    return 0;
++  }
++  WebAuthnBridge::Get()->SetHandler(handler);
++  LOG(WARNING) << "bark-webauthn: handler " << (handler ? "set" : "cleared");
++  return 1;
++}
++
++CEF_EXPORT int bark_webauthn_act(int browser_id,
++                                 int prompt_id,
++                                 int step_serial,
++                                 int action,
++                                 int index,
++                                 const char* text) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  WebAuthnPrompt* prompt = WebAuthnBridge::Get()->Find(prompt_id);
++  if (!prompt || prompt->browser_id() != browser_id) {
++    LOG(WARNING) << "bark-webauthn: stale action ignored, prompt " << prompt_id
++                 << " is not waiting on browser " << browser_id;
++    return 0;
++  }
++  return prompt->Act(step_serial, action, index, text) ? 1 : 0;
++}
+diff --git a/libcef/browser/embedder_webauthn.h b/libcef/browser/embedder_webauthn.h
+new file mode 100644
+index 0000000..742ae4e
+--- /dev/null
++++ b/libcef/browser/embedder_webauthn.h
+@@ -0,0 +1,225 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_EMBEDDER_WEBAUTHN_H_
++#define CEF_LIBCEF_BROWSER_EMBEDDER_WEBAUTHN_H_
++#pragma once
++
++#include <stddef.h>
++
++#include "cef/include/internal/cef_export.h"
++
++// Chrome runs WebAuthn (passkeys, security keys, phones) for Alloy-style
++// browsers as it is, but draws its dialog in Chrome windows these browsers do
++// not have. These functions hand that dialog to the embedder. They are found
++// by name in the framework, and are not part of the CEF API: nothing here
++// goes through the translator.
++//
++// Everything is called on, and calls back on, the browser process UI thread,
++// after CefInitialize. on_state can be called from inside bark_webauthn_act.
++//
++// Two secrets cross: the QR code's contents, and a PIN the user types. Neither
++// may be logged or kept.
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// What to show. These values are this bridge's, not Chromium's, and stay.
++// Nothing to show: no request, or the system's own passkey sheet is up.
++#define BARK_WEBAUTHN_SHOW_NOTHING 0
++// Pick one of |mechanisms|.
++#define BARK_WEBAUTHN_SHOW_CHOOSE 1
++// Confirm |mechanisms[priority_mechanism]|, or go to the others (start over).
++#define BARK_WEBAUTHN_SHOW_CONFIRM 2
++// Scan |qr_code| with a phone. Bluetooth is on.
++#define BARK_WEBAUTHN_SHOW_QR_CODE 3
++#define BARK_WEBAUTHN_SHOW_PHONE_CONNECTING 4
++// Finish on the phone.
++#define BARK_WEBAUTHN_SHOW_PHONE_CONNECTED 5
++// Insert and touch a security key.
++#define BARK_WEBAUTHN_SHOW_SECURITY_KEY 6
++// Touch the security key again, after the PIN.
++#define BARK_WEBAUTHN_SHOW_TOUCH_AGAIN 7
++// Ask for the key's PIN; |pin_mode| says to enter, set or change it.
++#define BARK_WEBAUTHN_SHOW_PIN 8
++// The key did not recognize the fingerprint; |uv_attempts| are left.
++#define BARK_WEBAUTHN_SHOW_RETRY_UV 9
++// Enroll a fingerprint on the key; |bio_samples_remaining| to go.
++#define BARK_WEBAUTHN_SHOW_BIO_ENROLL 10
++// Pick one of |accounts|.
++#define BARK_WEBAUTHN_SHOW_ACCOUNTS 11
++// Bluetooth is off. |can_power_on_bluetooth| says whether the app may turn it
++// on; if not, the user does, then confirms.
++#define BARK_WEBAUTHN_SHOW_BLUETOOTH_OFF 12
++// Bluetooth permission was denied; offer System Settings.
++#define BARK_WEBAUTHN_SHOW_BLUETOOTH_DENIED 13
++// Confirm going ahead in an off-the-record profile.
++#define BARK_WEBAUTHN_SHOW_PRIVATE_PROFILE 14
++// |error| says what went wrong; |offer_try_again| whether to offer it.
++#define BARK_WEBAUTHN_SHOW_ERROR 15
++// A conditional (autofill) request is waiting. |accounts| can be offered
++// without interrupting the page.
++#define BARK_WEBAUTHN_SHOW_AUTOFILL 16
++// A step only Chrome itself can show, such as Google Password Manager's.
++// Cancel it.
++#define BARK_WEBAUTHN_SHOW_UNSUPPORTED 17
++
++#define BARK_WEBAUTHN_ERROR_NONE 0
++#define BARK_WEBAUTHN_ERROR_TIMED_OUT 1
++#define BARK_WEBAUTHN_ERROR_KEY_NOT_REGISTERED 2
++#define BARK_WEBAUTHN_ERROR_KEY_ALREADY_REGISTERED 3
++#define BARK_WEBAUTHN_ERROR_MISSING_CAPABILITY 4
++#define BARK_WEBAUTHN_ERROR_STORAGE_FULL 5
++// Too many wrong PINs: remove and insert the key again.
++#define BARK_WEBAUTHN_ERROR_PIN_SOFT_BLOCK 6
++// Too many wrong PINs: the key has to be reset.
++#define BARK_WEBAUTHN_ERROR_PIN_HARD_BLOCK 7
++#define BARK_WEBAUTHN_ERROR_KEY_REMOVED 8
++#define BARK_WEBAUTHN_ERROR_NO_TRANSPORTS 9
++#define BARK_WEBAUTHN_ERROR_NO_PASSKEYS 10
++#define BARK_WEBAUTHN_ERROR_PHONE 11
++#define BARK_WEBAUTHN_ERROR_OTHER 12
++
++#define BARK_WEBAUTHN_PIN_ENTER 0
++#define BARK_WEBAUTHN_PIN_SET 1
++#define BARK_WEBAUTHN_PIN_CHANGE 2
++
++#define BARK_WEBAUTHN_PIN_ERROR_NONE 0
++#define BARK_WEBAUTHN_PIN_ERROR_WRONG 1
++#define BARK_WEBAUTHN_PIN_ERROR_TOO_SHORT 2
++#define BARK_WEBAUTHN_PIN_ERROR_INVALID_CHARACTERS 3
++#define BARK_WEBAUTHN_PIN_ERROR_SAME_AS_CURRENT 4
++#define BARK_WEBAUTHN_PIN_ERROR_UV_LOCKED 5
++
++// What a mechanism is.
++#define BARK_WEBAUTHN_MECHANISM_ACCOUNT 0
++#define BARK_WEBAUTHN_MECHANISM_ICLOUD_KEYCHAIN 1
++#define BARK_WEBAUTHN_MECHANISM_PHONE 2
++#define BARK_WEBAUTHN_MECHANISM_SECURITY_KEY 3
++#define BARK_WEBAUTHN_MECHANISM_PASSWORD 4
++#define BARK_WEBAUTHN_MECHANISM_UNSUPPORTED 5
++
++// Where an account's passkey is.
++#define BARK_WEBAUTHN_SOURCE_SECURITY_KEY 0
++#define BARK_WEBAUTHN_SOURCE_ICLOUD_KEYCHAIN 1
++#define BARK_WEBAUTHN_SOURCE_PHONE 2
++#define BARK_WEBAUTHN_SOURCE_OTHER 3
++
++typedef struct _bark_webauthn_mechanism_t {
++  int kind;
++  // For BARK_WEBAUTHN_MECHANISM_ACCOUNT.
++  int source;
++  // Chrome's label, localized, or the account's name.
++  const char* name;
++  // May be empty.
++  const char* description;
++} bark_webauthn_mechanism_t;
++
++typedef struct _bark_webauthn_account_t {
++  const char* name;
++  const char* display_name;
++  int source;
++} bark_webauthn_account_t;
++
++// One request's state. Pointers are only valid during the call.
++typedef struct _bark_webauthn_state_t {
++  // sizeof(bark_webauthn_state_t), so the struct can grow.
++  size_t size;
++  // The same for one request, from its first state to on_prompt_gone.
++  int prompt_id;
++  // Changes whenever |show| does or the lists change. Actions carry it back,
++  // so one meant for something no longer shown is ignored.
++  int step_serial;
++  int show;
++  int error;
++  int is_create;
++  // The relying party, for example "github.com". Always show it.
++  const char* rp_id;
++  // For create(): the account the passkey is for. Empty otherwise.
++  const char* user_name;
++  // For BARK_WEBAUTHN_SHOW_QR_CODE: the FIDO:/ URL to draw as a QR code.
++  // Null otherwise. Secret: do not log or keep it.
++  const char* qr_code;
++  // Show progress: only cancelling does anything now.
++  int busy;
++  int offer_try_again;
++  int can_power_on_bluetooth;
++  // The QR sheet offers a security key too.
++  int offer_security_key;
++  int pin_mode;
++  int pin_error;
++  int pin_min_length;
++  // -1 when not known.
++  int pin_attempts;
++  int uv_attempts;
++  int bio_samples_remaining;
++  int bio_max_samples;
++  size_t mechanism_count;
++  const bark_webauthn_mechanism_t* mechanisms;
++  // An index into |mechanisms|, or -1.
++  int priority_mechanism;
++  size_t account_count;
++  const bark_webauthn_account_t* accounts;
++} bark_webauthn_state_t;
++
++typedef struct _bark_webauthn_handler_t {
++  // sizeof(bark_webauthn_handler_t), so the struct can grow.
++  size_t size;
++
++  // What a request of |browser_id| shows now. Replaces any state before it of
++  // the same |prompt_id|.
++  void(CEF_CALLBACK* on_state)(void* user_data,
++                               int browser_id,
++                               const bark_webauthn_state_t* state);
++
++  // The request ended: answered, cancelled, timed out, or its page went away.
++  void(CEF_CALLBACK* on_prompt_gone)(void* user_data,
++                                     int browser_id,
++                                     int prompt_id);
++
++  void* user_data;
++} bark_webauthn_handler_t;
++
++// What the user did.
++#define BARK_WEBAUTHN_ACTION_CANCEL 0
++// |index| into |mechanisms|.
++#define BARK_WEBAUTHN_ACTION_CHOOSE 1
++// Accept what is shown: the priority mechanism, Bluetooth turned on by hand,
++// the off-the-record warning, a finished fingerprint enrollment.
++#define BARK_WEBAUTHN_ACTION_CONFIRM 2
++// Try again, or back to the other ways.
++#define BARK_WEBAUTHN_ACTION_START_OVER 3
++// |index| into |accounts|.
++#define BARK_WEBAUTHN_ACTION_ACCOUNT 4
++// |text| is the PIN, UTF-8. For setting or changing one, the app has already
++// had it typed twice.
++#define BARK_WEBAUTHN_ACTION_PIN 5
++#define BARK_WEBAUTHN_ACTION_POWER_ON_BLUETOOTH 6
++#define BARK_WEBAUTHN_ACTION_BLUETOOTH_SETTINGS 7
++// From BARK_WEBAUTHN_SHOW_AUTOFILL: use a phone or security key instead.
++#define BARK_WEBAUTHN_ACTION_OTHER_DEVICE 8
++
++// Sets the one handler, copying |handler|, and turns on iCloud Keychain as
++// the platform authenticator. Null takes both away again; do that only at
++// shutdown, as requests under way are left with nothing to show them.
++// Returns 1 on success.
++CEF_EXPORT int bark_webauthn_set_handler(
++    const bark_webauthn_handler_t* handler);
++
++// Acts on request |prompt_id| of |browser_id|, as it was at |step_serial|.
++// |index| and |text| are for the actions that say so, and ignored otherwise.
++// Returns 1 if it was acted on, and 0 for something no longer shown.
++CEF_EXPORT int bark_webauthn_act(int browser_id,
++                                 int prompt_id,
++                                 int step_serial,
++                                 int action,
++                                 int index,
++                                 const char* text);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // CEF_LIBCEF_BROWSER_EMBEDDER_WEBAUTHN_H_

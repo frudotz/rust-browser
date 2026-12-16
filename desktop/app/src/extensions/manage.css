@@ -1,0 +1,18 @@
+article {
+  display: flex; align-items: flex-start; gap: 14px; padding: 16px;
+  background: var(--card); border: 1px solid var(--stroke); border-radius: 12px;
+}
+article + article { margin-top: 8px; }
+article.off img, article.off .about { opacity: 0.5; }
+img { width: 32px; height: 32px; flex: none; object-fit: contain; border-radius: 6px; }
+.about { flex: 1; min-width: 0; }
+button.remove:hover { color: var(--danger); }
+h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.version { color: var(--dim); font-weight: 400; font-size: 12px; margin-left: 2px; }
+.description, .access { margin: 2px 0 0; color: var(--dim); font-size: 13px; }
+.description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.access { font-size: 12px; margin-top: 6px; }
+.access:empty, .description:empty { display: none; }
+.controls { display: flex; align-items: center; gap: 2px; flex: none; }
+#note { color: var(--dim); }
+button:disabled { opacity: 0.5; cursor: default; }

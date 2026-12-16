@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "gpui-window", not(debug_assertions)), windows_subsystem = "windows")]
+
 use rb_core::profile::ProfileKind;
 use rb_desktop_app::{Result, driver};
 use std::path::PathBuf;
@@ -68,7 +70,9 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "gpui-window"))]
         Some("--cef-smoke") => windows_view::cef_smoke(),
         #[cfg(all(windows, feature = "gpui-window"))]
-        None | Some("--native-smoke") => windows_view::run(mode.is_some()),
+        Some("--native-smoke") => windows_view::run(true),
+        #[cfg(all(windows, feature = "gpui-window"))]
+        None => windows_view::browse(&root, matches!(kind, ProfileKind::Ephemeral)),
         _ => Err(usage.into()),
     }
 }

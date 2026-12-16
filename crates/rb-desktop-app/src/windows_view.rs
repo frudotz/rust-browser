@@ -50,10 +50,33 @@ pub fn run(smoke: bool) -> rb_desktop_app::Result<()> {
     outcome.replace(Ok(()))
 }
 
+/// Launch the sandboxed Chrome-style browser window with a persistent profile.
+pub fn browse(root: &std::path::Path, ephemeral: bool) -> rb_desktop_app::Result<()> {
+    let temp;
+    let profile = if ephemeral {
+        temp = tempfile::tempdir()?;
+        temp.path().to_path_buf()
+    } else {
+        let dir = root.join("Profile");
+        std::fs::create_dir_all(&dir)?;
+        dir
+    };
+    let host = std::env::current_exe()?.with_file_name(format!("{PRODUCT_NAME} Host.exe"));
+    let status = std::process::Command::new(host)
+        .env("PROBE_PROFILE", &profile)
+        .env("PRODUCT_NAME", PRODUCT_NAME)
+        .status()?;
+    if !status.success() {
+        return Err(format!("Browser exited abnormally ({status})").into());
+    }
+    Ok(())
+}
+
 pub fn cef_smoke() -> rb_desktop_app::Result<()> {
     let profile = tempfile::tempdir()?;
     let host = std::env::current_exe()?.with_file_name(format!("{PRODUCT_NAME} Host.exe"));
     let status = std::process::Command::new(host)
+        .env("PROBE_SMOKE", "1")
         .env("PROBE_PROFILE", profile.path())
         .env("PRODUCT_NAME", PRODUCT_NAME)
         .status()?;

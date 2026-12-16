@@ -1,4 +1,7 @@
-#![cfg_attr(all(windows, feature = "gpui-window", not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, feature = "gpui-window", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 use rb_core::profile::ProfileKind;
 use rb_desktop_app::{Result, driver};

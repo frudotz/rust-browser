@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = []
 download-survival = ["gpui-window"]
-# Native GPUI 0.3 window frontend (macOS only; requires Metal/AppKit). The core controller,
+# Native GPUI 0.3 window frontend (macOS Metal or Windows DirectX). The core controller,
 # address-bar validator, REPL frontend, and CEF supervisor build everywhere without it.
 gpui-window = ["dep:gpui", "dep:gpui_platform"]
 
@@ -32,3 +32,7 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"], optional = true }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "=0.3.0", default-features = false, optional = true }
+gpui_platform = { version = "=0.3.0", default-features = false, optional = true }

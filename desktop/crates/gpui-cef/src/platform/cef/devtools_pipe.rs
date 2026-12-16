@@ -149,33 +149,31 @@ pub(crate) fn add_switches(command_line: &mut CommandLine, extensions: &[PathBuf
         Some(&"load-extension".into()),
         Some(&paths.join(",").as_str().into()),
     );
-    disable_feature(command_line, "DisableLoadExtensionCommandLineSwitch");
+    disable_features(command_line, &["DisableLoadExtensionCommandLineSwitch"]);
 }
 
-/// Switches one of Chromium's features off, keeping every feature that is
-/// off already. CEF puts its own list in `disable-features` before it hands
-/// us the command line, and what is on it has to stay there: from Chromium
-/// 158 it has `AperitifHelpers`, without which the browser starts its helper
-/// processes from helper apps a CEF bundle does not have, and none of them
-/// starts. Setting the switch to a value of our own took CEF's list away.
-pub(crate) fn disable_feature(command_line: &mut CommandLine, feature: &str) {
+/// Appends Chromium `disable-features` flags while preserving CEF defaults
+/// such as `AperitifHelpers`, which helper process startup depends on.
+pub(crate) fn disable_features(command_line: &mut CommandLine, features: &[&str]) {
     let name: CefString = "disable-features".into();
     let already = CefString::from(&command_line.switch_value(Some(&name))).to_string();
-    let features = with_feature(&already, feature);
-    command_line.append_switch_with_value(Some(&name), Some(&features.as_str().into()));
+    let merged = with_features(&already, features);
+    command_line.append_switch_with_value(Some(&name), Some(&merged.as_str().into()));
 }
 
-/// A comma-separated list of features with one more on it, once.
-fn with_feature(already: &str, feature: &str) -> String {
-    let mut features: Vec<&str> = already
+pub(crate) fn with_features(already: &str, features: &[&str]) -> String {
+    let mut merged: Vec<&str> = already
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect();
-    if !features.contains(&feature) {
-        features.push(feature);
+    for feature in features {
+        let trimmed = feature.trim();
+        if !trimmed.is_empty() && !merged.contains(&trimmed) {
+            merged.push(trimmed);
+        }
     }
-    features.join(",")
+    merged.join(",")
 }
 
 /// Sends a command and waits for its answer. Blocks, so keep it off the main
@@ -346,20 +344,20 @@ pub fn loaded() -> Result<Vec<(String, PathBuf)>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_feature;
+    use super::with_features;
 
     #[test]
     fn a_feature_is_added_to_the_ones_that_are_off_already() {
-        assert_eq!(with_feature("", "Ours"), "Ours");
+        assert_eq!(with_features("", &["Ours"]), "Ours");
         assert_eq!(
-            with_feature("AperitifHelpers,GlicActorUi", "Ours"),
+            with_features("AperitifHelpers,GlicActorUi", &["Ours"]),
             "AperitifHelpers,GlicActorUi,Ours"
         );
-        assert_eq!(with_feature("A, ,B,", "Ours"), "A,B,Ours");
+        assert_eq!(with_features("A, ,B,", &["Ours"]), "A,B,Ours");
     }
 
     #[test]
     fn a_feature_that_is_off_already_is_not_named_twice() {
-        assert_eq!(with_feature("A,Ours", "Ours"), "A,Ours");
+        assert_eq!(with_features("A,Ours", &["Ours"]), "A,Ours");
     }
 }

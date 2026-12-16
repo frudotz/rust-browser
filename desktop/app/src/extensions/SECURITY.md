@@ -112,9 +112,11 @@ extension. These live in `access.rs` and the hub:
   needs a Chrome window, so nothing can grant it on an Alloy page. The prompt
   says so. Without `scripting` the grant is real and browser-side. All the
   extensions that matter here declare broad hosts anyway.
-- **An extension's real powers are Chromium's to limit.** One with `debugger`,
-  `cookies` or `webRequest` has them in full, as in Chrome. The prompt names
-  them. `management` lets one turn others off.
+- **An extension's real powers are Chromium's to limit.** One with `cookies` or
+  `webRequest` has them in full, as in Chrome, and the prompt names them.
+  `debugger` is refused at install and load. `management` is stripped from
+  third-party manifests at install and refused if present on disk, so third-party
+  extensions cannot disable `orbit-core` or other extensions.
 - **Any extension can still navigate another's host page** with `tabs.update`,
   orbit-core's included. It gains nothing, and the page comes back, but it can
   make that extension stumble.

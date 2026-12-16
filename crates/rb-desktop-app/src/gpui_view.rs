@@ -5,7 +5,7 @@ use crate::{
     cef_host::{Command, native::CefRuntimeAdapter},
     controller::Controller,
     driver::{NativeSmokeCompletion, native_smoke_after_tab_close},
-    tab_strip::{cycle_tab_id, nth_tab_id, strip_rows},
+    tab_strip::{cycle_tab_id, nth_tab_id, scroll_offset, strip_ids, strip_rows},
     theme,
     ui_state::{
         AddressEdit, AddressSecurity, ApprovalIntent, DROPDOWN_TITLE_WIDTH, DROPDOWN_URL_WIDTH,
@@ -17,8 +17,9 @@ use crate::{
     },
 };
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyDownEvent, QuitMode, Window, WindowBounds, WindowOptions,
-    deferred, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, QuitMode,
+    ScrollHandle, Window, WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, rgb,
+    size,
 };
 use rb_core::profile::ProfileKind;
 use std::{cell::RefCell, os::unix::process::CommandExt, path::PathBuf, rc::Rc, time::Duration};
@@ -37,6 +38,7 @@ struct Companion {
     settings_open: bool,
     settings_homepage: Option<AddressEdit>,
     settings_error: Option<String>,
+    scroll: ScrollHandle,
 }
 
 #[derive(Clone)]
@@ -494,7 +496,7 @@ impl Companion {
     fn tab_action(&self, command: TabCommand) -> Option<Action> {
         let guard = self.shell.borrow();
         let app = guard.as_ref()?;
-        let ids: Vec<u64> = app.shell().tabs().iter().map(|tab| tab.id).collect();
+        let ids = strip_ids(app.shell().tabs());
         let active = app.active().id;
         match command {
             TabCommand::NewTab => Some(Action::New),
@@ -805,18 +807,48 @@ fn address_field(
     section.into_any_element()
 }
 
-/// The tab strip: one cell per tab (title area + close button) with the
-/// active tab highlighted, followed by the new-tab button. Selection and
-/// close are sibling hit targets, so closing a tab never also selects it.
-/// Labels come from `tab_strip::strip_rows`; this function only draws.
-fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
-    let rows = strip_rows(app.shell().tabs(), app.active().id);
+struct CloseTabTooltip;
+
+impl Render for CloseTabTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(theme::SPACE_2))
+            .py(px(theme::SPACE_1))
+            .rounded_md()
+            .bg(rgb(theme::CONTROL))
+            .text_color(rgb(theme::TEXT))
+            .child("Close tab")
+    }
+}
+
+/// The tab strip: one cell per tab (favicon, single status marker, title area,
+/// close button) with the active tab highlighted, followed by the new-tab
+/// button. Selection and close are sibling hit targets, so closing a tab never
+/// also selects it. Ordering, labels, markers and scroll math all come from
+/// `tab_strip`; this function only draws.
+fn tab_strip(
+    app: &Shell,
+    window: &mut Window,
+    scroll: &ScrollHandle,
+    cx: &mut Context<Companion>,
+) -> gpui::AnyElement {
+    let rows = strip_rows(app.shell().tabs(), app.active().id, |id| {
+        app.is_discarded(id)
+    });
+    let active_index = rows
+        .iter()
+        .position(|row| row.is_active)
+        .unwrap_or_default();
+    let viewport_width = window.viewport_size().width.to_f64() as f32;
+    let offset = scroll_offset(active_index, theme::TAB_MAX_WIDTH, viewport_width);
+    scroll.set_offset(point(px(-offset), px(0.0)));
     let mut strip = div()
         .id("tab-strip")
         .flex()
         .items_center()
         .gap(px(theme::SPACE_1))
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(scroll);
     for row in rows {
         let close = div()
             .id(("tab-close", row.id))
@@ -832,10 +864,24 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             .hover(|s| s.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
             .focusable()
             .focus(theme::focus_ring)
+            .aria_label("Close tab")
+            .tooltip(|_, cx| cx.new(|_| CloseTabTooltip).into())
             .child("×")
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                 this.act(&Action::CloseTab(row.id), cx);
             }));
+        let favicon = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(theme::SPACE_4))
+            .h(px(theme::SPACE_4))
+            .rounded_md()
+            .bg(rgb(theme::BADGE_SURFACE))
+            .text_color(rgb(theme::TEXT))
+            .text_size(px(theme::FONT_SIZE_SM))
+            .child(row.favicon);
         let select = div()
             .id(("tab", row.id))
             .cursor_pointer()
@@ -844,7 +890,9 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             .py(px(theme::SPACE_1))
             .min_h(px(theme::HIT_TARGET))
             .max_w(px(theme::TAB_MAX_WIDTH))
-            .truncate()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_1))
             .bg(if row.is_active {
                 rgb(theme::SELECTION)
             } else {
@@ -858,14 +906,32 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
             })
             .focusable()
             .focus(theme::focus_ring)
-            .child(if app.is_discarded(row.id) {
-                format!("Discarded · {}", row.label)
-            } else {
-                row.label
-            })
-            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                this.act(&Action::Select(row.id), cx);
-            }));
+            .child(favicon);
+        let select = if row.collapsed {
+            select.min_w(px(theme::HIT_TARGET)).justify_center()
+        } else {
+            select.truncate()
+        };
+        let glyph = row.marker.glyph();
+        let select = if glyph.is_empty() {
+            select
+        } else {
+            select.child(div().text_color(rgb(theme::MUTED)).child(glyph))
+        };
+        let select = if row.collapsed {
+            select
+        } else {
+            select.child(row.label)
+        };
+        let select = select.on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            this.act(&Action::Select(row.id), cx);
+        }));
+        let select = select.on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                this.act(&Action::CloseTab(row.id), cx);
+            }),
+        );
         strip = strip.child(
             div()
                 .id(("tab-cell", row.id))
@@ -901,7 +967,7 @@ fn tab_strip(app: &Shell, cx: &mut Context<Companion>) -> gpui::AnyElement {
 }
 
 impl Render for Companion {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let guard = self.shell.borrow();
         let mut page = div()
             .id("shell")
@@ -954,7 +1020,7 @@ impl Render for Companion {
         );
         // Built before `button` (which borrows `cx`) so the strip can use
         // click listeners too.
-        let strip = tab_strip(app, cx);
+        let strip = tab_strip(app, window, &self.scroll, cx);
         let mut button = |label: String, action: Action| {
             seq += 1;
             theme::button(
@@ -1379,6 +1445,7 @@ pub fn run(root: PathBuf, kind: ProfileKind, safe: bool, smoke: bool) -> Result<
                             settings_open: false,
                             settings_homepage: None,
                             settings_error: None,
+                            scroll: ScrollHandle::new(),
                             zoom_label: None,
                         }
                     })

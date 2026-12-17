@@ -68,10 +68,12 @@ jobs:
           python scripts/package_windows.py --dll target/x86_64-pc-windows-msvc/release/orbit_browser.dll --helper-dll target/x86_64-pc-windows-msvc/release/orbit_browser_helper.dll --cef-root "$env:CEF_ROOT" --out dist
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Smoke test unpacked Windows build
+        id: smoke
         timeout-minutes: 5
         run: |
           $name = $env:PRODUCT_NAME
           if (Test-Path smoke) { Remove-Item -Recurse -Force smoke }
+          if (Test-Path smoke-capture.png) { Remove-Item -Force smoke-capture.png }
           Expand-Archive -LiteralPath "dist/$name-windows-x64.zip" -DestinationPath smoke
           icacls "smoke/$name" /grant '*S-1-15-2-1:(OI)(CI)(RX)' /grant '*S-1-15-2-2:(OI)(CI)(RX)'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -80,53 +82,112 @@ jobs:
           if (Test-Path $appdata) { Remove-Item -Recurse -Force $appdata }
           New-Item -ItemType Directory -Force -Path $appdata | Out-Null
 
-          $stdout = Join-Path $env:RUNNER_TEMP "orbit-smoke-stdout.log"
-          $stderr = Join-Path $env:RUNNER_TEMP "orbit-smoke-stderr.log"
-          $appLog = Join-Path $appdata "$name\logs\$name.log"
-          $cefLog = Join-Path $appdata "$name\logs\cef-smoke.log"
-          $env:LOCALAPPDATA = $appdata
-          $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
-          $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "30"
+          $webroot = Join-Path $env:RUNNER_TEMP "orbit-smoke-web"
+          if (Test-Path $webroot) { Remove-Item -Recurse -Force $webroot }
+          New-Item -ItemType Directory -Force -Path $webroot | Out-Null
+          $html = @(
+            '<!doctype html>'
+            '<html><head><meta charset="utf-8"><title>orbit-win-smoke</title>'
+            '<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#ff00ff;overflow:hidden}#beacon{width:100%;height:100%;background:#ff00ff}</style>'
+            '</head><body><div id="beacon"></div></body></html>'
+          ) -join "`n"
+          Set-Content -LiteralPath (Join-Path $webroot "index.html") -Value $html -Encoding UTF8
 
-          $exe = (Resolve-Path "smoke/$name/$name.exe").Path
-          $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
-            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-          $null = $proc.Handle
-          $timedOut = -not $proc.WaitForExit(60000)
-          if ($timedOut) {
-            Write-Host "=== live processes before kill ==="
-            Get-Process | Where-Object { $_.ProcessName -like "$name*" -or $_.ProcessName -like "bootstrap*" } | Format-Table Id, ProcessName, WorkingSet64 -AutoSize
-            taskkill /F /T /PID $proc.Id | Out-Null
-          }
-          $code = if ($timedOut) { 124 } else { $proc.ExitCode }
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+          $listener.Stop()
 
-          Write-Host "=== exit code: $code ==="
-          $combined = ""
-          foreach ($f in @($stdout, $stderr, $appLog)) {
-            if (Test-Path $f) {
-              Write-Host "=== $f ==="
-              $content = Get-Content -Raw -LiteralPath $f
-              Write-Host $content
-              $combined += $content + "`n"
+          $httpOut = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stdout.log"
+          $httpErr = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stderr.log"
+          $httpProc = Start-Process -FilePath "python" `
+            -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", $webroot) `
+            -RedirectStandardOutput $httpOut -RedirectStandardError $httpErr -PassThru
+          try {
+            $smokeUrl = "http://127.0.0.1:$port/index.html"
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $smokeUrl -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            if (-not $ready) {
+              Write-Error "Local smoke HTTP server did not become ready on $smokeUrl"
+              exit 1
+            }
+
+            $stdout = Join-Path $env:RUNNER_TEMP "orbit-smoke-stdout.log"
+            $stderr = Join-Path $env:RUNNER_TEMP "orbit-smoke-stderr.log"
+            $appLog = Join-Path $appdata "$name\logs\$name.log"
+            $cefLog = Join-Path $appdata "$name\logs\cef-smoke.log"
+            $screenshot = Join-Path (Resolve-Path ".").Path "smoke-capture.png"
+            $env:LOCALAPPDATA = $appdata
+            $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
+            $env:ORBIT_DEV_WINDOWS_SMOKE_URL = $smokeUrl
+            $env:ORBIT_DEV_WINDOWS_SMOKE_SCREENSHOT = $screenshot
+            $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "30"
+
+            $exe = (Resolve-Path "smoke/$name/$name.exe").Path
+            $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            $null = $proc.Handle
+            $timedOut = -not $proc.WaitForExit(60000)
+            if ($timedOut) {
+              Write-Host "=== live processes before kill ==="
+              Get-Process | Where-Object { $_.ProcessName -like "$name*" -or $_.ProcessName -like "bootstrap*" } | Format-Table Id, ProcessName, WorkingSet64 -AutoSize
+              taskkill /F /T /PID $proc.Id | Out-Null
+            }
+            $code = if ($timedOut) { 124 } else { $proc.ExitCode }
+
+            Write-Host "=== exit code: $code ==="
+            $combined = ""
+            foreach ($f in @($stdout, $stderr, $appLog)) {
+              if (Test-Path $f) {
+                Write-Host "=== $f ==="
+                $content = Get-Content -Raw -LiteralPath $f
+                Write-Host $content
+                $combined += $content + "`n"
+              }
+            }
+            if (($code -ne 0 -or $combined -notmatch "WINDOWS_SMOKE_OK") -and (Test-Path $cefLog)) {
+              Write-Host "=== $cefLog (tail 120) ==="
+              Get-Content -Tail 120 -LiteralPath $cefLog | Write-Host
+            }
+
+            if ($timedOut) {
+              Write-Error "Windows smoke process timed out after 60s"
+              exit 1
+            }
+            if ($code -ne 0) {
+              Write-Error "Windows smoke exited with code $code"
+              exit $code
+            }
+            if ($combined -notmatch "WINDOWS_SMOKE_OK") {
+              Write-Error "Missing WINDOWS_SMOKE_OK marker in smoke logs"
+              exit 1
+            }
+            if (-not (Test-Path $screenshot) -or (Get-Item $screenshot).Length -le 0) {
+              Write-Error "Missing or empty Windows smoke screenshot at $screenshot"
+              exit 1
+            }
+          } finally {
+            if ($httpProc -and -not $httpProc.HasExited) {
+              Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue
             }
           }
-          if (($code -ne 0 -or $combined -notmatch "WINDOWS_SMOKE_OK") -and (Test-Path $cefLog)) {
-            Write-Host "=== $cefLog (tail 120) ==="
-            Get-Content -Tail 120 -LiteralPath $cefLog | Write-Host
-          }
-
-          if ($timedOut) {
-            Write-Error "Windows smoke process timed out after 60s"
-            exit 1
-          }
-          if ($code -ne 0) {
-            Write-Error "Windows smoke exited with code $code"
-            exit $code
-          }
-          if ($combined -notmatch "WINDOWS_SMOKE_OK") {
-            Write-Error "Missing WINDOWS_SMOKE_OK marker in smoke logs"
-            exit 1
-          }
+      - name: Upload Windows smoke screenshot
+        if: always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PRODUCT_NAME }}-windows-smoke-screenshot
+          path: desktop/smoke-capture.png
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.PRODUCT_NAME }}-windows-x64

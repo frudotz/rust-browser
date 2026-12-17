@@ -21,14 +21,18 @@ mod pump;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
+    path::PathBuf,
     rc::Rc,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicPtr, Ordering},
+        OnceLock,
+    },
 };
 
 use cef::{
     browser_host_create_browser_sync, execute_process, initialize, BrowserSettings, CefString,
-    CefStringList, ImplBrowser, ImplBrowserHost, ImplFrame, MainArgs, Rect, RuntimeStyle, Settings,
-    WindowInfo, ZoomCommand,
+    CefStringList, CefStringUtf16, ImplBrowser, ImplBrowserHost, ImplFrame, MainArgs, Rect,
+    RuntimeStyle, Settings, WindowInfo, ZoomCommand,
 };
 use gpui::{
     div, prelude::*, App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId,
@@ -48,6 +52,22 @@ static BOOTSTRAP_INSTANCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut
 static BOOTSTRAP_SANDBOX_INFO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// Set once [`execute_windows_subprocess`] has run `cef::execute_process`.
 static SUBPROCESS_EXECUTED: AtomicBool = AtomicBool::new(false);
+/// Resolved `Settings::browser_subprocess_path` used for sandboxed CEF child
+/// processes (`<ProductName> Helper.exe`), recorded for smoke diagnostics.
+static BROWSER_SUBPROCESS_PATH: OnceLock<Option<String>> = OnceLock::new();
+
+/// Locates the sibling `<exe_stem> Helper.exe` sandbox subprocess bootstrapper.
+///
+/// Using a dedicated `bootstrap.exe` + minimal helper DLL (`RunWinMain`) keeps
+/// Win32k-locked renderer/utility subprocesses from loading the full GPUI
+/// browser DLL (whose static `user32.dll`/`gdi32.dll`/DirectX imports fail
+/// `DllMain` under `MITIGATION_WIN32K_DISABLE`).
+fn windows_helper_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    let helper = exe.with_file_name(format!("{stem} Helper.exe"));
+    helper.is_file().then_some(helper)
+}
 
 /// Records the `HINSTANCE` and `windows_sandbox_info` passed by CEF's Windows
 /// `bootstrap.exe` into `RunWinMain`. Must be called before [`execute_windows_subprocess`]
@@ -121,6 +141,18 @@ impl Runtime {
             command_line_args_disabled: self.0.options.ignore_command_line.into(),
             ..Default::default()
         };
+        if let Some(helper) = windows_helper_exe() {
+            let path_str = helper.to_string_lossy().into_owned();
+            log::info!("Windows CEF subprocess helper: {path_str}");
+            settings.browser_subprocess_path = path_str.as_str().into();
+            let _ = BROWSER_SUBPROCESS_PATH.set(Some(path_str));
+        } else {
+            log::warn!(
+                "Windows CEF helper executable (<Name> Helper.exe) not found next to current_exe; \
+                 falling back to self-reexec (Win32k-locked subprocesses may fail loading GPUI DLL)"
+            );
+            let _ = BROWSER_SUBPROCESS_PATH.set(None);
+        }
         if let Some(log_file) = &self.0.options.log_file {
             settings.log_file = log_file.to_string_lossy().as_ref().into();
             settings.log_severity = cef::LogSeverity::VERBOSE;
@@ -150,6 +182,7 @@ impl Runtime {
         }
 
         pump::ensure_running();
+        pump::schedule(0);
 
         // Ensure CEF browsers close and `cef::shutdown()` runs cleanly when GPUI quits.
         cx.on_app_quit(|_| async {
@@ -230,7 +263,9 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
 
     let mut app = GpuiCefWinApp::new(AppConfig {
         remote_debugging_port: options.remote_debugging_port,
-        log_to_stderr: options.log_to_stderr,
+        // On Windows, `--enable-logging=stderr` overrides `Settings::log_file`,
+        // so only enable stderr logging when file logging is not requested.
+        log_to_stderr: options.log_to_stderr && options.log_file.is_none(),
         spellcheck_languages: options.spellcheck_languages.clone(),
         plain_arguments,
     });
@@ -268,8 +303,24 @@ pub struct WindowsSmokeState {
     pub parent_hwnd: isize,
     pub child_hwnd: isize,
     pub bounds: Option<(i32, i32)>,
+    pub current_url: String,
+    pub load_started_url: Option<String>,
     pub loaded_url: Option<String>,
+    pub last_load_error: Option<String>,
+    pub render_process_terminated: Option<String>,
+    pub document_available: bool,
     pub is_loading: bool,
+    pub loading_state_changes: u64,
+    pub address_changes: u64,
+    pub console_messages: u64,
+    pub pump_hwnd: isize,
+    pub pump_ticks: u64,
+    pub schedule_calls: u64,
+    pub open_browsers: usize,
+    pub browser_subprocess_path: Option<String>,
+    pub has_browser: bool,
+    pub browser_is_loading: Option<bool>,
+    pub main_frame_url: Option<String>,
 }
 
 impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
@@ -418,15 +469,38 @@ impl Webview {
         self.shared.is_loading()
     }
 
-    /// Snapshot of the Win32 parent/child handles, physical bounds, and main
-    /// frame load completion for the bounded Windows smoke test.
+    /// Snapshot of the Win32 parent/child handles, physical bounds, pump
+    /// counters, and main frame load state for the bounded Windows smoke test.
     pub fn windows_smoke_state(&self) -> WindowsSmokeState {
+        let pump_stats = pump::stats();
+        let browser = self.shared.browser();
+        let browser_is_loading = browser.as_ref().map(|b| b.is_loading() != 0);
+        let main_frame_url = browser
+            .as_ref()
+            .and_then(ImplBrowser::main_frame)
+            .map(|frame| CefStringUtf16::from(&frame.url()).to_string());
         WindowsSmokeState {
             parent_hwnd: self.shared.parent_hwnd(),
             child_hwnd: self.shared.child_hwnd(),
             bounds: self.shared.bounds().map(|rect| (rect.width, rect.height)),
+            current_url: self.shared.url(),
+            load_started_url: self.shared.load_started_url(),
             loaded_url: self.shared.loaded_url(),
+            last_load_error: self.shared.last_load_error(),
+            render_process_terminated: self.shared.render_process_terminated(),
+            document_available: self.shared.document_available(),
             is_loading: self.shared.is_loading(),
+            loading_state_changes: self.shared.loading_state_changes(),
+            address_changes: self.shared.address_changes(),
+            console_messages: self.shared.console_messages(),
+            pump_hwnd: pump_stats.pump_hwnd,
+            pump_ticks: pump_stats.pump_ticks,
+            schedule_calls: pump_stats.schedule_calls,
+            open_browsers: pump_stats.open_browsers,
+            browser_subprocess_path: BROWSER_SUBPROCESS_PATH.get().cloned().flatten(),
+            has_browser: browser.is_some(),
+            browser_is_loading,
+            main_frame_url,
         }
     }
 
@@ -692,6 +766,9 @@ impl Render for Webview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for message in self.shared.take_messages() {
             cx.emit(crate::WebviewEvent::Message(message));
+        }
+        for event in self.shared.take_events() {
+            cx.emit(event);
         }
         div()
             .track_focus(&self.focus_handle)

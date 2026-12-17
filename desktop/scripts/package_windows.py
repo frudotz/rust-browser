@@ -105,7 +105,20 @@ def default_dll_path():
     return fallback if fallback.is_file() else preferred
 
 
-def package(dll, cef, out, name=None):
+def default_helper_dll_path(dll=None):
+    if dll is not None:
+        sibling = Path(dll).with_name("orbit_browser_helper.dll")
+        if sibling.is_file():
+            return sibling
+    target = Path(os.getenv("CARGO_TARGET_DIR", DESKTOP_ROOT / "target"))
+    preferred = target / "x86_64-pc-windows-msvc/release/orbit_browser_helper.dll"
+    if preferred.is_file():
+        return preferred
+    fallback = target / "release/orbit_browser_helper.dll"
+    return fallback if fallback.is_file() else None
+
+
+def package(dll, cef, out, name=None, helper_dll=None):
     dll = Path(dll)
     cef = Path(cef)
     out = Path(out)
@@ -117,6 +130,9 @@ def package(dll, cef, out, name=None):
         "LICENSE.txt": cef / "LICENSE.txt",
         "CREDITS.html": cef / "CREDITS.html",
     }
+    if helper_dll is not None:
+        files[f"{resolved_name} Helper.exe"] = cef / "Release/bootstrap.exe"
+        files[f"{resolved_name} Helper.dll"] = Path(helper_dll)
     files.update({item: cef / "Release" / item for item in RUNTIME})
     for item in OPTIONAL_RUNTIME:
         candidate = cef / "Release" / item
@@ -153,6 +169,7 @@ def main(argv=None):
     parser.add_argument("--print-product-name", action="store_true")
     parser.add_argument("--cef-root", type=Path, default=os.getenv("CEF_ROOT"))
     parser.add_argument("--dll", type=Path)
+    parser.add_argument("--helper-dll", type=Path)
     parser.add_argument("--out", type=Path, default=DESKTOP_ROOT / "dist")
     parser.add_argument("--name")
     args = parser.parse_args(argv)
@@ -163,7 +180,8 @@ def main(argv=None):
         download(args.download)
     elif args.cef_root:
         dll = args.dll or default_dll_path()
-        print(package(dll, args.cef_root, args.out, name=args.name))
+        helper_dll = args.helper_dll or default_helper_dll_path(dll)
+        print(package(dll, args.cef_root, args.out, name=args.name, helper_dll=helper_dll))
     else:
         parser.error("provide --print-product-name, --download DIR, or --cef-root DIR")
 

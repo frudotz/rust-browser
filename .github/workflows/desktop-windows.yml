@@ -58,9 +58,14 @@ jobs:
           where ninja >nul 2>&1 || choco install -y --no-progress ninja
           cargo build --locked --release -p orbit-browser --lib --target x86_64-pc-windows-msvc || exit /b 1
           dumpbin /exports target\x86_64-pc-windows-msvc\release\orbit_browser.dll | findstr /C:"RunWinMain" || exit /b 1
+          cl /nologo /O2 /MT /LD /I"%CEF_ROOT%" app\windows\helper.c /Fo:target\x86_64-pc-windows-msvc\release\orbit_browser_helper.obj /Fe:target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll /link /OPT:REF /OPT:ICF "%CEF_ROOT%\Release\libcef.lib" || exit /b 1
+          dumpbin /exports target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll | findstr /C:"RunWinMain" || exit /b 1
+          dumpbin /imports target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll > target\x86_64-pc-windows-msvc\release\helper_imports.txt || exit /b 1
+          findstr /I /C:"USER32.dll" /C:"GDI32.dll" target\x86_64-pc-windows-msvc\release\helper_imports.txt >nul && (echo ERROR: helper DLL must not import USER32.dll or GDI32.dll & type target\x86_64-pc-windows-msvc\release\helper_imports.txt & exit /b 1)
+          exit /b 0
       - name: Package Windows portable zip
         run: |
-          python scripts/package_windows.py --dll target/x86_64-pc-windows-msvc/release/orbit_browser.dll --cef-root "$env:CEF_ROOT" --out dist
+          python scripts/package_windows.py --dll target/x86_64-pc-windows-msvc/release/orbit_browser.dll --helper-dll target/x86_64-pc-windows-msvc/release/orbit_browser_helper.dll --cef-root "$env:CEF_ROOT" --out dist
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Smoke test unpacked Windows build
         timeout-minutes: 5
@@ -68,7 +73,7 @@ jobs:
           $name = $env:PRODUCT_NAME
           if (Test-Path smoke) { Remove-Item -Recurse -Force smoke }
           Expand-Archive -LiteralPath "dist/$name-windows-x64.zip" -DestinationPath smoke
-          icacls "smoke/$name" /grant '*S-1-15-2-2:(OI)(CI)(RX)'
+          icacls "smoke/$name" /grant '*S-1-15-2-1:(OI)(CI)(RX)' /grant '*S-1-15-2-2:(OI)(CI)(RX)'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           $appdata = Join-Path $env:RUNNER_TEMP "orbit-smoke-appdata"
@@ -77,6 +82,8 @@ jobs:
 
           $stdout = Join-Path $env:RUNNER_TEMP "orbit-smoke-stdout.log"
           $stderr = Join-Path $env:RUNNER_TEMP "orbit-smoke-stderr.log"
+          $appLog = Join-Path $appdata "$name\logs\$name.log"
+          $cefLog = Join-Path $appdata "$name\logs\cef-smoke.log"
           $env:LOCALAPPDATA = $appdata
           $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
           $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "30"
@@ -85,13 +92,13 @@ jobs:
           $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
           $null = $proc.Handle
-          if (-not $proc.WaitForExit(60000)) {
+          $timedOut = -not $proc.WaitForExit(60000)
+          if ($timedOut) {
+            Write-Host "=== live processes before kill ==="
+            Get-Process | Where-Object { $_.ProcessName -like "$name*" -or $_.ProcessName -like "bootstrap*" } | Format-Table Id, ProcessName, WorkingSet64 -AutoSize
             taskkill /F /T /PID $proc.Id | Out-Null
-            Write-Error "Windows smoke process timed out after 60s"
-            exit 1
           }
-          $code = $proc.ExitCode
-          $appLog = Join-Path $appdata "$name\logs\$name.log"
+          $code = if ($timedOut) { 124 } else { $proc.ExitCode }
 
           Write-Host "=== exit code: $code ==="
           $combined = ""
@@ -103,7 +110,15 @@ jobs:
               $combined += $content + "`n"
             }
           }
+          if (($code -ne 0 -or $combined -notmatch "WINDOWS_SMOKE_OK") -and (Test-Path $cefLog)) {
+            Write-Host "=== $cefLog (tail 120) ==="
+            Get-Content -Tail 120 -LiteralPath $cefLog | Write-Host
+          }
 
+          if ($timedOut) {
+            Write-Error "Windows smoke process timed out after 60s"
+            exit 1
+          }
           if ($code -ne 0) {
             Write-Error "Windows smoke exited with code $code"
             exit $code

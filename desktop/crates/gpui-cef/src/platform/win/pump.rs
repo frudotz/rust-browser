@@ -11,7 +11,7 @@ use std::{
     ffi::c_void,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -48,6 +48,13 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Message-only window handle, published once for cross-thread `PostMessageW`.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Coalesces immediate (`delay_ms == 0`) `WM_APP_SCHEDULE` posts so bursts from
+/// CEF's IO/Browser threads cannot flood the Win32 thread message queue.
+static IMMEDIATE_SCHEDULED: AtomicBool = AtomicBool::new(false);
+/// Total `cef::do_message_loop_work()` ticks executed by the pump.
+static PUMP_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Total `pump::schedule` / `on_schedule_message_pump_work` calls observed.
+static SCHEDULE_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Number of currently open CEF browsers (incremented in `on_after_created`,
 /// decremented in `on_before_close`).
 static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
@@ -55,6 +62,24 @@ static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// Process-wide runtime events queued from CEF callbacks (may be cross-thread).
 static RUNTIME_EVENTS: Mutex<Vec<crate::RuntimeEvent>> = Mutex::new(Vec::new());
+
+/// Snapshot of Windows CEF pump liveness counters for smoke diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PumpStats {
+    pub(crate) pump_hwnd: isize,
+    pub(crate) pump_ticks: u64,
+    pub(crate) schedule_calls: u64,
+    pub(crate) open_browsers: usize,
+}
+
+pub(crate) fn stats() -> PumpStats {
+    PumpStats {
+        pump_hwnd: PUMP_HWND.load(Ordering::Acquire),
+        pump_ticks: PUMP_TICKS.load(Ordering::Acquire),
+        schedule_calls: SCHEDULE_CALLS.load(Ordering::Acquire),
+        open_browsers: OPEN_BROWSERS.load(Ordering::Acquire),
+    }
+}
 
 pub(crate) type RuntimeListener = Box<dyn FnMut(crate::RuntimeEvent)>;
 
@@ -156,6 +181,7 @@ pub(crate) fn register(
 
 /// Requests a pump tick after `delay_ms` milliseconds. Safe to call from any thread.
 pub(crate) fn schedule(delay_ms: i64) {
+    SCHEDULE_CALLS.fetch_add(1, Ordering::Relaxed);
     if is_shut_down() {
         return;
     }
@@ -164,11 +190,18 @@ pub(crate) fn schedule(delay_ms: i64) {
         return;
     }
     let delay = delay_ms.clamp(0, i64::from(MAX_DELAY_MS)) as usize;
+    if delay == 0 && IMMEDIATE_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let hwnd = HWND(raw as *mut c_void);
     // SAFETY: `PostMessageW` is thread-safe and `hwnd` is either valid or
     // already destroyed (in which case Win32 simply returns an error we ignore).
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APP_SCHEDULE, WPARAM(delay), LPARAM(0));
+        if PostMessageW(Some(hwnd), WM_APP_SCHEDULE, WPARAM(delay), LPARAM(0)).is_err()
+            && delay == 0
+        {
+            IMMEDIATE_SCHEDULED.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -279,6 +312,7 @@ impl Pump {
             }
 
             PUMP_HWND.store(hwnd.0 as isize, Ordering::Release);
+            log::info!("started Windows CEF message pump (hwnd=0x{:x})", hwnd.0 as isize);
             Ok(Self {
                 hwnd,
                 next_id: Cell::new(0),
@@ -293,6 +327,7 @@ fn do_pump_tick() {
         return;
     }
 
+    PUMP_TICKS.fetch_add(1, Ordering::Relaxed);
     crate::guard("Windows CEF message loop tick", || {
         cef::do_message_loop_work();
         drain_runtime_events();
@@ -337,13 +372,17 @@ fn drain_webview_updates() {
 
     for (shared, webview, mut cx) in snapshot {
         let messages = shared.take_messages();
+        let events = shared.take_events();
         let dirty = shared.take_dirty();
-        if messages.is_empty() && !dirty {
+        if messages.is_empty() && events.is_empty() && !dirty {
             continue;
         }
         let _ = webview.update(&mut cx, |_, cx| {
             for message in messages {
                 cx.emit(crate::WebviewEvent::Message(message));
+            }
+            for event in events {
+                cx.emit(event);
             }
             if dirty {
                 cx.notify();
@@ -369,6 +408,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_SCHEDULE => {
             let delay_ms = wparam.0.min(MAX_DELAY_MS as usize) as u32;
             if delay_ms == 0 {
+                IMMEDIATE_SCHEDULED.store(false, Ordering::Release);
                 do_pump_tick();
             } else {
                 let _ = SetTimer(Some(hwnd), TIMER_SCHEDULED, delay_ms, None);

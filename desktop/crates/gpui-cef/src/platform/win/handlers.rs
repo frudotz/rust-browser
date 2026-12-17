@@ -56,15 +56,23 @@ pub(crate) struct Shared {
     child_hwnd: Cell<isize>,
     parent_hwnd: Cell<isize>,
     url: RefCell<String>,
+    load_started_url: RefCell<Option<String>>,
     loaded_url: RefCell<Option<String>>,
+    last_load_error: RefCell<Option<String>>,
+    render_process_terminated: RefCell<Option<String>>,
+    document_available: Cell<bool>,
     title: RefCell<String>,
     is_loading: Cell<bool>,
     can_go_back: Cell<bool>,
     can_go_forward: Cell<bool>,
+    loading_state_changes: Cell<u64>,
+    address_changes: Cell<u64>,
+    console_messages: Cell<u64>,
     hidden: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
     message_source: Option<String>,
     messages: RefCell<Vec<String>>,
+    events: RefCell<Vec<crate::WebviewEvent>>,
     dirty: Cell<bool>,
 }
 
@@ -80,15 +88,23 @@ impl Shared {
             child_hwnd: Cell::new(0),
             parent_hwnd: Cell::new(parent_hwnd),
             url: RefCell::new(initial_url),
+            load_started_url: RefCell::new(None),
             loaded_url: RefCell::new(None),
+            last_load_error: RefCell::new(None),
+            render_process_terminated: RefCell::new(None),
+            document_available: Cell::new(false),
             title: RefCell::new(String::new()),
             is_loading: Cell::new(true),
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
+            loading_state_changes: Cell::new(0),
+            address_changes: Cell::new(0),
+            console_messages: Cell::new(0),
             hidden: Cell::new(hidden),
             bounds: Cell::new(None),
             message_source,
             messages: RefCell::new(Vec::new()),
+            events: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
         }
     }
@@ -204,14 +220,82 @@ impl Shared {
         self.bounds.get()
     }
 
+    pub(crate) fn load_started_url(&self) -> Option<String> {
+        self.load_started_url.borrow().clone()
+    }
+
     pub(crate) fn loaded_url(&self) -> Option<String> {
         self.loaded_url.borrow().clone()
     }
 
+    pub(crate) fn last_load_error(&self) -> Option<String> {
+        self.last_load_error.borrow().clone()
+    }
+
+    pub(crate) fn render_process_terminated(&self) -> Option<String> {
+        self.render_process_terminated.borrow().clone()
+    }
+
+    pub(crate) fn document_available(&self) -> bool {
+        self.document_available.get()
+    }
+
+    pub(crate) fn loading_state_changes(&self) -> u64 {
+        self.loading_state_changes.get()
+    }
+
+    pub(crate) fn address_changes(&self) -> u64 {
+        self.address_changes.get()
+    }
+
+    pub(crate) fn console_messages(&self) -> u64 {
+        self.console_messages.get()
+    }
+
+    pub(crate) fn note_main_frame_load_start(&self, url: String) {
+        *self.load_started_url.borrow_mut() = Some(url.clone());
+        if !url.is_empty() {
+            self.set_url(url);
+        }
+        self.dirty.set(true);
+        pump::schedule(0);
+    }
+
     pub(crate) fn note_main_frame_loaded(&self, url: String) {
         *self.loaded_url.borrow_mut() = Some(url.clone());
-        self.set_url(url);
+        if !url.is_empty() {
+            self.set_url(url);
+        }
         self.dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn note_load_error(&self, summary: String) {
+        *self.last_load_error.borrow_mut() = Some(summary);
+        self.dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn note_document_available(&self) {
+        self.document_available.set(true);
+        self.dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn note_render_process_terminated(&self, kind: crate::CrashKind, summary: String) {
+        *self.render_process_terminated.borrow_mut() = Some(summary);
+        self.is_loading.set(false);
+        self.events
+            .borrow_mut()
+            .push(crate::WebviewEvent::Crashed(kind));
+        self.dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn note_address_change(&self, url: String) {
+        self.address_changes
+            .set(self.address_changes.get().saturating_add(1));
+        self.set_url(url);
         pump::schedule(0);
     }
 
@@ -257,30 +341,40 @@ impl Shared {
         can_go_back: bool,
         can_go_forward: bool,
     ) {
+        self.loading_state_changes
+            .set(self.loading_state_changes.get().saturating_add(1));
         let changed = self.is_loading.replace(is_loading) != is_loading
             || self.can_go_back.replace(can_go_back) != can_go_back
             || self.can_go_forward.replace(can_go_forward) != can_go_forward;
         if changed {
             self.dirty.set(true);
+            pump::schedule(0);
         }
     }
 
-    pub(crate) fn push_message(&self, line: &str, source: &str) {
+    pub(crate) fn push_message(&self, line: &str, source: &str) -> bool {
+        self.console_messages
+            .set(self.console_messages.get().saturating_add(1));
         let page_url = self.url();
         let Some(payload) =
             crate::trusted_payload(line, source, &page_url, self.message_source.as_deref())
         else {
-            return;
+            return false;
         };
         if payload == crate::FIRST_PAINT {
-            return;
+            return true;
         }
         self.messages.borrow_mut().push(payload.to_string());
         pump::schedule(0);
+        true
     }
 
     pub(crate) fn take_messages(&self) -> Vec<String> {
         std::mem::take(&mut *self.messages.borrow_mut())
+    }
+
+    pub(crate) fn take_events(&self) -> Vec<crate::WebviewEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
     }
 
     pub(crate) fn take_dirty(&self) -> bool {
@@ -315,7 +409,10 @@ wrap_app! {
             }
 
             if self.config.log_to_stderr {
-                command_line.append_switch(Some(&"enable-logging=stderr".into()));
+                command_line.append_switch_with_value(
+                    Some(&"enable-logging".into()),
+                    Some(&"stderr".into()),
+                );
             }
 
             let browser_process = process_type.is_none_or(|kind| kind.to_string().is_empty());
@@ -413,7 +510,7 @@ wrap_display_handler! {
         ) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
                 let text = url.map(ToString::to_string).unwrap_or_default();
-                self.shared.set_url(text);
+                self.shared.note_address_change(text);
             }
         }
 
@@ -427,8 +524,7 @@ wrap_display_handler! {
         ) -> ::std::os::raw::c_int {
             let line = message.map(ToString::to_string).unwrap_or_default();
             let src = source.map(ToString::to_string).unwrap_or_default();
-            self.shared.push_message(&line, &src);
-            0
+            i32::from(self.shared.push_message(&line, &src))
         }
     }
 }
@@ -450,6 +546,18 @@ wrap_load_handler! {
                 .set_loading_state(is_loading != 0, can_go_back != 0, can_go_forward != 0);
         }
 
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+                let url = CefStringUtf16::from(&frame.url()).to_string();
+                self.shared.note_main_frame_load_start(url);
+            }
+        }
+
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
@@ -461,6 +569,61 @@ wrap_load_handler! {
                 self.shared.note_main_frame_loaded(url);
             }
         }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            if error_code == Errorcode::from(cef::sys::cef_errorcode_t::ERR_ABORTED) {
+                return;
+            }
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                let text = error_text.map(ToString::to_string).unwrap_or_default();
+                let url = failed_url.map(ToString::to_string).unwrap_or_default();
+                let summary = format!("{error_code:?} ({text}) url={url}");
+                log::warn!("gpui-cef (win): main frame load error: {summary}");
+                self.shared.note_load_error(summary);
+            }
+        }
+    }
+}
+
+fn crash_kind(status: TerminationStatus) -> crate::CrashKind {
+    match status {
+        TerminationStatus::PROCESS_WAS_KILLED => crate::CrashKind::Killed,
+        TerminationStatus::PROCESS_OOM => crate::CrashKind::OutOfMemory,
+        TerminationStatus::LAUNCH_FAILED => crate::CrashKind::LaunchFailed,
+        _ => crate::CrashKind::Crashed,
+    }
+}
+
+wrap_request_handler! {
+    pub(crate) struct GpuiCefWinRequestHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl RequestHandler {
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let detail = error_string.map(ToString::to_string).unwrap_or_default();
+            let summary = format!("status={status:?} error_code={error_code} detail={detail:?}");
+            log::error!("gpui-cef (win): render process terminated: {summary}");
+            self.shared
+                .note_render_process_terminated(crash_kind(status), summary);
+        }
+
+        fn on_document_available_in_main_frame(&self, _browser: Option<&mut Browser>) {
+            self.shared.note_document_available();
+        }
     }
 }
 
@@ -469,6 +632,7 @@ struct ClientHandlers {
     life_span: LifeSpanHandler,
     display: DisplayHandler,
     load: LoadHandler,
+    request: RequestHandler,
 }
 
 wrap_client! {
@@ -488,6 +652,10 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.handlers.load.clone())
         }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.handlers.request.clone())
+        }
     }
 }
 
@@ -496,7 +664,8 @@ impl GpuiCefWinClient {
         Self::new(ClientHandlers {
             life_span: GpuiCefWinLifeSpanHandler::new(shared.clone()),
             display: GpuiCefWinDisplayHandler::new(shared.clone()),
-            load: GpuiCefWinLoadHandler::new(shared),
+            load: GpuiCefWinLoadHandler::new(shared.clone()),
+            request: GpuiCefWinRequestHandler::new(shared),
         })
     }
 }

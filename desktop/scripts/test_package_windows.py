@@ -30,6 +30,7 @@ class DesktopWindowsPackageTests(unittest.TestCase):
             root = Path(tmp)
             for item in [
                 "orbit_browser.dll",
+                "orbit_browser_helper.dll",
                 "Release/bootstrap.exe",
                 "Release/libcef.lib",
                 "LICENSE.txt",
@@ -46,7 +47,11 @@ class DesktopWindowsPackageTests(unittest.TestCase):
                 path.write_text(item, encoding="utf-8")
 
             args = (root / "orbit_browser.dll", root, root / "dist")
-            archive = pw.package(*args, name="Sample Shell")
+            archive = pw.package(
+                *args,
+                name="Sample Shell",
+                helper_dll=root / "orbit_browser_helper.dll",
+            )
             self.assertEqual(archive.name, "Sample Shell-windows-x64.zip")
             with ZipFile(archive) as result:
                 self.assertEqual(
@@ -57,9 +62,24 @@ class DesktopWindowsPackageTests(unittest.TestCase):
                     result.read("Sample Shell/Sample Shell.dll"),
                     b"orbit_browser.dll",
                 )
+                self.assertEqual(
+                    result.read("Sample Shell/Sample Shell Helper.exe"),
+                    b"Release/bootstrap.exe",
+                )
+                self.assertEqual(
+                    result.read("Sample Shell/Sample Shell Helper.dll"),
+                    b"orbit_browser_helper.dll",
+                )
                 self.assertIn("Sample Shell/locales/en-US.pak", result.namelist())
                 self.assertIn("Sample Shell/libcef.dll", result.namelist())
                 self.assertNotIn("Sample Shell/libcef.lib", result.namelist())
+
+            with self.assertRaises(FileNotFoundError):
+                pw.package(
+                    *args,
+                    name="Sample Shell",
+                    helper_dll=root / "missing_helper.dll",
+                )
 
             with self.assertRaises(ValueError):
                 pw.package(*args, name="../unsafe")

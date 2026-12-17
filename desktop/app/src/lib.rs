@@ -624,14 +624,28 @@ fn windows_smoke_exit_code() -> i32 {
     }
 }
 
-/// Bounded CI smoke mode for Windows: opens one GPUI window with one tab on
-/// `about:blank`, verifies GPUI painted a frame, CEF created a non-empty child
-/// `HWND` and finished loading `about:blank`, and JS ran inside the sandboxed
-/// renderer with a non-zero viewport; logs `WINDOWS_SMOKE_OK` and quits cleanly.
+fn windows_smoke_cef_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_smoke::cef_log_path()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Bounded CI smoke mode for Windows: opens one GPUI window with one tab on an
+/// inline `data:text/html` page, verifies GPUI painted a frame, CEF created a
+/// non-empty child `HWND` and finished loading the page, and JS ran inside the
+/// sandboxed renderer with the expected title and a non-zero viewport; logs
+/// `WINDOWS_SMOKE_OK` and quits cleanly.
 #[cfg(target_os = "windows")]
 mod windows_smoke {
     use std::{
         io::Write as _,
+        path::PathBuf,
+        process::Command,
         sync::{
             atomic::{AtomicBool, AtomicI32, Ordering},
             Arc, Mutex,
@@ -645,6 +659,10 @@ mod windows_smoke {
 
     const DEFAULT_TIMEOUT_SECS: u64 = 30;
     const SMOKE_PREFIX: &str = "windows-smoke:";
+    const SMOKE_TITLE: &str = "orbit-win-smoke";
+    const SMOKE_URL: &str =
+        "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><body>ok</body>";
+    const CEF_LOG_TAIL_LINES: usize = 120;
 
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
@@ -662,6 +680,15 @@ mod windows_smoke {
         EXIT_CODE.load(Ordering::Acquire)
     }
 
+    pub fn cef_log_path() -> Option<PathBuf> {
+        if !enabled() {
+            return None;
+        }
+        crate::dev::var_os("GPUI_CEF_LOG")
+            .map(PathBuf::from)
+            .or_else(|| crate::brand::logs_dir().map(|dir| dir.join("cef-smoke.log")))
+    }
+
     fn timeout() -> Duration {
         let secs = crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS")
             .ok()
@@ -673,8 +700,12 @@ mod windows_smoke {
 
     fn parse_js_viewport(payload: &str) -> Option<(u32, u32)> {
         let rest = payload.strip_prefix(SMOKE_PREFIX)?;
-        let (state, dims) = rest.split_once(':')?;
+        let (state, rest) = rest.split_once(':')?;
         if state != "complete" {
+            return None;
+        }
+        let (title, dims) = rest.split_once(':')?;
+        if title != SMOKE_TITLE {
             return None;
         }
         let (w, h) = dims.split_once('x')?;
@@ -685,17 +716,127 @@ mod windows_smoke {
 
     fn probe_script() -> String {
         gpui_cef::post_message_script(
-            r#"'windows-smoke:' + document.readyState + ':' + window.innerWidth + 'x' + window.innerHeight"#,
+            r#"'windows-smoke:' + document.readyState + ':' + document.title + ':' + window.innerWidth + 'x' + window.innerHeight"#,
         )
+    }
+
+    fn dump_process_snapshot() {
+        let needle = crate::brand::NAME.to_ascii_lowercase();
+        let output = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output();
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let matching: Vec<&str> = text
+                    .lines()
+                    .filter(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower.contains(&needle) || lower.contains("bootstrap")
+                    })
+                    .collect();
+                eprintln!(
+                    "=== Windows smoke process snapshot ({} matching) ===",
+                    matching.len()
+                );
+                log::error!(
+                    "Windows smoke process snapshot ({} matching): {}",
+                    matching.len(),
+                    matching.join(" | ")
+                );
+                for line in matching {
+                    eprintln!("{line}");
+                }
+            }
+            Err(err) => {
+                log::error!("Windows smoke tasklist snapshot failed: {err}");
+                eprintln!("Windows smoke tasklist snapshot failed: {err}");
+            }
+        }
+    }
+
+    fn dump_cef_log_tail() {
+        let Some(path) = cef_log_path() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(CEF_LOG_TAIL_LINES);
+                eprintln!(
+                    "=== CEF log tail ({}, showing {}/{} lines) ===",
+                    path.display(),
+                    lines.len() - start,
+                    lines.len()
+                );
+                log::error!(
+                    "CEF log tail ({}, showing {}/{} lines):",
+                    path.display(),
+                    lines.len() - start,
+                    lines.len()
+                );
+                for line in &lines[start..] {
+                    eprintln!("{line}");
+                    log::error!("CEF: {line}");
+                }
+            }
+            Err(err) => {
+                log::error!("could not read CEF smoke log {}: {err}", path.display());
+                eprintln!("could not read CEF smoke log {}: {err}", path.display());
+            }
+        }
+    }
+
+    fn dump_timeout_diagnostics(
+        reason: &str,
+        state: &gpui_cef::WindowsSmokeState,
+        frame_ok: bool,
+        viewport: Option<(u32, u32)>,
+    ) {
+        let line = format!(
+            "{reason} gpui_frame={frame_ok} parent_hwnd=0x{:x} child_hwnd=0x{:x} bounds={:?} \
+             loaded_url={:?} load_started_url={:?} main_frame_url={:?} current_url={:?} \
+             is_loading={} browser_is_loading={:?} document_available={} \
+             loading_state_changes={} address_changes={} console_messages={} \
+             last_load_error={:?} render_process_terminated={:?} \
+             pump_hwnd=0x{:x} pump_ticks={} schedule_calls={} open_browsers={} \
+             has_browser={} subprocess={:?} viewport={:?}",
+            state.parent_hwnd,
+            state.child_hwnd,
+            state.bounds,
+            state.loaded_url,
+            state.load_started_url,
+            state.main_frame_url,
+            state.current_url,
+            state.is_loading,
+            state.browser_is_loading,
+            state.document_available,
+            state.loading_state_changes,
+            state.address_changes,
+            state.console_messages,
+            state.last_load_error,
+            state.render_process_terminated,
+            state.pump_hwnd,
+            state.pump_ticks,
+            state.schedule_calls,
+            state.open_browsers,
+            state.has_browser,
+            state.browser_subprocess_path,
+            viewport
+        );
+        log::error!("{line}");
+        eprintln!("{line}");
+        dump_process_snapshot();
+        dump_cef_log_tail();
+        let _ = std::io::stderr().flush();
     }
 
     pub fn start(cx: &mut App) {
         EXIT_CODE.store(2, Ordering::Release);
         let Some(window_handle) =
-            crate::open_window(WindowStart::urls(vec!["about:blank".into()]), cx)
+            crate::open_window(WindowStart::urls(vec![SMOKE_URL.into()]), cx)
         else {
             log::error!("WINDOWS_SMOKE_FAIL could not open GPUI window");
             eprintln!("WINDOWS_SMOKE_FAIL could not open GPUI window");
+            dump_cef_log_tail();
             let _ = std::io::stderr().flush();
             cx.quit();
             return;
@@ -734,6 +875,7 @@ mod windows_smoke {
         let Some(webview) = webview else {
             log::error!("WINDOWS_SMOKE_FAIL active tab has no webview");
             eprintln!("WINDOWS_SMOKE_FAIL active tab has no webview");
+            dump_cef_log_tail();
             let _ = std::io::stderr().flush();
             cx.quit();
             return;
@@ -743,6 +885,7 @@ mod windows_smoke {
         let script = probe_script();
         cx.spawn(async move |cx| {
             let mut last_probe: Option<Instant> = None;
+            let mut render_died_at: Option<Instant> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -754,8 +897,11 @@ mod windows_smoke {
                     let state = webview.read(cx).windows_smoke_state();
                     let frame_ok = gpui_frame.load(Ordering::Acquire);
                     let bounds_ok = state.bounds.is_some_and(|(w, h)| w > 0 && h > 0);
-                    let loaded_ok =
-                        state.loaded_url.as_deref() == Some("about:blank") && !state.is_loading;
+                    let loaded_ok = state
+                        .loaded_url
+                        .as_deref()
+                        .is_some_and(|url| url.starts_with("data:text/html"))
+                        && !state.is_loading;
                     let hwnd_ok = state.parent_hwnd != 0 && state.child_hwnd != 0;
 
                     if frame_ok && hwnd_ok && bounds_ok && loaded_ok {
@@ -763,8 +909,13 @@ mod windows_smoke {
                         if let Some((vw, vh)) = viewport {
                             let (bw, bh) = state.bounds.unwrap_or((0, 0));
                             let line = format!(
-                                "WINDOWS_SMOKE_OK url=about:blank viewport={vw}x{vh} bounds={bw}x{bh} parent_hwnd=0x{:x} child_hwnd=0x{:x}",
-                                state.parent_hwnd, state.child_hwnd
+                                "WINDOWS_SMOKE_OK title={SMOKE_TITLE} viewport={vw}x{vh} \
+                                 bounds={bw}x{bh} parent_hwnd=0x{:x} child_hwnd=0x{:x} \
+                                 pump_ticks={} subprocess={:?}",
+                                state.parent_hwnd,
+                                state.child_hwnd,
+                                state.pump_ticks,
+                                state.browser_subprocess_path
                             );
                             log::info!("{line}");
                             println!("{line}");
@@ -782,20 +933,31 @@ mod windows_smoke {
                         }
                     }
 
+                    if state.render_process_terminated.is_some() {
+                        let died = *render_died_at.get_or_insert_with(Instant::now);
+                        if died.elapsed() >= Duration::from_secs(1) {
+                            let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                            dump_timeout_diagnostics(
+                                "WINDOWS_SMOKE_RENDERER_TERMINATED",
+                                &state,
+                                frame_ok,
+                                viewport,
+                            );
+                            EXIT_CODE.store(2, Ordering::Release);
+                            finished.store(true, Ordering::Release);
+                            cx.quit();
+                            return true;
+                        }
+                    }
+
                     if Instant::now() >= deadline {
                         let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
-                        let line = format!(
-                            "WINDOWS_SMOKE_TIMEOUT gpui_frame={frame_ok} parent_hwnd=0x{:x} child_hwnd=0x{:x} bounds={:?} loaded_url={:?} is_loading={} viewport={:?}",
-                            state.parent_hwnd,
-                            state.child_hwnd,
-                            state.bounds,
-                            state.loaded_url,
-                            state.is_loading,
-                            viewport
+                        dump_timeout_diagnostics(
+                            "WINDOWS_SMOKE_TIMEOUT",
+                            &state,
+                            frame_ok,
+                            viewport,
                         );
-                        log::error!("{line}");
-                        eprintln!("{line}");
-                        let _ = std::io::stderr().flush();
                         EXIT_CODE.store(2, Ordering::Release);
                         finished.store(true, Ordering::Release);
                         cx.quit();
@@ -887,6 +1049,12 @@ pub fn run() -> i32 {
 
     // 1. At the top of main: load CEF into the process. The real initialization
     //    happens inside run().
+    let cef_log_file = dev::var_os("GPUI_CEF_LOG")
+        .map(std::path::PathBuf::from)
+        .or_else(windows_smoke_cef_log_path);
+    if let Some(parent) = cef_log_file.as_ref().and_then(|path| path.parent()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let runtime = match gpui_cef::init(RuntimeOptions {
         // Off by default: an open DevTools port lets any local process drive the
         // browser. ORBIT_DEBUG_PORT=9229 turns it on for development, and a
@@ -895,8 +1063,9 @@ pub fn run() -> i32 {
             .ok()
             .and_then(|port| port.parse().ok()),
         // Where CEF writes its log is the launcher's to choose only where
-        // development hooks are: see dev.rs.
-        log_file: dev::var_os("GPUI_CEF_LOG").map(Into::into),
+        // development hooks are: see dev.rs. Windows smoke mode captures a
+        // dedicated CEF log file so timeout diagnostics include Chromium logs.
+        log_file: cef_log_file,
         // Our own profile: cookies, logins and history persist here. Without
         // it CEF falls back to a directory every CEF app on the Mac shares.
         cache_path: brand::profile_dir(),

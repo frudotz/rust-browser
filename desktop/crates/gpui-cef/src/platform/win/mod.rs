@@ -577,7 +577,7 @@ impl Webview {
             .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
             .collect();
         let shared = Rc::new(Shared::new(
-            window.window_handle(),
+            Window::window_handle(window),
             options.url.clone(),
             parent_hwnd,
             options.hidden,
@@ -1105,7 +1105,7 @@ impl Element for WebviewBoundsTracker {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        self.shared.set_window(window.window_handle());
+        self.shared.set_window(Window::window_handle(window));
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
             self.shared.reparent(parent_hwnd);
         }

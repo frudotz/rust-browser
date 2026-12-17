@@ -85,13 +85,86 @@ jobs:
           $webroot = Join-Path $env:RUNNER_TEMP "orbit-smoke-web"
           if (Test-Path $webroot) { Remove-Item -Recurse -Force $webroot }
           New-Item -ItemType Directory -Force -Path $webroot | Out-Null
+          $typedReport = Join-Path $env:RUNNER_TEMP "orbit-smoke-typed.json"
+          if (Test-Path $typedReport) { Remove-Item -Force $typedReport }
+
           $html = @(
             '<!doctype html>'
-            '<html><head><meta charset="utf-8"><title>orbit-win-smoke</title>'
-            '<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#ff00ff;overflow:hidden}#beacon{width:100%;height:100%;background:#ff00ff}</style>'
-            '</head><body><div id="beacon"></div></body></html>'
+            '<html>'
+            '<head>'
+            '<meta charset="utf-8">'
+            '<title>orbit-win-smoke</title>'
+            '<style>'
+            '  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ff00ff; overflow: hidden; }'
+            '  #beacon { width: 100%; height: 100%; background: #ff00ff; }'
+            '  #smoke-input { position: fixed; top: 4px; left: 4px; width: 120px; height: 22px; background: #ff00ff; color: #000; border: 0; outline: 0; }'
+            '</style>'
+            '</head>'
+            '<body>'
+            '<div id="beacon"></div>'
+            '<input id="smoke-input" type="text" autofocus autocomplete="off" spellcheck="false" />'
+            '<script>'
+            '(function () {'
+            '  var box = document.getElementById("smoke-input");'
+            '  var sawArrowLeft = false;'
+            '  var reported = false;'
+            '  function focusBox() { try { box.focus(); } catch (e) {} }'
+            '  window.addEventListener("DOMContentLoaded", focusBox);'
+            '  window.addEventListener("focus", focusBox);'
+            '  focusBox();'
+            '  box.addEventListener("keydown", function (ev) {'
+            '    if (ev.key === "ArrowLeft") { sawArrowLeft = true; }'
+            '  });'
+            '  box.addEventListener("input", function () {'
+            '    if (reported || box.value !== "orbit") { return; }'
+            '    reported = true;'
+            '    var payload = JSON.stringify({ value: box.value, arrowLeft: sawArrowLeft });'
+            '    fetch("/typed", {'
+            '      method: "POST",'
+            '      headers: { "Content-Type": "application/json" },'
+            '      body: payload'
+            '    }).then(function (resp) {'
+            '      console.debug("gpui-cef:message:windows-smoke-typed:" + box.value + ":" + sawArrowLeft + ":" + resp.status);'
+            '    }).catch(function (err) {'
+            '      console.debug("gpui-cef:message:windows-smoke-typed:" + box.value + ":" + sawArrowLeft + ":err-" + err);'
+            '    });'
+            '  });'
+            '})();'
+            '</script>'
+            '</body>'
+            '</html>'
           ) -join "`n"
           Set-Content -LiteralPath (Join-Path $webroot "index.html") -Value $html -Encoding UTF8
+
+          $serverPy = @(
+            'import functools'
+            'import http.server'
+            'import pathlib'
+            'import sys'
+            ''
+            'port = int(sys.argv[1])'
+            'webroot = sys.argv[2]'
+            'report_path = pathlib.Path(sys.argv[3])'
+            ''
+            'class SmokeHandler(http.server.SimpleHTTPRequestHandler):'
+            '    def do_POST(self):'
+            '        if self.path != "/typed":'
+            '            self.send_error(404)'
+            '            return'
+            '        length = int(self.headers.get("Content-Length", "0"))'
+            '        body = self.rfile.read(length)'
+            '        report_path.write_bytes(body)'
+            '        self.send_response(200)'
+            '        self.send_header("Content-Type", "application/json")'
+            '        self.send_header("Content-Length", "2")'
+            '        self.end_headers()'
+            '        self.wfile.write(b"{}")'
+            ''
+            'handler = functools.partial(SmokeHandler, directory=webroot)'
+            'http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()'
+          ) -join "`n"
+          $serverScript = Join-Path $webroot "server.py"
+          Set-Content -LiteralPath $serverScript -Value $serverPy -Encoding UTF8
 
           $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
           $listener.Start()
@@ -101,7 +174,7 @@ jobs:
           $httpOut = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stdout.log"
           $httpErr = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stderr.log"
           $httpProc = Start-Process -FilePath "python" `
-            -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", $webroot) `
+            -ArgumentList @($serverScript, "$port", $webroot, $typedReport) `
             -RedirectStandardOutput $httpOut -RedirectStandardError $httpErr -PassThru
           try {
             $smokeUrl = "http://127.0.0.1:$port/index.html"
@@ -131,13 +204,13 @@ jobs:
             $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
             $env:ORBIT_DEV_WINDOWS_SMOKE_URL = $smokeUrl
             $env:ORBIT_DEV_WINDOWS_SMOKE_SCREENSHOT = $screenshot
-            $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "30"
+            $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "45"
 
             $exe = (Resolve-Path "smoke/$name/$name.exe").Path
             $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
               -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
             $null = $proc.Handle
-            $timedOut = -not $proc.WaitForExit(60000)
+            $timedOut = -not $proc.WaitForExit(75000)
             if ($timedOut) {
               Write-Host "=== live processes before kill ==="
               Get-Process | Where-Object { $_.ProcessName -like "$name*" -or $_.ProcessName -like "bootstrap*" } | Format-Table Id, ProcessName, WorkingSet64 -AutoSize
@@ -161,7 +234,7 @@ jobs:
             }
 
             if ($timedOut) {
-              Write-Error "Windows smoke process timed out after 60s"
+              Write-Error "Windows smoke process timed out after 75s"
               exit 1
             }
             if ($code -ne 0) {
@@ -170,6 +243,24 @@ jobs:
             }
             if ($combined -notmatch "WINDOWS_SMOKE_OK") {
               Write-Error "Missing WINDOWS_SMOKE_OK marker in smoke logs"
+              exit 1
+            }
+            if ($combined -notmatch "corner_clipped=true" -or $combined -notmatch "caption_buttons=min:[0-9]+/max:[0-9]+/close:[0-9]+") {
+              Write-Error "Missing rounded-corner or caption-button verification markers in smoke logs"
+              exit 1
+            }
+            if ($combined -notmatch "tab_close_survived=true" -or $combined -notmatch "last_tab_close_survived=true") {
+              Write-Error "Missing tab-close survival markers in smoke logs"
+              exit 1
+            }
+            if (-not (Test-Path $typedReport)) {
+              Write-Error "Missing typed-input HTTP callback report at $typedReport"
+              exit 1
+            }
+            $typedJson = Get-Content -Raw -LiteralPath $typedReport | ConvertFrom-Json
+            Write-Host "=== typed report: $($typedJson | ConvertTo-Json -Compress) ==="
+            if ($typedJson.value -ne "orbit" -or $typedJson.arrowLeft -ne $true) {
+              Write-Error "Unexpected typed-input report: value=$($typedJson.value) arrowLeft=$($typedJson.arrowLeft)"
               exit 1
             }
             if (-not (Test-Path $screenshot) -or (Get-Item $screenshot).Length -le 0) {

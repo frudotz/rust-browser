@@ -7,9 +7,11 @@
 //! of tabs across its top. There is only ever one, brought forward when asked
 //! for again.
 
+#[cfg(not(target_os = "windows"))]
+use gpui::MouseButton;
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, size, App, Bounds, Context, DisplayId, Entity,
-    Focusable, FontWeight, Global, MouseButton, Pixels, Subscription, TitlebarOptions, Window,
+    Focusable, FontWeight, Global, Pixels, Subscription, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_cef::{EditCommand, Webview, WebviewEvent};
@@ -22,7 +24,11 @@ use crate::{actions::*, style::*};
 
 /// The strip above the page: the window's title, and where it is held to
 /// be moved.
+#[cfg(not(target_os = "windows"))]
 const TITLE_HEIGHT: f32 = 38.;
+/// Windows draws no caption strip of its own for this window.
+#[cfg(target_os = "windows")]
+const TITLE_HEIGHT: f32 = 0.;
 const SIZE: (f32, f32) = (760., 660.);
 const MIN_SIZE: (f32, f32) = (560., 420.);
 
@@ -163,19 +169,36 @@ fn open_in_browser(url: String, cx: &mut App) {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = if is_dark() { PAGE_DARK } else { PAGE_LIGHT };
+        #[cfg(target_os = "windows")]
         let title = div()
             .flex()
             .flex_shrink_0()
             .items_center()
-            .justify_center()
-            .h(px(TITLE_HEIGHT))
+            .h(px(crate::window_chrome::WINDOWS_TITLEBAR_HEIGHT))
+            .pl(px(14.))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgba(colors().text_dim))
-            .on_mouse_down(MouseButton::Left, window_drag_handle)
-            .child("Settings");
+            .window_control_area(gpui::WindowControlArea::Drag)
+            .child(div().flex_1().child("Settings"))
+            .child(crate::window_chrome::windows_caption_buttons(window));
+        #[cfg(not(target_os = "windows"))]
+        let title = {
+            let _ = window;
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .h(px(TITLE_HEIGHT))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(colors().text_dim))
+                .on_mouse_down(MouseButton::Left, window_drag_handle)
+                .child("Settings")
+        };
         div()
             .id("settings-window")
             .size_full()

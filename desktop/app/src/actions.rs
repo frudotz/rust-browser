@@ -119,96 +119,229 @@ actions!(
     ]
 );
 
-/// Defines the key bindings and the list of their keystrokes from one table.
+/// Defines platform key bindings and their shortcut lists from one table each.
 macro_rules! shortcuts {
-    ($($(#[$comment:meta])* ($keys:literal, $action:expr)),* $(,)?) => {
+    (
+        macos: [$($(#[$m_comment:meta])* ($m_keys:literal, $m_action:expr)),* $(,)?],
+        windows: [$($(#[$w_comment:meta])* ($w_keys:literal, $w_action:expr)),* $(,)?],
+    ) => {
         pub fn bind_keys(cx: &mut App) {
-            cx.bind_keys([$(KeyBinding::new($keys, $action, None)),*]);
+            #[cfg(target_os = "windows")]
+            cx.bind_keys([$(KeyBinding::new($w_keys, $w_action, None)),*]);
+            #[cfg(not(target_os = "windows"))]
+            cx.bind_keys([$(KeyBinding::new($m_keys, $m_action, None)),*]);
         }
 
-        /// Every shortcut's keystroke, in gpui binding syntax.
-        const ALL_SHORTCUTS: &[&str] = &[$($keys),*];
+        #[cfg_attr(target_os = "windows", allow(dead_code))]
+        const MACOS_SHORTCUTS: &[&str] = &[$($m_keys),*];
+        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+        const WINDOWS_SHORTCUTS: &[&str] = &[$($w_keys),*];
+
+        /// Every shortcut's keystroke for the current platform, in gpui binding syntax.
+        #[cfg(target_os = "windows")]
+        const ALL_SHORTCUTS: &[&str] = WINDOWS_SHORTCUTS;
+        #[cfg(not(target_os = "windows"))]
+        const ALL_SHORTCUTS: &[&str] = MACOS_SHORTCUTS;
     };
 }
 
 shortcuts![
-    // Arc: everyday use
-    ("cmd-t", NewTab),
-    ("cmd-n", NewWindow),
-    ("cmd-shift-n", NewPrivateWindow),
-    ("cmd-w", CloseTab),
-    ("cmd-shift-t", ReopenClosedTab),
-    ("cmd-d", TogglePin),
-    ("cmd-shift-c", CopyUrl),
-    ("cmd-shift-alt-c", CopyUrlAsMarkdown),
-    ("cmd-l", FocusAddressBar),
-    ("cmd-s", ToggleSidebar),
-    ("ctrl-shift-s", ToggleSplitView),
-    ("cmd-shift-k", ClearUnpinnedTabs),
-    // Arc: quick navigation
-    ("cmd-1", ActivateTab1),
-    ("cmd-2", ActivateTab2),
-    ("cmd-3", ActivateTab3),
-    ("cmd-4", ActivateTab4),
-    ("cmd-5", ActivateTab5),
-    ("cmd-6", ActivateTab6),
-    ("cmd-7", ActivateTab7),
-    ("cmd-8", ActivateTab8),
-    ("cmd-9", ActivateLastTab),
-    ("ctrl-tab", RecentTab),
-    ("cmd-alt-down", NextTab),
-    ("cmd-alt-up", PreviousTab),
-    // Arc: spaces
-    ("ctrl-1", ActivateSpace1),
-    ("ctrl-2", ActivateSpace2),
-    ("ctrl-3", ActivateSpace3),
-    ("ctrl-4", ActivateSpace4),
-    ("ctrl-5", ActivateSpace5),
-    ("ctrl-6", ActivateSpace6),
-    ("ctrl-7", ActivateSpace7),
-    ("ctrl-8", ActivateSpace8),
-    ("ctrl-9", ActivateSpace9),
-    ("cmd-alt-right", NextSpace),
-    ("cmd-alt-left", PreviousSpace),
-    // Chrome's tab cycling, which Arc also honors
-    ("cmd-}", NextTab),
-    ("cmd-{", PreviousTab),
-    ("cmd-[", Back),
-    ("cmd-]", Forward),
-    // Arc: other
-    ("cmd-r", Reload),
-    ("cmd-shift-r", HardReload),
-    ("cmd-.", StopLoading),
-    ("cmd-=", ZoomIn),
-    ("cmd-+", ZoomIn),
-    ("cmd--", ZoomOut),
-    ("cmd-0", ZoomReset),
-    ("cmd-f", Find),
-    ("cmd-g", FindNext),
-    ("cmd-shift-g", FindPrevious),
-    ("cmd-alt-i", DevTools),
-    ("cmd-u", ViewSource),
-    ("cmd-p", Print),
-    ("cmd-y", ShowHistory),
-    ("cmd-shift-j", ShowDownloads),
-    ("cmd-,", ShowSettings),
-    // Editing
-    ("cmd-z", Undo),
-    ("cmd-shift-z", Redo),
-    ("cmd-x", Cut),
-    ("cmd-c", Copy),
-    ("cmd-v", Paste),
-    ("cmd-a", SelectAll),
-    // macOS
-    ("ctrl-cmd-f", ToggleFullscreen),
-    ("cmd-m", Minimize),
-    ("cmd-h", Hide),
-    ("cmd-alt-h", HideOthers),
-    ("cmd-q", Quit),
+    macos: [
+        // Arc: everyday use
+        ("cmd-t", NewTab),
+        ("cmd-n", NewWindow),
+        ("cmd-shift-n", NewPrivateWindow),
+        ("cmd-w", CloseTab),
+        ("cmd-shift-t", ReopenClosedTab),
+        ("cmd-d", TogglePin),
+        ("cmd-shift-c", CopyUrl),
+        ("cmd-shift-alt-c", CopyUrlAsMarkdown),
+        ("cmd-l", FocusAddressBar),
+        ("cmd-s", ToggleSidebar),
+        ("ctrl-shift-s", ToggleSplitView),
+        ("cmd-shift-k", ClearUnpinnedTabs),
+        // Arc: quick navigation
+        ("cmd-1", ActivateTab1),
+        ("cmd-2", ActivateTab2),
+        ("cmd-3", ActivateTab3),
+        ("cmd-4", ActivateTab4),
+        ("cmd-5", ActivateTab5),
+        ("cmd-6", ActivateTab6),
+        ("cmd-7", ActivateTab7),
+        ("cmd-8", ActivateTab8),
+        ("cmd-9", ActivateLastTab),
+        ("ctrl-tab", RecentTab),
+        ("cmd-alt-down", NextTab),
+        ("cmd-alt-up", PreviousTab),
+        // Arc: spaces
+        ("ctrl-1", ActivateSpace1),
+        ("ctrl-2", ActivateSpace2),
+        ("ctrl-3", ActivateSpace3),
+        ("ctrl-4", ActivateSpace4),
+        ("ctrl-5", ActivateSpace5),
+        ("ctrl-6", ActivateSpace6),
+        ("ctrl-7", ActivateSpace7),
+        ("ctrl-8", ActivateSpace8),
+        ("ctrl-9", ActivateSpace9),
+        ("cmd-alt-right", NextSpace),
+        ("cmd-alt-left", PreviousSpace),
+        // Chrome's tab cycling, which Arc also honors
+        ("cmd-}", NextTab),
+        ("cmd-{", PreviousTab),
+        ("cmd-[", Back),
+        ("cmd-]", Forward),
+        // Arc: other
+        ("cmd-r", Reload),
+        ("cmd-shift-r", HardReload),
+        ("cmd-.", StopLoading),
+        ("cmd-=", ZoomIn),
+        ("cmd-+", ZoomIn),
+        ("cmd--", ZoomOut),
+        ("cmd-0", ZoomReset),
+        ("cmd-f", Find),
+        ("cmd-g", FindNext),
+        ("cmd-shift-g", FindPrevious),
+        ("cmd-alt-i", DevTools),
+        ("cmd-u", ViewSource),
+        ("cmd-p", Print),
+        ("cmd-y", ShowHistory),
+        ("cmd-shift-j", ShowDownloads),
+        ("cmd-,", ShowSettings),
+        // Editing
+        ("cmd-z", Undo),
+        ("cmd-shift-z", Redo),
+        ("cmd-x", Cut),
+        ("cmd-c", Copy),
+        ("cmd-v", Paste),
+        ("cmd-a", SelectAll),
+        // macOS
+        ("ctrl-cmd-f", ToggleFullscreen),
+        ("cmd-m", Minimize),
+        ("cmd-h", Hide),
+        ("cmd-alt-h", HideOthers),
+        ("cmd-q", Quit),
+    ],
+    windows: [
+        // Everyday use (Windows Chrome/Edge/Arc conventions)
+        ("ctrl-t", NewTab),
+        ("ctrl-n", NewWindow),
+        ("ctrl-shift-n", NewPrivateWindow),
+        ("ctrl-w", CloseTab),
+        ("ctrl-f4", CloseTab),
+        ("ctrl-shift-t", ReopenClosedTab),
+        ("ctrl-d", TogglePin),
+        ("ctrl-shift-c", CopyUrl),
+        ("ctrl-shift-alt-c", CopyUrlAsMarkdown),
+        ("ctrl-l", FocusAddressBar),
+        ("alt-d", FocusAddressBar),
+        ("ctrl-s", ToggleSidebar),
+        ("ctrl-shift-s", ToggleSplitView),
+        ("ctrl-shift-k", ClearUnpinnedTabs),
+        // Quick navigation
+        ("ctrl-1", ActivateTab1),
+        ("ctrl-2", ActivateTab2),
+        ("ctrl-3", ActivateTab3),
+        ("ctrl-4", ActivateTab4),
+        ("ctrl-5", ActivateTab5),
+        ("ctrl-6", ActivateTab6),
+        ("ctrl-7", ActivateTab7),
+        ("ctrl-8", ActivateTab8),
+        ("ctrl-9", ActivateLastTab),
+        ("ctrl-tab", NextTab),
+        ("ctrl-shift-tab", PreviousTab),
+        ("ctrl-pagedown", NextTab),
+        ("ctrl-pageup", PreviousTab),
+        ("ctrl-alt-down", NextTab),
+        ("ctrl-alt-up", PreviousTab),
+        // Spaces
+        ("alt-1", ActivateSpace1),
+        ("alt-2", ActivateSpace2),
+        ("alt-3", ActivateSpace3),
+        ("alt-4", ActivateSpace4),
+        ("alt-5", ActivateSpace5),
+        ("alt-6", ActivateSpace6),
+        ("alt-7", ActivateSpace7),
+        ("alt-8", ActivateSpace8),
+        ("alt-9", ActivateSpace9),
+        ("ctrl-alt-right", NextSpace),
+        ("ctrl-alt-left", PreviousSpace),
+        // History
+        ("alt-left", Back),
+        ("alt-right", Forward),
+        ("back", Back),
+        ("forward", Forward),
+        // Page
+        ("ctrl-r", Reload),
+        ("f5", Reload),
+        ("ctrl-shift-r", HardReload),
+        ("ctrl-f5", HardReload),
+        ("shift-f5", HardReload),
+        ("ctrl-.", StopLoading),
+        ("ctrl-=", ZoomIn),
+        ("ctrl-+", ZoomIn),
+        ("ctrl--", ZoomOut),
+        ("ctrl-0", ZoomReset),
+        ("ctrl-f", Find),
+        ("ctrl-g", FindNext),
+        ("f3", FindNext),
+        ("ctrl-shift-g", FindPrevious),
+        ("shift-f3", FindPrevious),
+        ("ctrl-shift-i", DevTools),
+        ("f12", DevTools),
+        ("ctrl-u", ViewSource),
+        ("ctrl-p", Print),
+        ("ctrl-h", ShowHistory),
+        ("ctrl-j", ShowDownloads),
+        ("ctrl-,", ShowSettings),
+        // Editing
+        ("ctrl-z", Undo),
+        ("ctrl-y", Redo),
+        ("ctrl-shift-z", Redo),
+        ("ctrl-x", Cut),
+        ("ctrl-c", Copy),
+        ("ctrl-v", Paste),
+        ("ctrl-a", SelectAll),
+        // Window / App
+        // Windows: F11 toggles borderless fullscreen cleanly.
+        // TODO(windows-fullscreen): make Windows fullscreen behavior
+        // (e.g. auto-hiding sidebar/chrome vs keeping sidebar toggleable)
+        // a user preference once settings support platform-specific options.
+        ("f11", ToggleFullscreen),
+        ("ctrl-shift-q", Quit),
+    ],
 ];
 
+/// Platform undo shortcut reserved briefly after closing a tab.
+#[cfg(target_os = "windows")]
+pub const UNDO_SHORTCUT: &str = "ctrl-z";
+#[cfg(not(target_os = "windows"))]
+pub const UNDO_SHORTCUT: &str = "cmd-z";
+
+/// Platform close-tab shortcut for secondary windows.
+#[cfg(target_os = "windows")]
+pub const CLOSE_TAB_SHORTCUT: &str = "ctrl-w";
+#[cfg(not(target_os = "windows"))]
+pub const CLOSE_TAB_SHORTCUT: &str = "cmd-w";
+
 /// Keys that belong to whatever has the keyboard, the page included.
-const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const MACOS_EDITING_SHORTCUTS: &[&str] =
+    &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_EDITING_SHORTCUTS: &[&str] = &[
+    "ctrl-z",
+    "ctrl-y",
+    "ctrl-shift-z",
+    "ctrl-x",
+    "ctrl-c",
+    "ctrl-v",
+    "ctrl-a",
+];
+
+#[cfg(target_os = "windows")]
+const EDITING_SHORTCUTS: &[&str] = WINDOWS_EDITING_SHORTCUTS;
+#[cfg(not(target_os = "windows"))]
+const EDITING_SHORTCUTS: &[&str] = MACOS_EDITING_SHORTCUTS;
 
 /// The shortcuts the browser takes even while a web page has the keyboard.
 /// In windowed mode keys go straight to the page's own view, so these are
@@ -639,27 +772,57 @@ mod tests {
 
     #[test]
     fn every_shortcut_is_one_gpui_can_read() {
-        for keys in ALL_SHORTCUTS {
+        for keys in MACOS_SHORTCUTS.iter().chain(WINDOWS_SHORTCUTS.iter()) {
             assert!(gpui::Keystroke::parse(keys).is_ok(), "{keys}");
         }
     }
 
     #[test]
     fn no_two_commands_share_a_shortcut() {
-        let mut keys = ALL_SHORTCUTS.to_vec();
-        keys.sort_unstable();
-        let total = keys.len();
-        keys.dedup();
-        assert_eq!(keys.len(), total);
+        for table in [MACOS_SHORTCUTS, WINDOWS_SHORTCUTS] {
+            let mut keys = table.to_vec();
+            keys.sort_unstable();
+            let total = keys.len();
+            keys.dedup();
+            assert_eq!(keys.len(), total);
+        }
     }
 
     #[test]
     fn the_browser_keeps_its_shortcuts_but_leaves_editing_to_the_page() {
         let reserved = browser_shortcuts();
-        for keys in ["cmd-y", "cmd-shift-j", "cmd-p", "cmd-,", "cmd-u", "cmd-."] {
-            assert!(reserved.contains(&keys.to_string()), "{keys}");
+        #[cfg(not(target_os = "windows"))]
+        {
+            for keys in ["cmd-y", "cmd-shift-j", "cmd-p", "cmd-,", "cmd-u", "cmd-."] {
+                assert!(reserved.contains(&keys.to_string()), "{keys}");
+            }
+            assert!(!reserved.contains(&"cmd-c".to_string()));
         }
-        assert!(!reserved.contains(&"cmd-c".to_string()));
+        let win_reserved: Vec<&str> = WINDOWS_SHORTCUTS
+            .iter()
+            .copied()
+            .filter(|keys| !WINDOWS_EDITING_SHORTCUTS.contains(keys))
+            .collect();
+        for keys in [
+            "ctrl-t",
+            "ctrl-w",
+            "ctrl-shift-t",
+            "ctrl-l",
+            "ctrl-r",
+            "f5",
+            "ctrl-tab",
+            "ctrl-1",
+            "ctrl-9",
+            "ctrl-shift-n",
+            "f11",
+            "alt-left",
+            "alt-right",
+        ] {
+            assert!(win_reserved.contains(&keys), "{keys}");
+        }
+        for editing in ["ctrl-c", "ctrl-v", "ctrl-x", "ctrl-a", "ctrl-z", "ctrl-y"] {
+            assert!(!win_reserved.contains(&editing), "{editing}");
+        }
     }
 
     fn names(query: &str) -> Vec<&'static str> {

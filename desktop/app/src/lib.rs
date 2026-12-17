@@ -535,9 +535,27 @@ fn finish_launch(
         async {}
     })
     .detach();
-    // Closing the last window does not quit, as on any Mac app that can
-    // have several: the browser stays in the Dock, downloads go on, and the
+    // Closing the last window does not quit on macOS, as on any Mac app that
+    // can have several: the browser stays in the Dock, downloads go on, and the
     // window comes back as it was (`browser::open_or_bring_back`).
+    // On Windows there is no Dock, so closing the last window quits the app
+    // cleanly (saving the session via `on_app_quit`).
+    #[cfg(target_os = "windows")]
+    {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        // Fallback so F11 toggles borderless fullscreen even when no GPUI
+        // element inside the active window holds focus (e.g. CEF child HWND).
+        cx.on_action(|_: &ToggleFullscreen, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
+    }
 
     startup_mark("set up, opening windows");
     #[cfg(target_os = "windows")]
@@ -673,8 +691,12 @@ mod windows_smoke {
     const SMOKE_TITLE: &str = "orbit-win-smoke";
     const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body></body>";
     const CEF_LOG_TAIL_LINES: usize = 120;
-    const BEACON_INSET_PX: i32 = 8;
+    // Inset past the 12-DIP rounded corners (24px at 200% DPI) when sampling
+    // the solid magenta beacon interior.
+    const BEACON_INSET_PX: i32 = 24;
     const MIN_BEACON_PIXELS: usize = 1000;
+    const CAPTION_GLYPH_DELTA: i32 = 40;
+    const MIN_CAPTION_GLYPH_PIXELS: usize = 6;
 
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
@@ -781,6 +803,97 @@ mod windows_smoke {
             }
         }
         (matched, total)
+    }
+
+    fn is_magenta(r: u8, g: u8, b: u8) -> bool {
+        r >= 220 && g <= 35 && b >= 220
+    }
+
+    /// Checks that the very top-left corner pixel of `child_rect` is NOT
+    /// magenta, confirming `SetWindowRgn` clipped the rounded corner to the
+    /// GPUI backdrop underneath.
+    fn is_top_left_corner_clipped(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        child_rect: (i32, i32, i32, i32),
+    ) -> bool {
+        let (rx, ry, rw, rh) = child_rect;
+        if rw <= 0 || rh <= 0 || width == 0 || height == 0 {
+            return false;
+        }
+        let x = rx.clamp(0, width as i32 - 1) as usize;
+        let y = ry.clamp(0, height as i32 - 1) as usize;
+        let idx = (y * width as usize + x) * 4;
+        if idx + 3 >= rgba.len() {
+            return false;
+        }
+        !is_magenta(rgba[idx], rgba[idx + 1], rgba[idx + 2])
+    }
+
+    /// Counts non-background foreground glyph pixels inside each of the three
+    /// top-right Windows caption buttons (Minimize, Maximize/Restore, Close).
+    fn count_caption_button_pixels(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> (usize, usize, usize) {
+        let scale = if scale_factor.is_finite() && scale_factor > 0. {
+            scale_factor
+        } else {
+            1.
+        };
+        let btn_w = (crate::window_chrome::WINDOWS_CAPTION_BUTTON_WIDTH * scale)
+            .round()
+            .max(1.) as i32;
+        let btn_h = (crate::window_chrome::WINDOWS_TITLEBAR_HEIGHT * scale)
+            .round()
+            .max(1.) as i32;
+        let w = width as i32;
+        let h = height as i32;
+        if w < btn_w * 3 || h < btn_h {
+            return (0, 0, 0);
+        }
+        let stride = width as usize;
+        let count_rect = |bx: i32| -> usize {
+            let bg_x = (bx + 3).clamp(0, w - 1) as usize;
+            let bg_y = 3_i32.clamp(0, h - 1) as usize;
+            let bg_idx = (bg_y * stride + bg_x) * 4;
+            if bg_idx + 3 >= rgba.len() {
+                return 0;
+            }
+            let (bg_r, bg_g, bg_b) = (
+                rgba[bg_idx] as i32,
+                rgba[bg_idx + 1] as i32,
+                rgba[bg_idx + 2] as i32,
+            );
+            let x0 = (bx + 4).clamp(0, w) as usize;
+            let x1 = (bx + btn_w - 4).clamp(0, w) as usize;
+            let y0 = 4_i32.clamp(0, h) as usize;
+            let y1 = (btn_h - 4).clamp(0, h) as usize;
+            let mut fg_pixels = 0usize;
+            for y in y0..y1 {
+                let row = y * stride;
+                for x in x0..x1 {
+                    let idx = (row + x) * 4;
+                    if idx + 3 >= rgba.len() {
+                        continue;
+                    }
+                    let delta = (rgba[idx] as i32 - bg_r).abs()
+                        + (rgba[idx + 1] as i32 - bg_g).abs()
+                        + (rgba[idx + 2] as i32 - bg_b).abs();
+                    if delta >= CAPTION_GLYPH_DELTA {
+                        fg_pixels += 1;
+                    }
+                }
+            }
+            fg_pixels
+        };
+        let min_px = count_rect(w - btn_w * 3);
+        let max_px = count_rect(w - btn_w * 2);
+        let close_px = count_rect(w - btn_w);
+        (min_px, max_px, close_px)
     }
 
     fn save_capture_png(capture: &gpui_cef::WindowsWindowCapture) -> Result<PathBuf, String> {
@@ -1042,17 +1155,42 @@ mod windows_smoke {
                                         } else {
                                             0.0
                                         };
+                                        let (min_px, max_px, close_px) =
+                                            count_caption_button_pixels(
+                                                &capture.rgba,
+                                                capture.width,
+                                                capture.height,
+                                                state.scale_factor,
+                                            );
+                                        let buttons_ok = min_px >= MIN_CAPTION_GLYPH_PIXELS
+                                            && max_px >= MIN_CAPTION_GLYPH_PIXELS
+                                            && close_px >= MIN_CAPTION_GLYPH_PIXELS;
+                                        let corner_clipped = state.corner_radius_px > 0
+                                            && is_top_left_corner_clipped(
+                                                &capture.rgba,
+                                                capture.width,
+                                                capture.height,
+                                                child_rect,
+                                            );
                                         last_capture_note = format!(
-                                            "method={} size={}x{} child_rect={:?} beacon={}/{} ({:.1}%)",
+                                            "method={} size={}x{} child_rect={:?} beacon={}/{} ({:.1}%) \
+                                             corner_radius_px={} corner_clipped={} \
+                                             caption_buttons=min:{min_px}/max:{max_px}/close:{close_px}",
                                             capture.method,
                                             capture.width,
                                             capture.height,
                                             child_rect,
                                             matched,
                                             total,
-                                            pct
+                                            pct,
+                                            state.corner_radius_px,
+                                            corner_clipped,
                                         );
-                                        if matched >= MIN_BEACON_PIXELS && matched * 4 >= total {
+                                        if matched >= MIN_BEACON_PIXELS
+                                            && matched * 4 >= total
+                                            && buttons_ok
+                                            && corner_clipped
+                                        {
                                             let saved = save_capture_png(&capture);
                                             let (marker, code, saved_str) = match &saved {
                                                 Ok(path) => (
@@ -1070,9 +1208,12 @@ mod windows_smoke {
                                             let line = format!(
                                                 "{marker} title={SMOKE_TITLE} url={target_url} \
                                                  viewport={vw}x{vh} bounds={bw}x{bh} child_rect={child_rect:?} \
+                                                 corner_radius_px={} corner_clipped={corner_clipped} \
+                                                 caption_buttons=min:{min_px}/max:{max_px}/close:{close_px} \
                                                  parent_hwnd=0x{:x} child_hwnd=0x{:x} pump_ticks={} \
                                                  subprocess={:?} capture_method={} beacon_pixels={matched}/{total} ({pct:.1}%) \
                                                  screenshot={saved_str:?}",
+                                                state.corner_radius_px,
                                                 state.parent_hwnd,
                                                 state.child_hwnd,
                                                 state.pump_ticks,
@@ -1146,14 +1287,31 @@ mod windows_smoke {
                                     capture.height,
                                     child_rect,
                                 );
+                                let (min_px, max_px, close_px) = count_caption_button_pixels(
+                                    &capture.rgba,
+                                    capture.width,
+                                    capture.height,
+                                    state.scale_factor,
+                                );
+                                let corner_clipped = state.corner_radius_px > 0
+                                    && is_top_left_corner_clipped(
+                                        &capture.rgba,
+                                        capture.width,
+                                        capture.height,
+                                        child_rect,
+                                    );
                                 last_capture_note = format!(
-                                    "method={} size={}x{} child_rect={:?} beacon={}/{} saved={:?}",
+                                    "method={} size={}x{} child_rect={:?} beacon={}/{} \
+                                     corner_radius_px={} corner_clipped={} \
+                                     caption_buttons=min:{min_px}/max:{max_px}/close:{close_px} saved={:?}",
                                     capture.method,
                                     capture.width,
                                     capture.height,
                                     child_rect,
                                     matched,
                                     total,
+                                    state.corner_radius_px,
+                                    corner_clipped,
                                     saved.as_ref().map(|p| p.display().to_string())
                                 );
                             }

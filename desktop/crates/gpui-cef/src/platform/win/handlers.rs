@@ -13,11 +13,13 @@ use std::{
 
 use cef::{rc::Rc as _, *};
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, LPARAM, WPARAM},
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
     UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE,
-        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
+        GetWindowLongPtrW, PostMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GWL_STYLE, HWND_TOP, SC_CLOSE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+        WM_KEYDOWN, WM_SYSCOMMAND, WS_CLIPCHILDREN,
     },
 };
 
@@ -51,6 +53,26 @@ pub(crate) struct PhysicalRect {
     pub(crate) height: i32,
 }
 
+/// Computes the clamped physical corner radius in pixels for a child `HWND` of
+/// `width` x `height` physical pixels at `scale_factor`.
+pub(crate) fn rounded_corner_radius_px(
+    width: i32,
+    height: i32,
+    corner_radius_dip: f32,
+    scale_factor: f32,
+) -> i32 {
+    if width <= 0 || height <= 0 || !corner_radius_dip.is_finite() || corner_radius_dip <= 0. {
+        return 0;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0. {
+        scale_factor
+    } else {
+        1.
+    };
+    let max_radius = (width / 2).min(height / 2);
+    ((corner_radius_dip * scale).round() as i32).clamp(0, max_radius)
+}
+
 /// Shared state between a [`super::Webview`] and its CEF callbacks on the UI thread.
 pub(crate) struct Shared {
     browser: RefCell<Option<Browser>>,
@@ -71,7 +93,11 @@ pub(crate) struct Shared {
     console_messages: Cell<u64>,
     hidden: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
+    corner_radius: Cell<f32>,
+    scale_factor: Cell<f32>,
+    applied_region: Cell<Option<(i32, i32, i32)>>,
     geometry_dirty: Cell<bool>,
+    region_dirty: Cell<bool>,
     visibility_dirty: Cell<bool>,
     reparent_dirty: Cell<bool>,
     pending_url: RefCell<Option<String>>,
@@ -117,6 +143,8 @@ impl Shared {
         initial_url: String,
         parent_hwnd: isize,
         hidden: bool,
+        corner_radius: f32,
+        scale_factor: f32,
         message_source: Option<String>,
     ) -> Self {
         Self {
@@ -138,7 +166,15 @@ impl Shared {
             console_messages: Cell::new(0),
             hidden: Cell::new(hidden),
             bounds: Cell::new(None),
+            corner_radius: Cell::new(corner_radius.max(0.)),
+            scale_factor: Cell::new(if scale_factor.is_finite() && scale_factor > 0. {
+                scale_factor
+            } else {
+                1.
+            }),
+            applied_region: Cell::new(None),
             geometry_dirty: Cell::new(false),
+            region_dirty: Cell::new(true),
             visibility_dirty: Cell::new(true),
             reparent_dirty: Cell::new(false),
             pending_url: RefCell::new(None),
@@ -190,7 +226,9 @@ impl Shared {
                 frame.load_url(Some(&url));
             }
         }
+        self.applied_region.set(None);
         self.geometry_dirty.set(true);
+        self.region_dirty.set(true);
         self.visibility_dirty.set(true);
         // Safe to flush immediately here: `on_after_created` / `on_before_close`
         // run inside `pump::do_pump_tick()` outside any GPUI `Window`/`App` borrow.
@@ -220,16 +258,63 @@ impl Shared {
         }
     }
 
-    /// Records the latest laid-out physical rect from GPUI's `prepaint` and
-    /// schedules the Windows CEF pump to apply `SetWindowPos` outside GPUI's
-    /// `Window`/`App` `RefCell` borrow.
-    pub(crate) fn set_bounds(&self, rect: PhysicalRect) {
-        if self.bounds.get() == Some(rect) {
+    /// Records the latest laid-out physical rect and DPI scale factor from
+    /// GPUI's `prepaint`, scheduling the Windows CEF pump to apply
+    /// `SetWindowPos` and `SetWindowRgn` outside GPUI's `Window`/`App` borrows.
+    pub(crate) fn set_bounds(&self, rect: PhysicalRect, scale_factor: f32) {
+        let scale = if scale_factor.is_finite() && scale_factor > 0. {
+            scale_factor
+        } else {
+            self.scale_factor.get()
+        };
+        let bounds_changed = self.bounds.get() != Some(rect);
+        let scale_changed = (self.scale_factor.get() - scale).abs() > f32::EPSILON;
+        if !bounds_changed && !scale_changed {
             return;
         }
-        self.bounds.set(Some(rect));
-        self.geometry_dirty.set(true);
+        if bounds_changed {
+            self.bounds.set(Some(rect));
+            self.geometry_dirty.set(true);
+        }
+        if scale_changed {
+            self.scale_factor.set(scale);
+        }
+        self.region_dirty.set(true);
         pump::schedule(0);
+    }
+
+    pub(crate) fn corner_radius(&self) -> f32 {
+        self.corner_radius.get()
+    }
+
+    pub(crate) fn set_corner_radius(&self, radius: f32) {
+        let radius = if radius.is_finite() {
+            radius.max(0.)
+        } else {
+            0.
+        };
+        if (self.corner_radius.get() - radius).abs() <= f32::EPSILON {
+            return;
+        }
+        self.corner_radius.set(radius);
+        self.region_dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor.get()
+    }
+
+    pub(crate) fn corner_radius_px(&self) -> i32 {
+        let Some(rect) = self.bounds.get() else {
+            return 0;
+        };
+        rounded_corner_radius_px(
+            rect.width.max(1),
+            rect.height.max(1),
+            self.corner_radius.get(),
+            self.scale_factor.get(),
+        )
     }
 
     /// Records visibility changes and defers Win32 `ShowWindow`/`SetWindowPos`
@@ -250,12 +335,13 @@ impl Shared {
         self.parent_hwnd.set(new_parent_hwnd);
         self.reparent_dirty.set(true);
         self.geometry_dirty.set(true);
+        self.region_dirty.set(true);
         pump::schedule(0);
     }
 
-    /// Applies any queued Win32 parent/geometry/visibility updates. Must only
-    /// be called from the pump outside GPUI's `Window`/`App` borrows so Win32
-    /// synchronous messages cannot re-enter GPUI's `WndProc` mid-borrow.
+    /// Applies any queued Win32 parent/geometry/region/visibility updates. Must
+    /// only be called from the pump outside GPUI's `Window`/`App` borrows so
+    /// Win32 synchronous messages cannot re-enter GPUI's `WndProc` mid-borrow.
     pub(crate) fn flush_native(&self) {
         let child = self.child_hwnd.get();
         if child == 0 {
@@ -282,8 +368,80 @@ impl Shared {
         if self.geometry_dirty.replace(false) {
             self.apply_geometry();
         }
+        if self.region_dirty.replace(false) {
+            self.apply_region();
+        }
         if self.visibility_dirty.replace(false) {
             self.apply_visibility();
+        }
+    }
+
+    fn apply_region(&self) {
+        let child = self.child_hwnd.get();
+        let Some(rect) = self.bounds.get() else {
+            return;
+        };
+        if child == 0 {
+            return;
+        }
+        let width = rect.width.max(1);
+        let height = rect.height.max(1);
+        let radius_px = rounded_corner_radius_px(
+            width,
+            height,
+            self.corner_radius.get(),
+            self.scale_factor.get(),
+        );
+        let target = (width, height, radius_px);
+        if self.applied_region.get() == Some(target) {
+            return;
+        }
+        let hwnd = HWND(child as *mut c_void);
+        // SAFETY: `hwnd` is the live CEF child HWND on this UI thread.
+        // `SetWindowRgn` takes ownership of `hrgn` when it returns non-zero;
+        // delete `hrgn` only on failure to avoid a GDI handle leak.
+        let ok = unsafe {
+            if radius_px <= 0 {
+                SetWindowRgn(hwnd, None, true) != 0
+            } else {
+                let diameter = radius_px.saturating_mul(2);
+                // GDI `CreateRoundRectRgn` excludes right/bottom by 1px relative
+                // to the window client size, so extend by +1 on width/height.
+                let hrgn = CreateRoundRectRgn(
+                    0,
+                    0,
+                    width.saturating_add(1),
+                    height.saturating_add(1),
+                    diameter,
+                    diameter,
+                );
+                if hrgn.is_invalid() {
+                    false
+                } else if SetWindowRgn(hwnd, Some(hrgn), true) == 0 {
+                    let _ = DeleteObject(HGDIOBJ::from(hrgn));
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        if ok {
+            self.applied_region.set(Some(target));
+            log::debug!(
+                "gpui-cef (win): set_region child_hwnd=0x{:x} size={}x{} radius_px={}",
+                child,
+                width,
+                height,
+                radius_px
+            );
+        } else {
+            log::warn!(
+                "gpui-cef (win): SetWindowRgn failed child_hwnd=0x{:x} size={}x{} radius_px={}",
+                child,
+                width,
+                height,
+                radius_px
+            );
         }
     }
 
@@ -540,6 +698,12 @@ impl Shared {
         true
     }
 
+    pub(crate) fn push_event(&self, event: crate::WebviewEvent) {
+        self.events.borrow_mut().push(event);
+        self.dirty.set(true);
+        pump::schedule(0);
+    }
+
     pub(crate) fn take_messages(&self) -> Vec<String> {
         std::mem::take(&mut *self.messages.borrow_mut())
     }
@@ -673,6 +837,15 @@ wrap_display_handler! {
             self.shared.set_title(text);
         }
 
+        fn on_fullscreen_mode_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            fullscreen: ::std::os::raw::c_int,
+        ) {
+            self.shared
+                .push_event(crate::WebviewEvent::Fullscreen(fullscreen != 0));
+        }
+
         fn on_address_change(
             &self,
             _browser: Option<&mut Browser>,
@@ -798,12 +971,90 @@ wrap_request_handler! {
     }
 }
 
+const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
+const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
+const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
+const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+const KEY_MODIFIER_MASK: u32 =
+    EVENTFLAG_SHIFT_DOWN | EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN | EVENTFLAG_COMMAND_DOWN;
+const VK_ESCAPE_CODE: i32 = 0x1B;
+const VK_F4_CODE: i32 = 0x73;
+const VK_F11_CODE: i32 = 0x7A;
+
+wrap_keyboard_handler! {
+    pub(crate) struct GpuiCefWinKeyboardHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else {
+                return 0;
+            };
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            let mods = event.modifiers & KEY_MODIFIER_MASK;
+            // Alloy pages have no built-in Escape exit from HTML5 fullscreen.
+            if event.windows_key_code == VK_ESCAPE_CODE && mods == 0 {
+                if let Some(host) = browser.and_then(|b| b.host()) {
+                    if host.is_fullscreen() != 0 {
+                        host.exit_fullscreen(1);
+                        return 1;
+                    }
+                }
+            }
+            let parent = self.shared.parent_hwnd();
+            if parent == 0 {
+                return 0;
+            }
+            let parent_hwnd = HWND(parent as *mut c_void);
+            // Forward plain F11 to the GPUI top-level window so borderless
+            // fullscreen toggles cleanly even while the CEF child HWND has focus.
+            if event.windows_key_code == VK_F11_CODE && mods == 0 {
+                // SAFETY: `parent_hwnd` is the GPUI top-level HWND on this UI thread.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(parent_hwnd),
+                        WM_KEYDOWN,
+                        WPARAM(VK_F11_CODE as usize),
+                        LPARAM(0),
+                    );
+                }
+                return 1;
+            }
+            // Forward Alt+F4 to the GPUI top-level window so it closes cleanly
+            // even while the CEF child HWND has keyboard focus.
+            if event.windows_key_code == VK_F4_CODE && mods == EVENTFLAG_ALT_DOWN {
+                // SAFETY: `parent_hwnd` is the GPUI top-level HWND on this UI thread.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(parent_hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_CLOSE as usize),
+                        LPARAM(0),
+                    );
+                }
+                return 1;
+            }
+            0
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ClientHandlers {
     life_span: LifeSpanHandler,
     display: DisplayHandler,
     load: LoadHandler,
     request: RequestHandler,
+    keyboard: KeyboardHandler,
 }
 
 wrap_client! {
@@ -827,6 +1078,10 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.handlers.request.clone())
         }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(self.handlers.keyboard.clone())
+        }
     }
 }
 
@@ -836,7 +1091,8 @@ impl GpuiCefWinClient {
             life_span: GpuiCefWinLifeSpanHandler::new(shared.clone()),
             display: GpuiCefWinDisplayHandler::new(shared.clone()),
             load: GpuiCefWinLoadHandler::new(shared.clone()),
-            request: GpuiCefWinRequestHandler::new(shared),
+            request: GpuiCefWinRequestHandler::new(shared.clone()),
+            keyboard: GpuiCefWinKeyboardHandler::new(shared),
         })
     }
 }

@@ -30,8 +30,8 @@ pub(super) struct PageUi {
     pub(super) audio: AudioState,
     /// The site info popover, while it is open.
     pub(super) site_info: Option<(WindowHandle<SiteInfo>, gpui::Subscription)>,
-    /// What the window is called, for the Window menu.
-    title: String,
+    /// What the window is called, for the Window menu and Windows caption bar.
+    pub(super) title: String,
 }
 
 /// What a row of the right-click menu does, other than what Chromium does by
@@ -522,6 +522,9 @@ impl BrowserWindow {
         .on_action(
             cx.listener(|this, _: &StopLoading, _, cx| this.with_page(cx, |page| page.stop())),
         )
+        // TODO(windows-fullscreen): make Windows fullscreen chrome/sidebar
+        // behavior a user preference; for now F11 / ToggleFullscreen cleanly
+        // toggles borderless fullscreen via `Window::toggle_fullscreen`.
         .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
         .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
     }

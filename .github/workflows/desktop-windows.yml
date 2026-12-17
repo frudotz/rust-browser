@@ -172,6 +172,10 @@ jobs:
               Write-Error "Missing WINDOWS_SMOKE_OK marker in smoke logs"
               exit 1
             }
+            if ($combined -notmatch "corner_clipped=true" -or $combined -notmatch "caption_buttons=min:[0-9]+/max:[0-9]+/close:[0-9]+") {
+              Write-Error "Missing rounded-corner or caption-button verification markers in smoke logs"
+              exit 1
+            }
             if (-not (Test-Path $screenshot) -or (Get-Item $screenshot).Length -le 0) {
               Write-Error "Missing or empty Windows smoke screenshot at $screenshot"
               exit 1

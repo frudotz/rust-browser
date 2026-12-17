@@ -629,12 +629,19 @@ pub fn key_hint(keys: &'static str) -> Div {
 }
 
 /// Lets a strip of the window drag it around, the way a native titlebar does.
+///
+/// On Windows, draggable titlebar regions use `WindowControlArea::Drag`
+/// (`WM_NCHITTEST` `HTCAPTION`) so native drag, double-click maximize/restore,
+/// and Aero Snap work without interfering with `WM_NCLBUTTONDOWN`.
 pub fn window_drag_handle(event: &MouseDownEvent, window: &mut Window, _: &mut gpui::App) {
+    #[cfg(not(target_os = "windows"))]
     if event.click_count == 2 {
         window.titlebar_double_click();
     } else {
         window.start_window_move();
     }
+    #[cfg(target_os = "windows")]
+    let _ = (event, window);
 }
 
 #[cfg(test)]

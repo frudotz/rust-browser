@@ -124,6 +124,12 @@ macro_rules! shortcuts {
     ($($(#[$comment:meta])* ($keys:literal, $action:expr)),* $(,)?) => {
         pub fn bind_keys(cx: &mut App) {
             cx.bind_keys([$(KeyBinding::new($keys, $action, None)),*]);
+            // Windows: F11 toggles borderless fullscreen cleanly.
+            // TODO(windows-fullscreen): make Windows fullscreen behavior
+            // (e.g. auto-hiding sidebar/chrome vs keeping sidebar toggleable)
+            // a user preference once settings support platform-specific options.
+            #[cfg(target_os = "windows")]
+            cx.bind_keys([KeyBinding::new("f11", ToggleFullscreen, None)]);
         }
 
         /// Every shortcut's keystroke, in gpui binding syntax.

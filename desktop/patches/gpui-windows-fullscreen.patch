@@ -1,0 +1,169 @@
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index 1b126eeef1..c38b3619c3 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -286,48 +286,99 @@ impl WindowsWindowInner {
+         let this = self.clone();
+         self.executor
+             .spawn(async move {
+-                let StyleAndBounds {
+-                    style,
+-                    x,
+-                    y,
+-                    cx,
+-                    cy,
+-                } = match this.state.fullscreen.take() {
+-                    Some(state) => state,
++                let (
++                    StyleAndBounds {
++                        style,
++                        x,
++                        y,
++                        cx,
++                        cy,
++                        was_maximized,
++                    },
++                    entering,
++                ) = match this.state.fullscreen.take() {
++                    Some(state) => (state, false),
+                     None => {
+                         let (window_bounds, _) = this.state.calculate_window_bounds();
+                         this.state.fullscreen_restore_bounds.set(window_bounds);
+ 
++                        let was_maximized = unsafe { IsZoomed(this.hwnd) }.as_bool();
+                         let style =
+                             WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
+                         let mut rc = RECT::default();
+-                        unsafe { GetWindowRect(this.hwnd, &mut rc) }
+-                            .context("failed to get window rect")
+-                            .log_err();
++                        if was_maximized {
++                            let mut placement = WINDOWPLACEMENT {
++                                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
++                                ..Default::default()
++                            };
++                            if unsafe { GetWindowPlacement(this.hwnd, &mut placement) }.is_ok() {
++                                rc = placement.rcNormalPosition;
++                            } else {
++                                unsafe { GetWindowRect(this.hwnd, &mut rc) }
++                                    .context("failed to get window rect")
++                                    .log_err();
++                            }
++                        } else {
++                            unsafe { GetWindowRect(this.hwnd, &mut rc) }
++                                .context("failed to get window rect")
++                                .log_err();
++                        }
++                        let restore_style = style & !WS_MAXIMIZE;
+                         let _ = this.state.fullscreen.set(Some(StyleAndBounds {
+-                            style,
++                            style: restore_style,
+                             x: rc.left,
+                             y: rc.top,
+                             cx: rc.right - rc.left,
+                             cy: rc.bottom - rc.top,
++                            was_maximized,
+                         }));
+-                        let style = style
++                        // Borderless fullscreen: strip caption, frame, system buttons,
++                        // and WS_MAXIMIZE so Windows covers the full monitor including
++                        // the taskbar and restores cleanly when exiting.
++                        let fs_style = style
+                             & !(WS_THICKFRAME
+                                 | WS_SYSMENU
+                                 | WS_MAXIMIZEBOX
+                                 | WS_MINIMIZEBOX
+-                                | WS_CAPTION);
+-                        let physical_bounds = this.state.display.get().physical_bounds();
+-                        StyleAndBounds {
+-                            style,
+-                            x: physical_bounds.left().0,
+-                            y: physical_bounds.top().0,
+-                            cx: physical_bounds.size.width.0,
+-                            cy: physical_bounds.size.height.0,
+-                        }
++                                | WS_CAPTION
++                                | WS_MAXIMIZE
++                                | WS_DLGFRAME
++                                | WS_BORDER);
++                        let (mon_x, mon_y, mon_w, mon_h) = unsafe {
++                            let monitor = MonitorFromWindow(this.hwnd, MONITOR_DEFAULTTONEAREST);
++                            let mut info = MONITORINFO {
++                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
++                                ..Default::default()
++                            };
++                            if !monitor.is_invalid()
++                                && GetMonitorInfoW(monitor, &mut info).as_bool()
++                            {
++                                let r = info.rcMonitor;
++                                (r.left, r.top, r.right - r.left, r.bottom - r.top)
++                            } else {
++                                let physical_bounds = this.state.display.get().physical_bounds();
++                                (
++                                    physical_bounds.left().0,
++                                    physical_bounds.top().0,
++                                    physical_bounds.size.width.0,
++                                    physical_bounds.size.height.0,
++                                )
++                            }
++                        };
++                        (
++                            StyleAndBounds {
++                                style: fs_style,
++                                x: mon_x,
++                                y: mon_y,
++                                cx: mon_w,
++                                cy: mon_h,
++                                was_maximized: false,
++                            },
++                            true,
++                        )
+                     }
+                 };
+-                set_non_rude_hwnd(this.hwnd, !this.state.is_fullscreen());
++                set_non_rude_hwnd(this.hwnd, !entering);
+                 unsafe { set_window_long(this.hwnd, GWL_STYLE, style.0 as isize) };
+                 unsafe {
+                     SetWindowPos(
+@@ -337,10 +388,18 @@ impl WindowsWindowInner {
+                         y,
+                         cx,
+                         cy,
+-                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
++                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                     )
+                 }
+                 .log_err();
++                if !entering && was_maximized {
++                    unsafe {
++                        let _ = ShowWindow(this.hwnd, SW_MAXIMIZE);
++                    }
++                }
++                unsafe {
++                    let _ = RedrawWindow(Some(this.hwnd), None, None, RDW_INVALIDATE);
++                }
+             })
+             .detach();
+     }
+@@ -906,7 +965,12 @@ impl PlatformWindow for WindowsWindow {
+     fn zoom(&self) {
+         unsafe {
+             if IsWindowVisible(self.0.hwnd).as_bool() {
+-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
++                let cmd = if self.state.is_maximized() {
++                    SW_NORMAL
++                } else {
++                    SW_MAXIMIZE
++                };
++                ShowWindowAsync(self.0.hwnd, cmd).ok().log_err();
+             } else if let Some(mut status) = self.state.initial_placement.take() {
+                 status.state = WindowOpenState::Maximized;
+                 self.state.initial_placement.set(Some(status));
+@@ -1313,6 +1377,7 @@ struct StyleAndBounds {
+     y: i32,
+     cx: i32,
+     cy: i32,
++    was_maximized: bool,
+ }
+ 
+ #[repr(C)]

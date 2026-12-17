@@ -26,6 +26,9 @@ use crate::{actions::*, style::*};
 /// be moved.
 #[cfg(not(target_os = "windows"))]
 const TITLE_HEIGHT: f32 = 38.;
+/// Windows draws no caption strip of its own for this window.
+#[cfg(target_os = "windows")]
+const TITLE_HEIGHT: f32 = 0.;
 const SIZE: (f32, f32) = (760., 660.);
 const MIN_SIZE: (f32, f32) = (560., 420.);
 

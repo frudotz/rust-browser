@@ -51,16 +51,16 @@ Each cell launches sequentially with an isolated fresh `%LOCALAPPDATA%` director
 
 | Cell | Target | `ttfl_ms` | `load_end_ms` | `ok` | `perm_calls` | `rr_calls` | Notes / Reason |
 |---|---|---:|---:|:---:|---:|---:|---|
-| `baseline/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `baseline/public` | `https://example.org/` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `+permission-handler/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `+permission-handler/public` | `https://example.org/` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `+resource-request-handler(None)/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `+resource-request-handler(None)/public` | `https://example.org/` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `both/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `both/public` | `https://example.org/` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `+permission-handler+disable-lna/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | `--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights` |
-| `both+disable-lna/local` | `http://127.0.0.1:PORT/index.html` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | `--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights` |
+| `baseline/local` | `http://127.0.0.1:PORT/index.html` | 173 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `baseline/public` | `https://example.org/` | 145 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `+permission-handler/local` | `http://127.0.0.1:PORT/index.html` | none | _TBD_ | false (timeout) | _TBD_ | _TBD_ | |
+| `+permission-handler/public` | `https://example.org/` | none | _TBD_ | false (timeout) | _TBD_ | _TBD_ | |
+| `+resource-request-handler(None)/local` | `http://127.0.0.1:PORT/index.html` | 145 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `+resource-request-handler(None)/public` | `https://example.org/` | 75 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `both/local` | `http://127.0.0.1:PORT/index.html` | 131 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `both/public` | `https://example.org/` | 299 | _TBD_ | true | _TBD_ | _TBD_ | |
+| `+permission-handler+disable-lna/local` | `http://127.0.0.1:PORT/index.html` | 160 | _TBD_ | true | _TBD_ | _TBD_ | `--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights` |
+| `both+disable-lna/local` | `http://127.0.0.1:PORT/index.html` | 79 | _TBD_ | true | _TBD_ | _TBD_ | `--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights` |
 
 ## Code-Reading Analysis
 
@@ -106,3 +106,8 @@ mod impl_cef_request_handler_t {
 - **Against pure deterministic H2:**
   - Because `(b)` is C-ABI identical to baseline, deterministic handler-set ordering cannot explain `(b)` unless `(b)`'s CI timeout was an instance of **H3** (intermittent Windows CI stall) rather than a deterministic regression.
 - **Decisive matrix test:** H2 is supported iff both `local` and `public` stall in the same handler cells (`+permission-handler`, `both`, and/or `+resource-request-handler(None)`) **and** `disable-lna/local` does *not* remove the stall. If `baseline` itself stalls intermittently or stalls appear uncorrelated with handler flags, H3 (runner/WPAD/Defender/cold-start nondeterminism) is confirmed and follow-up should test `--no-proxy-server` / Defender exclusion / Network Service startup logging.
+
+### Result (CI run 50039651247, single run, not repeated)
+- The permission handler alone stalls navigation to BOTH the local and the public page, so H1 (loopback-only / LNA) is refuted for this handler. Disabling LNA checks makes the stall disappear, so LNA-related network checks still take part.
+- The resource-request handler returning `None` does not stall in any cell. "both" did not stall either, so the effect depends on the handler combination (H2-like), not on a single handler.
+- Caveat: one run per cell; the earlier ad-block stall used a real blocking handler, which this matrix did not exercise. Treat as a lead and repeat before acting.

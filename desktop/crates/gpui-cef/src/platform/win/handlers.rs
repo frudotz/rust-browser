@@ -15,8 +15,9 @@ use cef::{rc::Rc as _, *};
 use windows::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{
-        SetParent, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-        SW_HIDE, SW_SHOWNOACTIVATE,
+        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE,
+        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
     },
 };
 
@@ -70,10 +71,45 @@ pub(crate) struct Shared {
     console_messages: Cell<u64>,
     hidden: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
+    geometry_dirty: Cell<bool>,
+    visibility_dirty: Cell<bool>,
+    reparent_dirty: Cell<bool>,
+    pending_url: RefCell<Option<String>>,
     message_source: Option<String>,
     messages: RefCell<Vec<String>>,
     events: RefCell<Vec<crate::WebviewEvent>>,
     dirty: Cell<bool>,
+}
+
+/// Ensures `parent_hwnd` has `WS_CLIPCHILDREN` so Win32 parent painting never
+/// overwrites the embedded CEF child `HWND`.
+fn ensure_parent_clip_children(parent_hwnd: isize) {
+    if parent_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(parent_hwnd as *mut c_void);
+    // SAFETY: `parent_hwnd` is the GPUI top-level HWND on this UI thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let clip = WS_CLIPCHILDREN.0 as isize;
+        if (style & clip) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | clip);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 impl Shared {
@@ -102,6 +138,10 @@ impl Shared {
             console_messages: Cell::new(0),
             hidden: Cell::new(hidden),
             bounds: Cell::new(None),
+            geometry_dirty: Cell::new(false),
+            visibility_dirty: Cell::new(true),
+            reparent_dirty: Cell::new(false),
+            pending_url: RefCell::new(None),
             message_source,
             messages: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
@@ -123,12 +163,55 @@ impl Shared {
                 let handle = host.window_handle();
                 self.child_hwnd.set(handle.0 as isize);
             }
+            ensure_parent_clip_children(self.parent_hwnd.get());
+            log::info!(
+                "gpui-cef (win): on_after_created parent_hwnd=0x{:x} child_hwnd=0x{:x} hidden={} url={:?}",
+                self.parent_hwnd.get(),
+                self.child_hwnd.get(),
+                self.hidden.get(),
+                self.url()
+            );
         } else {
+            log::info!(
+                "gpui-cef (win): browser cleared parent_hwnd=0x{:x} child_hwnd=0x{:x}",
+                self.parent_hwnd.get(),
+                self.child_hwnd.get()
+            );
             self.child_hwnd.set(0);
         }
+        let pending_url = browser
+            .as_ref()
+            .and_then(|_| self.pending_url.borrow_mut().take());
         *self.browser.borrow_mut() = browser;
-        self.apply_geometry();
-        self.apply_visibility();
+        if let Some(url) = pending_url {
+            if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+                log::info!("gpui-cef (win): loading queued url={url:?}");
+                let url = CefString::from(url.as_str());
+                frame.load_url(Some(&url));
+            }
+        }
+        self.geometry_dirty.set(true);
+        self.visibility_dirty.set(true);
+        // Safe to flush immediately here: `on_after_created` / `on_before_close`
+        // run inside `pump::do_pump_tick()` outside any GPUI `Window`/`App` borrow.
+        self.flush_native();
+    }
+
+    pub(crate) fn request_load_url(&self, url: &str) {
+        self.set_url(url.to_string());
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            *self.pending_url.borrow_mut() = None;
+            log::info!(
+                "gpui-cef (win): load_url child_hwnd=0x{:x} url={url:?}",
+                self.child_hwnd.get()
+            );
+            let url = CefString::from(url);
+            frame.load_url(Some(&url));
+        } else {
+            log::info!("gpui-cef (win): queuing load_url until on_after_created url={url:?}");
+            *self.pending_url.borrow_mut() = Some(url.to_string());
+            pump::schedule(0);
+        }
     }
 
     pub(crate) fn force_close(&self) {
@@ -137,36 +220,70 @@ impl Shared {
         }
     }
 
+    /// Records the latest laid-out physical rect from GPUI's `prepaint` and
+    /// schedules the Windows CEF pump to apply `SetWindowPos` outside GPUI's
+    /// `Window`/`App` `RefCell` borrow.
     pub(crate) fn set_bounds(&self, rect: PhysicalRect) {
         if self.bounds.get() == Some(rect) {
             return;
         }
         self.bounds.set(Some(rect));
-        self.apply_geometry();
+        self.geometry_dirty.set(true);
+        pump::schedule(0);
     }
 
+    /// Records visibility changes and defers Win32 `ShowWindow`/`SetWindowPos`
+    /// to the Windows CEF pump outside GPUI's `RefCell` borrow.
     pub(crate) fn set_hidden(&self, hidden: bool) {
         if self.hidden.replace(hidden) == hidden {
             return;
         }
-        self.apply_visibility();
+        self.visibility_dirty.set(true);
+        pump::schedule(0);
     }
 
+    /// Records a parent `HWND` change and defers Win32 `SetParent` to the pump.
     pub(crate) fn reparent(&self, new_parent_hwnd: isize) {
         if new_parent_hwnd == 0 || self.parent_hwnd.get() == new_parent_hwnd {
             return;
         }
         self.parent_hwnd.set(new_parent_hwnd);
+        self.reparent_dirty.set(true);
+        self.geometry_dirty.set(true);
+        pump::schedule(0);
+    }
+
+    /// Applies any queued Win32 parent/geometry/visibility updates. Must only
+    /// be called from the pump outside GPUI's `Window`/`App` borrows so Win32
+    /// synchronous messages cannot re-enter GPUI's `WndProc` mid-borrow.
+    pub(crate) fn flush_native(&self) {
         let child = self.child_hwnd.get();
-        if child != 0 {
-            // SAFETY: both handles belong to this process's UI thread.
-            unsafe {
-                let _ = SetParent(
-                    HWND(child as *mut c_void),
-                    Some(HWND(new_parent_hwnd as *mut c_void)),
+        if child == 0 {
+            return;
+        }
+        if self.reparent_dirty.replace(false) {
+            let new_parent_hwnd = self.parent_hwnd.get();
+            if new_parent_hwnd != 0 {
+                ensure_parent_clip_children(new_parent_hwnd);
+                // SAFETY: both handles belong to this process's UI thread.
+                unsafe {
+                    let _ = SetParent(
+                        HWND(child as *mut c_void),
+                        Some(HWND(new_parent_hwnd as *mut c_void)),
+                    );
+                }
+                log::info!(
+                    "gpui-cef (win): reparented child_hwnd=0x{:x} to parent_hwnd=0x{:x}",
+                    child,
+                    new_parent_hwnd
                 );
             }
+        }
+        if self.geometry_dirty.replace(false) {
             self.apply_geometry();
+        }
+        if self.visibility_dirty.replace(false) {
+            self.apply_visibility();
         }
     }
 
@@ -178,18 +295,33 @@ impl Shared {
         if child == 0 {
             return;
         }
+        let hidden = self.hidden.get();
+        let (insert_after, flags) = if hidden {
+            (None, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+        } else {
+            (Some(HWND_TOP), SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+        };
         // SAFETY: `child` is the live CEF child HWND on this UI thread.
         unsafe {
             let _ = SetWindowPos(
                 HWND(child as *mut c_void),
-                None,
+                insert_after,
                 rect.x,
                 rect.y,
                 rect.width.max(1),
                 rect.height.max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                flags,
             );
         }
+        log::info!(
+            "gpui-cef (win): set_geometry child_hwnd=0x{:x} rect=({}, {}, {}x{}) hidden={}",
+            child,
+            rect.x,
+            rect.y,
+            rect.width.max(1),
+            rect.height.max(1),
+            hidden
+        );
     }
 
     fn apply_visibility(&self) {
@@ -197,15 +329,27 @@ impl Shared {
         if child == 0 {
             return;
         }
-        let cmd = if self.hidden.get() {
-            SW_HIDE
-        } else {
-            SW_SHOWNOACTIVATE
-        };
+        let hidden = self.hidden.get();
+        let cmd = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
         // SAFETY: `child` is the live CEF child HWND on this UI thread.
         unsafe {
             let _ = ShowWindow(HWND(child as *mut c_void), cmd);
+            if !hidden {
+                let _ = SetWindowPos(
+                    HWND(child as *mut c_void),
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+            }
         }
+        log::info!(
+            "gpui-cef (win): set_visibility child_hwnd=0x{:x} hidden={hidden}",
+            child
+        );
     }
 
     pub(crate) fn parent_hwnd(&self) -> isize {
@@ -253,6 +397,10 @@ impl Shared {
     }
 
     pub(crate) fn note_main_frame_load_start(&self, url: String) {
+        log::info!(
+            "gpui-cef (win): on_load_start child_hwnd=0x{:x} url={url:?}",
+            self.child_hwnd.get()
+        );
         *self.load_started_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
             self.set_url(url);
@@ -261,7 +409,11 @@ impl Shared {
         pump::schedule(0);
     }
 
-    pub(crate) fn note_main_frame_loaded(&self, url: String) {
+    pub(crate) fn note_main_frame_loaded(&self, url: String, status_code: i32) {
+        log::info!(
+            "gpui-cef (win): on_load_end child_hwnd=0x{:x} status={status_code} url={url:?}",
+            self.child_hwnd.get()
+        );
         *self.loaded_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
             self.set_url(url);
@@ -277,6 +429,11 @@ impl Shared {
     }
 
     pub(crate) fn note_document_available(&self) {
+        log::info!(
+            "gpui-cef (win): on_document_available_in_main_frame child_hwnd=0x{:x} url={:?}",
+            self.child_hwnd.get(),
+            self.url()
+        );
         self.document_available.set(true);
         self.dirty.set(true);
         pump::schedule(0);
@@ -293,6 +450,10 @@ impl Shared {
     }
 
     pub(crate) fn note_address_change(&self, url: String) {
+        log::info!(
+            "gpui-cef (win): on_address_change child_hwnd=0x{:x} url={url:?}",
+            self.child_hwnd.get()
+        );
         self.address_changes
             .set(self.address_changes.get().saturating_add(1));
         self.set_url(url);
@@ -308,6 +469,7 @@ impl Shared {
         if *slot != url {
             *slot = url;
             self.dirty.set(true);
+            pump::schedule(0);
         }
     }
 
@@ -318,8 +480,13 @@ impl Shared {
     pub(crate) fn set_title(&self, title: String) {
         let mut slot = self.title.borrow_mut();
         if *slot != title {
+            log::info!(
+                "gpui-cef (win): on_title_change child_hwnd=0x{:x} title={title:?}",
+                self.child_hwnd.get()
+            );
             *slot = title;
             self.dirty.set(true);
+            pump::schedule(0);
         }
     }
 
@@ -346,6 +513,10 @@ impl Shared {
         let changed = self.is_loading.replace(is_loading) != is_loading
             || self.can_go_back.replace(can_go_back) != can_go_back
             || self.can_go_forward.replace(can_go_forward) != can_go_forward;
+        log::info!(
+            "gpui-cef (win): on_loading_state_change child_hwnd=0x{:x} is_loading={is_loading} can_go_back={can_go_back} can_go_forward={can_go_forward}",
+            self.child_hwnd.get()
+        );
         if changed {
             self.dirty.set(true);
             pump::schedule(0);
@@ -562,11 +733,11 @@ wrap_load_handler! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _http_status_code: ::std::os::raw::c_int,
+            http_status_code: ::std::os::raw::c_int,
         ) {
             if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
                 let url = CefStringUtf16::from(&frame.url()).to_string();
-                self.shared.note_main_frame_loaded(url);
+                self.shared.note_main_frame_loaded(url, http_status_code);
             }
         }
 

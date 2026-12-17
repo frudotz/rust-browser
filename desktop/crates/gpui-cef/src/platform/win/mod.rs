@@ -30,7 +30,7 @@ use std::{
 };
 
 use cef::{
-    browser_host_create_browser_sync, execute_process, initialize, BrowserSettings, CefString,
+    browser_host_create_browser, execute_process, initialize, BrowserSettings, CefString,
     CefStringList, CefStringUtf16, ImplBrowser, ImplBrowserHost, ImplFrame, MainArgs, Rect,
     RuntimeStyle, Settings, WindowInfo, ZoomCommand,
 };
@@ -39,6 +39,16 @@ use gpui::{
     InspectorElementId, LayoutId, Pixels, Render, Style, Window,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{
+        BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
+    },
+    Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY},
+    UI::WindowsAndMessaging::{GetClientRect, PW_RENDERFULLCONTENT, WS_VISIBLE},
+};
 
 use self::handlers::{AppConfig, GpuiCefWinApp, GpuiCefWinClient, PhysicalRect, Shared};
 use crate::{Error, RuntimeOptions, WebviewOptions};
@@ -303,6 +313,7 @@ pub struct WindowsSmokeState {
     pub parent_hwnd: isize,
     pub child_hwnd: isize,
     pub bounds: Option<(i32, i32)>,
+    pub child_rect: Option<(i32, i32, i32, i32)>,
     pub current_url: String,
     pub load_started_url: Option<String>,
     pub loaded_url: Option<String>,
@@ -321,6 +332,144 @@ pub struct WindowsSmokeState {
     pub has_browser: bool,
     pub browser_is_loading: Option<bool>,
     pub main_frame_url: Option<String>,
+}
+
+/// Captured RGBA pixels of a Windows top-level window's client area, used only
+/// by the bounded Windows CI smoke check.
+pub struct WindowsWindowCapture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub method: &'static str,
+}
+
+/// Captures the client area of `hwnd` (including composited DirectComposition
+/// and child `HWND` content) into a top-down RGBA buffer using
+/// `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`, falling back to screen
+/// `BitBlt` if `PrintWindow` fails or returns an all-black buffer.
+pub fn capture_windows_client_rgba(hwnd: isize) -> Result<WindowsWindowCapture, String> {
+    if hwnd == 0 {
+        return Err("capture_windows_client_rgba called with null HWND".into());
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    // SAFETY: Win32 GDI/PrintWindow calls on a live HWND owned by this process;
+    // every allocated DC/bitmap handle is released before returning.
+    unsafe {
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect)
+            .map_err(|err| format!("GetClientRect failed: {err}"))?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return Err(format!("invalid client rect {width}x{height}"));
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err("GetDC(None) returned null".into());
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // Negative height requests a top-down DIB (row 0 = top).
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(
+            Some(mem_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        ) {
+            Ok(bmp) if !bits.is_null() => bmp,
+            Ok(bmp) => {
+                let _ = DeleteObject(HGDIOBJ::from(bmp));
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err("CreateDIBSection returned null pixel pointer".into());
+            }
+            Err(err) => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(format!("CreateDIBSection failed: {err}"));
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ::from(bitmap));
+        let byte_len = (width as usize) * (height as usize) * 4;
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+
+        let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
+        let printed = PrintWindow(hwnd, mem_dc, flags).as_bool();
+        let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
+        let has_nonzero_rgb = bgra
+            .chunks_exact(4)
+            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+
+        let method = if printed && has_nonzero_rgb {
+            "PrintWindow(PW_CLIENTONLY|PW_RENDERFULLCONTENT)"
+        } else {
+            let mut origin = POINT { x: 0, y: 0 };
+            let _ = ClientToScreen(hwnd, &mut origin);
+            if let Err(err) = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen_dc),
+                origin.x,
+                origin.y,
+                SRCCOPY | CAPTUREBLT,
+            ) {
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(HGDIOBJ::from(bitmap));
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(format!(
+                    "PrintWindow(printed={printed}, nonzero={has_nonzero_rgb}) and BitBlt both failed: {err}"
+                ));
+            }
+            "BitBlt(screen)"
+        };
+
+        let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
+        let mut rgba = Vec::with_capacity(byte_len);
+        for px in bgra.chunks_exact(4) {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ::from(bitmap));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        Ok(WindowsWindowCapture {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+            method,
+        })
+    }
 }
 
 impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
@@ -348,33 +497,50 @@ impl Webview {
         if parent_hwnd == 0 {
             log::error!("gpui-cef (win): could not obtain Win32 HWND from GPUI window");
         } else {
-            let scale = window.scale_factor();
             let viewport = window.viewport_size();
+            // `WindowInfo::set_as_child` interprets initial bounds as DIPs;
+            // `WebviewBoundsTracker::prepaint` subsequently applies exact
+            // physical-pixel client bounds via `SetWindowPos`.
             let initial_rect = Rect {
                 x: 0,
                 y: 0,
-                width: (f32::from(viewport.width) * scale).round().max(1.) as i32,
-                height: (f32::from(viewport.height) * scale).round().max(1.) as i32,
+                width: f32::from(viewport.width).round().max(1.) as i32,
+                height: f32::from(viewport.height).round().max(1.) as i32,
             };
 
             let parent_handle = cef::sys::HWND(parent_hwnd as *mut _);
             let mut window_info = WindowInfo::default().set_as_child(parent_handle, &initial_rect);
             window_info.runtime_style = RuntimeStyle::ALLOY;
+            if options.hidden {
+                window_info.style &= !WS_VISIBLE.0;
+            }
 
             let mut client = GpuiCefWinClient::build(shared.clone());
             let url = CefString::from(options.url.as_str());
             let browser_settings = BrowserSettings::default();
 
-            let browser = browser_host_create_browser_sync(
+            log::info!(
+                "gpui-cef (win): creating browser parent_hwnd=0x{:x} hidden={} initial_dip={}x{} url={:?}",
+                parent_hwnd,
+                options.hidden,
+                initial_rect.width,
+                initial_rect.height,
+                options.url
+            );
+            // Queue creation asynchronously so `CreateWindowExW` runs inside
+            // `pump::do_pump_tick()` outside GPUI's `Window`/`App` borrows.
+            if browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
                 Some(&url),
                 Some(&browser_settings),
                 None,
                 None,
-            );
-            if browser.is_none() {
-                log::error!("gpui-cef (win): cef_browser_host_create_browser_sync returned None");
+            ) == 0
+            {
+                log::error!("gpui-cef (win): cef_browser_host_create_browser returned 0");
+            } else {
+                pump::schedule(0);
             }
         }
 
@@ -390,11 +556,7 @@ impl Webview {
     }
 
     pub fn load_url(&self, url: &str) {
-        self.shared.set_url(url.to_string());
-        if let Some(frame) = self.shared.browser().and_then(|b| b.main_frame()) {
-            let url = CefString::from(url);
-            frame.load_url(Some(&url));
-        }
+        self.shared.request_load_url(url);
     }
 
     pub fn reload(&self) {
@@ -483,6 +645,10 @@ impl Webview {
             parent_hwnd: self.shared.parent_hwnd(),
             child_hwnd: self.shared.child_hwnd(),
             bounds: self.shared.bounds().map(|rect| (rect.width, rect.height)),
+            child_rect: self
+                .shared
+                .bounds()
+                .map(|rect| (rect.x, rect.y, rect.width, rect.height)),
             current_url: self.shared.url(),
             load_started_url: self.shared.load_started_url(),
             loaded_url: self.shared.loaded_url(),
@@ -738,16 +904,6 @@ impl Webview {
             host.add_word_to_dictionary(Some(&word));
         }
     }
-
-    fn sync_bounds(&self, bounds: Bounds<Pixels>, scale_factor: f32) {
-        let rect = PhysicalRect {
-            x: (f32::from(bounds.origin.x) * scale_factor).round() as i32,
-            y: (f32::from(bounds.origin.y) * scale_factor).round() as i32,
-            width: (f32::from(bounds.size.width) * scale_factor).round().max(1.) as i32,
-            height: (f32::from(bounds.size.height) * scale_factor).round().max(1.) as i32,
-        };
-        self.shared.set_bounds(rect);
-    }
 }
 
 impl Drop for Webview {
@@ -774,15 +930,16 @@ impl Render for Webview {
             .track_focus(&self.focus_handle)
             .size_full()
             .child(WebviewBoundsTracker {
-                webview: cx.entity(),
+                shared: self.shared.clone(),
             })
     }
 }
 
-/// Reports GPUI's laid-out bounds (converted to physical pixels) to the Win32
-/// child `HWND` via `SetWindowPos`.
+/// Reports GPUI's laid-out bounds (converted to physical pixels) to [`Shared`]
+/// so the Windows CEF pump applies `SetWindowPos` outside GPUI's `prepaint`
+/// borrows.
 struct WebviewBoundsTracker {
-    webview: gpui::Entity<Webview>,
+    shared: Rc<Shared>,
 }
 
 impl Element for WebviewBoundsTracker {
@@ -817,11 +974,19 @@ impl Element for WebviewBoundsTracker {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
+        if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
+            self.shared.reparent(parent_hwnd);
+        }
         let scale = window.scale_factor();
-        self.webview
-            .update(cx, |webview, _| webview.sync_bounds(bounds, scale));
+        let rect = PhysicalRect {
+            x: (f32::from(bounds.origin.x) * scale).round() as i32,
+            y: (f32::from(bounds.origin.y) * scale).round() as i32,
+            width: (f32::from(bounds.size.width) * scale).round().max(1.) as i32,
+            height: (f32::from(bounds.size.height) * scale).round().max(1.) as i32,
+        };
+        self.shared.set_bounds(rect);
     }
 
     fn paint(

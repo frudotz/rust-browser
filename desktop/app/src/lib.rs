@@ -382,7 +382,14 @@ fn launch(cef: &Runtime, arrivals: &Arrivals, cx: &mut App) {
     // Dev tool: ORBIT_DEV_BACKGROUND=1 opens behind whatever is in
     // front, for test runs while someone is using the Mac.
     let in_front = crate::dev::var("ORBIT_DEV_BACKGROUND").is_err();
-    if windows_smoke_enabled() || !in_front || another_copy_is_running() {
+    // `open_ahead` is a macOS-only glass cover (`window_chrome::set_ground` +
+    // `CATransaction::flush`). On Windows start CEF first so normal launch
+    // follows the exact same window-open path as smoke mode.
+    if cfg!(target_os = "windows")
+        || windows_smoke_enabled()
+        || !in_front
+        || another_copy_is_running()
+    {
         finish_launch(cef, None, arrivals, in_front, cx);
         return;
     }
@@ -635,11 +642,15 @@ fn windows_smoke_cef_log_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Bounded CI smoke mode for Windows: opens one GPUI window with one tab on an
-/// inline `data:text/html` page, verifies GPUI painted a frame, CEF created a
-/// non-empty child `HWND` and finished loading the page, and JS ran inside the
-/// sandboxed renderer with the expected title and a non-zero viewport; logs
-/// `WINDOWS_SMOKE_OK` and quits cleanly.
+/// Bounded CI smoke mode for Windows: opens one GPUI window with one tab on
+/// `ORBIT_DEV_WINDOWS_SMOKE_URL` (local HTTP server in CI, or an inline
+/// `data:text/html` magenta beacon fallback), verifies GPUI painted a frame,
+/// CEF created a non-empty child `HWND` and finished loading the page, JS ran
+/// inside the sandboxed renderer with the expected title and a non-zero
+/// viewport, and captures the top-level window via `PrintWindow`/`BitBlt` to
+/// assert the solid magenta (`#ff00ff`) beacon pixels actually appear inside
+/// the child `HWND` region and writes the PNG artifact; logs `WINDOWS_SMOKE_OK`
+/// and quits cleanly.
 #[cfg(target_os = "windows")]
 mod windows_smoke {
     use std::{
@@ -660,9 +671,10 @@ mod windows_smoke {
     const DEFAULT_TIMEOUT_SECS: u64 = 30;
     const SMOKE_PREFIX: &str = "windows-smoke:";
     const SMOKE_TITLE: &str = "orbit-win-smoke";
-    const SMOKE_URL: &str =
-        "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><body>ok</body>";
+    const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body></body>";
     const CEF_LOG_TAIL_LINES: usize = 120;
+    const BEACON_INSET_PX: i32 = 8;
+    const MIN_BEACON_PIXELS: usize = 1000;
 
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
@@ -689,6 +701,19 @@ mod windows_smoke {
             .or_else(|| crate::brand::logs_dir().map(|dir| dir.join("cef-smoke.log")))
     }
 
+    fn smoke_url() -> String {
+        crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| FALLBACK_SMOKE_URL.to_string())
+    }
+
+    fn screenshot_path() -> Option<PathBuf> {
+        crate::dev::var_os("ORBIT_DEV_WINDOWS_SMOKE_SCREENSHOT")
+            .map(PathBuf::from)
+            .or_else(|| crate::brand::logs_dir().map(|dir| dir.join("windows-smoke.png")))
+    }
+
     fn timeout() -> Duration {
         let secs = crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS")
             .ok()
@@ -696,6 +721,87 @@ mod windows_smoke {
             .filter(|&s| s > 0 && s <= 300)
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
         Duration::from_secs(secs)
+    }
+
+    fn url_matches_target(loaded_url: &str, target_url: &str) -> bool {
+        if target_url.starts_with("data:") {
+            loaded_url.starts_with("data:text/html")
+        } else {
+            let expected = target_url.trim_end_matches('/');
+            loaded_url.trim_end_matches('/') == expected || loaded_url.starts_with(target_url)
+        }
+    }
+
+    /// Counts solid magenta (`#ff00ff`) beacon pixels inside `child_rect` in a
+    /// top-down RGBA capture of the top-level window client area.
+    fn count_beacon_pixels(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        child_rect: (i32, i32, i32, i32),
+    ) -> (usize, usize) {
+        let (rx, ry, rw, rh) = child_rect;
+        if rw <= 0 || rh <= 0 || width == 0 || height == 0 {
+            return (0, 0);
+        }
+        let inset_x = if rw > BEACON_INSET_PX * 4 {
+            BEACON_INSET_PX
+        } else {
+            0
+        };
+        let inset_y = if rh > BEACON_INSET_PX * 4 {
+            BEACON_INSET_PX
+        } else {
+            0
+        };
+        let x0 = (rx + inset_x).clamp(0, width as i32) as usize;
+        let y0 = (ry + inset_y).clamp(0, height as i32) as usize;
+        let x1 = (rx + rw - inset_x).clamp(0, width as i32) as usize;
+        let y1 = (ry + rh - inset_y).clamp(0, height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return (0, 0);
+        }
+        let stride = width as usize;
+        let mut matched = 0usize;
+        let mut total = 0usize;
+        for y in y0..y1 {
+            let row = y * stride;
+            for x in x0..x1 {
+                let idx = (row + x) * 4;
+                if idx + 3 >= rgba.len() {
+                    continue;
+                }
+                let r = rgba[idx];
+                let g = rgba[idx + 1];
+                let b = rgba[idx + 2];
+                total += 1;
+                if r >= 220 && g <= 35 && b >= 220 {
+                    matched += 1;
+                }
+            }
+        }
+        (matched, total)
+    }
+
+    fn save_capture_png(capture: &gpui_cef::WindowsWindowCapture) -> Result<PathBuf, String> {
+        let Some(path) = screenshot_path() else {
+            return Err("no screenshot path configured".into());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create_dir_all({}) failed: {err}", parent.display()))?;
+        }
+        let image = image::RgbaImage::from_raw(capture.width, capture.height, capture.rgba.clone())
+            .ok_or_else(|| {
+                format!(
+                    "RGBA buffer size mismatch for {}x{} capture",
+                    capture.width, capture.height
+                )
+            })?;
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .map_err(|err| format!("saving PNG {} failed: {err}", path.display()))?;
+        Ok(path)
     }
 
     fn parse_js_viewport(payload: &str) -> Option<(u32, u32)> {
@@ -790,18 +896,20 @@ mod windows_smoke {
         state: &gpui_cef::WindowsSmokeState,
         frame_ok: bool,
         viewport: Option<(u32, u32)>,
+        capture_note: &str,
     ) {
         let line = format!(
             "{reason} gpui_frame={frame_ok} parent_hwnd=0x{:x} child_hwnd=0x{:x} bounds={:?} \
-             loaded_url={:?} load_started_url={:?} main_frame_url={:?} current_url={:?} \
+             child_rect={:?} loaded_url={:?} load_started_url={:?} main_frame_url={:?} current_url={:?} \
              is_loading={} browser_is_loading={:?} document_available={} \
              loading_state_changes={} address_changes={} console_messages={} \
              last_load_error={:?} render_process_terminated={:?} \
              pump_hwnd=0x{:x} pump_ticks={} schedule_calls={} open_browsers={} \
-             has_browser={} subprocess={:?} viewport={:?}",
+             has_browser={} subprocess={:?} viewport={:?} capture=({capture_note})",
             state.parent_hwnd,
             state.child_hwnd,
             state.bounds,
+            state.child_rect,
             state.loaded_url,
             state.load_started_url,
             state.main_frame_url,
@@ -831,8 +939,10 @@ mod windows_smoke {
 
     pub fn start(cx: &mut App) {
         EXIT_CODE.store(2, Ordering::Release);
+        let target_url = smoke_url();
+        log::info!("windows_smoke: starting target_url={target_url:?}");
         let Some(window_handle) =
-            crate::open_window(WindowStart::urls(vec![SMOKE_URL.into()]), cx)
+            crate::open_window(WindowStart::urls(vec![target_url.clone()]), cx)
         else {
             log::error!("WINDOWS_SMOKE_FAIL could not open GPUI window");
             eprintln!("WINDOWS_SMOKE_FAIL could not open GPUI window");
@@ -885,6 +995,8 @@ mod windows_smoke {
         let script = probe_script();
         cx.spawn(async move |cx| {
             let mut last_probe: Option<Instant> = None;
+            let mut last_capture_try: Option<Instant> = None;
+            let mut last_capture_note = String::from("not-attempted");
             let mut render_died_at: Option<Instant> = None;
             loop {
                 cx.background_executor()
@@ -900,34 +1012,92 @@ mod windows_smoke {
                     let loaded_ok = state
                         .loaded_url
                         .as_deref()
-                        .is_some_and(|url| url.starts_with("data:text/html"))
+                        .is_some_and(|url| url_matches_target(url, &target_url))
                         && !state.is_loading;
                     let hwnd_ok = state.parent_hwnd != 0 && state.child_hwnd != 0;
 
                     if frame_ok && hwnd_ok && bounds_ok && loaded_ok {
                         let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
                         if let Some((vw, vh)) = viewport {
-                            let (bw, bh) = state.bounds.unwrap_or((0, 0));
-                            let line = format!(
-                                "WINDOWS_SMOKE_OK title={SMOKE_TITLE} viewport={vw}x{vh} \
-                                 bounds={bw}x{bh} parent_hwnd=0x{:x} child_hwnd=0x{:x} \
-                                 pump_ticks={} subprocess={:?}",
-                                state.parent_hwnd,
-                                state.child_hwnd,
-                                state.pump_ticks,
-                                state.browser_subprocess_path
-                            );
-                            log::info!("{line}");
-                            println!("{line}");
-                            eprintln!("{line}");
-                            let _ = std::io::stdout().flush();
-                            let _ = std::io::stderr().flush();
-                            EXIT_CODE.store(0, Ordering::Release);
-                            finished.store(true, Ordering::Release);
-                            cx.quit();
-                            return true;
-                        }
-                        if last_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                            if last_capture_try
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
+                            {
+                                last_capture_try = Some(Instant::now());
+                                match gpui_cef::capture_windows_client_rgba(state.parent_hwnd) {
+                                    Ok(capture) => {
+                                        let child_rect = state.child_rect.unwrap_or((
+                                            0,
+                                            0,
+                                            capture.width as i32,
+                                            capture.height as i32,
+                                        ));
+                                        let (matched, total) = count_beacon_pixels(
+                                            &capture.rgba,
+                                            capture.width,
+                                            capture.height,
+                                            child_rect,
+                                        );
+                                        let pct = if total > 0 {
+                                            (matched as f64 * 100.0) / (total as f64)
+                                        } else {
+                                            0.0
+                                        };
+                                        last_capture_note = format!(
+                                            "method={} size={}x{} child_rect={:?} beacon={}/{} ({:.1}%)",
+                                            capture.method,
+                                            capture.width,
+                                            capture.height,
+                                            child_rect,
+                                            matched,
+                                            total,
+                                            pct
+                                        );
+                                        if matched >= MIN_BEACON_PIXELS && matched * 4 >= total {
+                                            let saved = save_capture_png(&capture);
+                                            let (marker, code, saved_str) = match &saved {
+                                                Ok(path) => (
+                                                    "WINDOWS_SMOKE_OK",
+                                                    0,
+                                                    path.display().to_string(),
+                                                ),
+                                                Err(err) => (
+                                                    "WINDOWS_SMOKE_FAIL",
+                                                    2,
+                                                    format!("save-error:{err}"),
+                                                ),
+                                            };
+                                            let (bw, bh) = state.bounds.unwrap_or((0, 0));
+                                            let line = format!(
+                                                "{marker} title={SMOKE_TITLE} url={target_url} \
+                                                 viewport={vw}x{vh} bounds={bw}x{bh} child_rect={child_rect:?} \
+                                                 parent_hwnd=0x{:x} child_hwnd=0x{:x} pump_ticks={} \
+                                                 subprocess={:?} capture_method={} beacon_pixels={matched}/{total} ({pct:.1}%) \
+                                                 screenshot={saved_str:?}",
+                                                state.parent_hwnd,
+                                                state.child_hwnd,
+                                                state.pump_ticks,
+                                                state.browser_subprocess_path,
+                                                capture.method,
+                                            );
+                                            log::info!("{line}");
+                                            println!("{line}");
+                                            eprintln!("{line}");
+                                            let _ = std::io::stdout().flush();
+                                            let _ = std::io::stderr().flush();
+                                            EXIT_CODE.store(code, Ordering::Release);
+                                            finished.store(true, Ordering::Release);
+                                            cx.quit();
+                                            return true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        last_capture_note = format!("capture-error:{err}");
+                                    }
+                                }
+                            }
+                        } else if last_probe
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+                        {
                             webview.read(cx).eval(&script);
                             last_probe = Some(Instant::now());
                         }
@@ -936,12 +1106,20 @@ mod windows_smoke {
                     if state.render_process_terminated.is_some() {
                         let died = *render_died_at.get_or_insert_with(Instant::now);
                         if died.elapsed() >= Duration::from_secs(1) {
+                            if state.parent_hwnd != 0 {
+                                if let Ok(capture) =
+                                    gpui_cef::capture_windows_client_rgba(state.parent_hwnd)
+                                {
+                                    let _ = save_capture_png(&capture);
+                                }
+                            }
                             let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
                             dump_timeout_diagnostics(
                                 "WINDOWS_SMOKE_RENDERER_TERMINATED",
                                 &state,
                                 frame_ok,
                                 viewport,
+                                &last_capture_note,
                             );
                             EXIT_CODE.store(2, Ordering::Release);
                             finished.store(true, Ordering::Release);
@@ -951,12 +1129,42 @@ mod windows_smoke {
                     }
 
                     if Instant::now() >= deadline {
+                        if state.parent_hwnd != 0 {
+                            if let Ok(capture) =
+                                gpui_cef::capture_windows_client_rgba(state.parent_hwnd)
+                            {
+                                let saved = save_capture_png(&capture);
+                                let child_rect = state.child_rect.unwrap_or((
+                                    0,
+                                    0,
+                                    capture.width as i32,
+                                    capture.height as i32,
+                                ));
+                                let (matched, total) = count_beacon_pixels(
+                                    &capture.rgba,
+                                    capture.width,
+                                    capture.height,
+                                    child_rect,
+                                );
+                                last_capture_note = format!(
+                                    "method={} size={}x{} child_rect={:?} beacon={}/{} saved={:?}",
+                                    capture.method,
+                                    capture.width,
+                                    capture.height,
+                                    child_rect,
+                                    matched,
+                                    total,
+                                    saved.as_ref().map(|p| p.display().to_string())
+                                );
+                            }
+                        }
                         let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
                         dump_timeout_diagnostics(
                             "WINDOWS_SMOKE_TIMEOUT",
                             &state,
                             frame_ok,
                             viewport,
+                            &last_capture_note,
                         );
                         EXIT_CODE.store(2, Ordering::Release);
                         finished.store(true, Ordering::Release);

@@ -20,8 +20,15 @@ pub use imp::devtools_pipe as devtools;
 pub use imp::profile_ready;
 #[cfg(target_os = "windows")]
 pub use imp::{
-    execute_windows_subprocess, set_bootstrap_context as set_windows_bootstrap, WindowsSmokeState,
+    capture_windows_client_rgba, execute_windows_subprocess,
+    set_bootstrap_context as set_windows_bootstrap, WindowsSmokeState, WindowsWindowCapture,
 };
+
+/// Whether Chromium extension listing and DevTools-pipe controls are wired on
+/// this platform.
+pub fn supports_extensions() -> bool {
+    cfg!(target_os = "macos")
+}
 
 /// Whether sign-ins can be saved: the CEF in use is one built with the patches
 /// in `patches/cef`, and [`Webview::password_prompt`] can have something to

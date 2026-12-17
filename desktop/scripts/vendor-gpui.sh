@@ -17,6 +17,11 @@
 # borderless panel, where gpui gives it a hidden title bar. macOS keeps a
 # titled window out from under the menu bar, so the panels laid over the
 # browser window (the command bar) came out too low over a fullscreen one.
+#
+# patches/gpui-windows-child-hwnd.patch composites gpui_windows's
+# DirectComposition target behind child HWNDs (CreateTargetForHwnd(..., false))
+# and sets WS_CLIPCHILDREN so embedded Windows CEF child HWNDs stay visible
+# above gpui's swap chain.
 set -euo pipefail
 
 ZED_REV=ef075910c99ce2c8fd07da4174e7c3bb71513f35
@@ -34,4 +39,5 @@ git -C "$DEST" checkout --quiet "$ZED_REV"
 git -C "$DEST" apply "$ROOT/patches/gpui-bgra-surfaces.patch"
 git -C "$DEST" apply "$ROOT/patches/gpui-ztracing-stub.patch"
 git -C "$DEST" apply "$ROOT/patches/gpui-bare-popups.patch"
+git -C "$DEST" apply "$ROOT/patches/gpui-windows-child-hwnd.patch"
 echo "vendor/zed ready at $ZED_REV with the gpui patches applied"

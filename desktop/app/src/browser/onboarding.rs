@@ -52,7 +52,9 @@ const BROWSER_WINDOW: (f64, f64) = (1280., 860.);
 /// Whether the next window to open will be a first run, so that it can be
 /// made the size of one.
 pub fn is_next() -> bool {
-    !settings::current().onboarded && !CLAIMED.load(Ordering::Relaxed)
+    gpui_cef::supports_extensions()
+        && !settings::current().onboarded
+        && !CLAIMED.load(Ordering::Relaxed)
 }
 
 impl BrowserWindow {
@@ -60,7 +62,10 @@ impl BrowserWindow {
     /// one tab is empty: the welcome page comes when there is somewhere to
     /// load it from (`on_core_ready` in pages.rs).
     pub(super) fn begin_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if settings::current().onboarded || CLAIMED.swap(true, Ordering::SeqCst) {
+        if !gpui_cef::supports_extensions()
+            || settings::current().onboarded
+            || CLAIMED.swap(true, Ordering::SeqCst)
+        {
             return false;
         }
         self.onboarding = true;

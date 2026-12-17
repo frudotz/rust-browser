@@ -329,12 +329,32 @@ fn do_pump_tick() {
 
     PUMP_TICKS.fetch_add(1, Ordering::Relaxed);
     crate::guard("Windows CEF message loop tick", || {
+        flush_native_views();
         cef::do_message_loop_work();
+        flush_native_views();
         drain_runtime_events();
         drain_webview_updates();
     });
 
     IN_WORK.set(false);
+}
+
+fn flush_native_views() {
+    let views: Vec<Rc<Shared>> = PUMP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|pump| {
+                pump.views
+                    .borrow()
+                    .iter()
+                    .map(|view| view.shared.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for shared in views {
+        shared.flush_native();
+    }
 }
 
 fn drain_runtime_events() {

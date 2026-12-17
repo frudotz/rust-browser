@@ -60,11 +60,14 @@ pub use page::{
 };
 pub use panics::guard;
 pub use platform::{
-    engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore, Runtime,
-    Webview,
+    engine_version, floats_videos, init, profile_ready, saves_passwords, supports_extensions,
+    EphemeralStore, Runtime, Webview,
 };
 #[cfg(target_os = "windows")]
-pub use platform::{execute_windows_subprocess, set_windows_bootstrap, WindowsSmokeState};
+pub use platform::{
+    capture_windows_client_rgba, execute_windows_subprocess, set_windows_bootstrap,
+    WindowsSmokeState, WindowsWindowCapture,
+};
 
 /// Controls Chromium's extension system. Needs
 /// [`RuntimeOptions::extensions_enabled`]. Every function here blocks until

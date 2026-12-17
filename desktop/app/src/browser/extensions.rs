@@ -693,6 +693,10 @@ impl Hub {
     /// Chromium loaded the installed extensions at launch; this finds out
     /// their ids and opens their host pages.
     fn load_installed(&mut self, cx: &mut Context<Self>) {
+        if !gpui_cef::supports_extensions() {
+            log::info!("extensions are not wired on this platform; skipping extension discovery");
+            return;
+        }
         cx.spawn(async move |this, cx| {
             // Chromium can be slow to answer right after it starts, most of
             // all when no page is loading: after a crash the tabs come back

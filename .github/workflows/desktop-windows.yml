@@ -87,6 +87,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $webroot | Out-Null
           $typedReport = Join-Path $env:RUNNER_TEMP "orbit-smoke-typed.json"
           if (Test-Path $typedReport) { Remove-Item -Force $typedReport }
+          $pointerReport = Join-Path $env:RUNNER_TEMP "orbit-smoke-pointer.json"
+          if (Test-Path $pointerReport) { Remove-Item -Force $pointerReport }
 
           $html = @(
             '<!doctype html>'
@@ -97,15 +99,18 @@ jobs:
             '<style>'
             '  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ff00ff; overflow: hidden; }'
             '  #beacon { width: 100%; height: 100%; background: #ff00ff; }'
-            '  #smoke-input { position: fixed; top: 4px; left: 4px; width: 120px; height: 22px; background: #ff00ff; color: #000; border: 0; outline: 0; }'
+            '  #smoke-canvas { position: fixed; inset: 0; width: 100%; height: 100%; background: #ff00ff; z-index: 1; }'
+            '  #smoke-input { position: fixed; top: 4px; left: 4px; width: 120px; height: 22px; background: #ff00ff; color: #000; border: 0; outline: 0; z-index: 2; }'
             '</style>'
             '</head>'
             '<body>'
             '<div id="beacon"></div>'
+            '<canvas id="smoke-canvas" width="640" height="480"></canvas>'
             '<input id="smoke-input" type="text" autofocus autocomplete="off" spellcheck="false" />'
             '<script>'
             '(function () {'
             '  var box = document.getElementById("smoke-input");'
+            '  var canvas = document.getElementById("smoke-canvas");'
             '  var sawArrowLeft = false;'
             '  var reported = false;'
             '  function focusBox() { try { box.focus(); } catch (e) {} }'
@@ -129,6 +134,73 @@ jobs:
             '      console.debug("gpui-cef:message:windows-smoke-typed:" + box.value + ":" + sawArrowLeft + ":err-" + err);'
             '    });'
             '  });'
+            '  var clickCount = 0;'
+            '  var mouseDownCount = 0;'
+            '  var mouseMoveCount = 0;'
+            '  var pointerLockRequested = false;'
+            '  var pointerLockElement = null;'
+            '  var pointerLockError = null;'
+            '  var pointerReported = false;'
+            '  function reportPointer() {'
+            '    if (pointerReported) { return; }'
+            '    pointerReported = true;'
+            '    var elem = pointerLockElement || (document.pointerLockElement ? (document.pointerLockElement.id || document.pointerLockElement.tagName) : null);'
+            '    var payload = JSON.stringify({'
+            '      clickCount: clickCount,'
+            '      mouseDownCount: mouseDownCount,'
+            '      mouseMoveCount: mouseMoveCount,'
+            '      pointerLockRequested: pointerLockRequested,'
+            '      pointerLockElement: elem,'
+            '      pointerLockError: pointerLockError'
+            '    });'
+            '    var safeErr = encodeURIComponent(pointerLockError || "none");'
+            '    fetch("/pointer", {'
+            '      method: "POST",'
+            '      headers: { "Content-Type": "application/json" },'
+            '      body: payload'
+            '    }).then(function (resp) {'
+            '      console.debug("gpui-cef:message:windows-smoke-pointer:" + clickCount + ":" + mouseMoveCount + ":" + (elem || "none") + ":" + safeErr + ":" + resp.status);'
+            '    }).catch(function (err) {'
+            '      console.debug("gpui-cef:message:windows-smoke-pointer:" + clickCount + ":" + mouseMoveCount + ":" + (elem || "none") + ":" + safeErr + ":err-" + err);'
+            '    });'
+            '  }'
+            '  document.addEventListener("pointerlockchange", function () {'
+            '    if (document.pointerLockElement) {'
+            '      pointerLockElement = document.pointerLockElement.id || document.pointerLockElement.tagName;'
+            '      try { document.exitPointerLock(); } catch (e) {}'
+            '      reportPointer();'
+            '    }'
+            '  });'
+            '  document.addEventListener("pointerlockerror", function () {'
+            '    if (!pointerLockError) { pointerLockError = "pointerlockerror"; }'
+            '    reportPointer();'
+            '  });'
+            '  canvas.addEventListener("mousemove", function () { mouseMoveCount += 1; });'
+            '  canvas.addEventListener("mousedown", function () { mouseDownCount += 1; });'
+            '  canvas.addEventListener("click", function () {'
+            '    clickCount += 1;'
+            '    if (pointerLockRequested) { return; }'
+            '    pointerLockRequested = true;'
+            '    setTimeout(reportPointer, 1500);'
+            '    try {'
+            '      var maybePromise = canvas.requestPointerLock();'
+            '      if (maybePromise && typeof maybePromise.then === "function") {'
+            '        maybePromise.then(function () {'
+            '          if (document.pointerLockElement) {'
+            '            pointerLockElement = document.pointerLockElement.id || document.pointerLockElement.tagName;'
+            '            try { document.exitPointerLock(); } catch (e) {}'
+            '          }'
+            '          reportPointer();'
+            '        }).catch(function (err) {'
+            '          pointerLockError = String(err);'
+            '          reportPointer();'
+            '        });'
+            '      }'
+            '    } catch (err) {'
+            '      pointerLockError = String(err);'
+            '      reportPointer();'
+            '    }'
+            '  });'
             '})();'
             '</script>'
             '</body>'
@@ -145,15 +217,20 @@ jobs:
             'port = int(sys.argv[1])'
             'webroot = sys.argv[2]'
             'report_path = pathlib.Path(sys.argv[3])'
+            'pointer_report_path = pathlib.Path(sys.argv[4])'
             ''
             'class SmokeHandler(http.server.SimpleHTTPRequestHandler):'
             '    def do_POST(self):'
-            '        if self.path != "/typed":'
+            '        if self.path == "/typed":'
+            '            dest = report_path'
+            '        elif self.path == "/pointer":'
+            '            dest = pointer_report_path'
+            '        else:'
             '            self.send_error(404)'
             '            return'
             '        length = int(self.headers.get("Content-Length", "0"))'
             '        body = self.rfile.read(length)'
-            '        report_path.write_bytes(body)'
+            '        dest.write_bytes(body)'
             '        self.send_response(200)'
             '        self.send_header("Content-Type", "application/json")'
             '        self.send_header("Content-Length", "2")'
@@ -174,7 +251,7 @@ jobs:
           $httpOut = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stdout.log"
           $httpErr = Join-Path $env:RUNNER_TEMP "orbit-smoke-http-stderr.log"
           $httpProc = Start-Process -FilePath "python" `
-            -ArgumentList @($serverScript, "$port", $webroot, $typedReport) `
+            -ArgumentList @($serverScript, "$port", $webroot, $typedReport, $pointerReport) `
             -RedirectStandardOutput $httpOut -RedirectStandardError $httpErr -PassThru
           try {
             $smokeUrl = "http://127.0.0.1:$port/index.html"
@@ -261,6 +338,16 @@ jobs:
             Write-Host "=== typed report: $($typedJson | ConvertTo-Json -Compress) ==="
             if ($typedJson.value -ne "orbit" -or $typedJson.arrowLeft -ne $true) {
               Write-Error "Unexpected typed-input report: value=$($typedJson.value) arrowLeft=$($typedJson.arrowLeft)"
+              exit 1
+            }
+            if (-not (Test-Path $pointerReport)) {
+              Write-Error "Missing pointer HTTP callback report at $pointerReport"
+              exit 1
+            }
+            $pointerJson = Get-Content -Raw -LiteralPath $pointerReport | ConvertFrom-Json
+            Write-Host "=== pointer report: $($pointerJson | ConvertTo-Json -Compress) ==="
+            if ($pointerJson.clickCount -lt 1 -or $pointerJson.mouseMoveCount -lt 1) {
+              Write-Error "Unexpected pointer report: clickCount=$($pointerJson.clickCount) mouseMoveCount=$($pointerJson.mouseMoveCount) pointerLockElement=$($pointerJson.pointerLockElement) pointerLockError=$($pointerJson.pointerLockError)"
               exit 1
             }
             if (-not (Test-Path $screenshot) -or (Get-Item $screenshot).Length -le 0) {

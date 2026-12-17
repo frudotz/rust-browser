@@ -25,8 +25,8 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, KillTimer, PostMessageW,
-            RegisterClassW, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_TIMER, WNDCLASSW,
-            HWND_MESSAGE,
+            RegisterClassW, SetParent, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+            WM_TIMER, WNDCLASSW, HWND_MESSAGE,
         },
     },
 };
@@ -136,6 +136,38 @@ pub(crate) fn destroy_hwnd(child_hwnd: isize, parent_hwnd: isize) {
     }
     PENDING_DESTROYS.with(|slot| slot.borrow_mut().push((child_hwnd, parent_hwnd)));
     schedule(0);
+}
+
+/// Reparents a closing CEF child `HWND` to the hidden `HWND_MESSAGE` pump
+/// window (which swallows `WM_CLOSE`) so `CefBrowserPlatformDelegateNativeWin::CloseHostWindow`
+/// (`PostMessage(GetAncestor(child, GA_ROOT), WM_CLOSE, 0, 0)`) can never close
+/// GPUI's top-level window when a `RuntimeStyle::CHROME` tab closes.
+pub(crate) fn park_closing_hwnd(child_hwnd: isize) {
+    if child_hwnd == 0 {
+        return;
+    }
+    let child = HWND(child_hwnd as *mut c_void);
+    let sink_raw = PUMP_HWND.load(Ordering::Acquire);
+    // SAFETY: UI-thread Win32 reparenting of a closing child HWND owned by this
+    // process onto our hidden message-only sink window.
+    unsafe {
+        if !IsWindow(Some(child)).as_bool() {
+            return;
+        }
+        let sink = if sink_raw != 0 {
+            let candidate = HWND(sink_raw as *mut c_void);
+            if IsWindow(Some(candidate)).as_bool() {
+                candidate
+            } else {
+                HWND_MESSAGE
+            }
+        } else {
+            HWND_MESSAGE
+        };
+        if SetParent(child, Some(sink)).is_err() && sink != HWND_MESSAGE {
+            let _ = SetParent(child, Some(HWND_MESSAGE));
+        }
+    }
 }
 
 fn flush_disposals() {
@@ -512,6 +544,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

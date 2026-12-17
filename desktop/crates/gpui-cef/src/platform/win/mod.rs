@@ -1,12 +1,18 @@
-//! Windows CEF backend (WP-0 spike): child `HWND` embedding with
-//! `RuntimeStyle::ALLOY` and CEF's Windows sandbox bootstrap kept intact.
+//! Windows CEF backend: child `HWND` embedding with `RuntimeStyle::CHROME`
+//! chromeless child windows (`chrome_child_window`) and CEF's Windows sandbox
+//! bootstrap kept intact.
 //!
 //! # Architecture
 //!
 //! - Uses Strategy A from `docs/research/desktop-windows-linux-port.md`:
 //!   extracts the GPUI window's native `HWND` via `raw_window_handle`, parents
-//!   a CEF `RuntimeStyle::ALLOY` child `HWND` (`WindowInfo::set_as_child`), and
-//!   tracks GPUI layout bounds in physical pixels via `SetWindowPos`.
+//!   a CEF `RuntimeStyle::CHROME` chromeless child `HWND` (`WindowInfo::set_as_child`),
+//!   and tracks GPUI layout bounds in physical pixels via `SetWindowPos`.
+//!   `RuntimeStyle::CHROME` wires `BrowserWebContentsDelegate::RequestPointerLock`
+//!   so Chromium's native `PointerLockController` + Win32 mouse lock work
+//!   without a `CefPermissionHandler` (`AlloyBrowserHostImpl` does not override
+//!   `WebContentsDelegate::RequestPointerLock` and rejects every lock request
+//!   with `kUnknownError`).
 //! - Drives CEF with `external_message_pump = 1` via a hidden `HWND_MESSAGE`
 //!   timer window ([`pump`]) so CEF continues pumping during Windows modal
 //!   resize loops without fighting GPUI's Win32 message loop.
@@ -37,7 +43,7 @@ use std::{
 use cef::{
     browser_host_create_browser, execute_process, initialize, BrowserSettings, CefString,
     CefStringList, CefStringUtf16, ImplBrowser, ImplBrowserHost, ImplFrame, MainArgs, Rect,
-    RuntimeStyle, Settings, WindowInfo, ZoomCommand,
+    RuntimeStyle, Settings, State, WindowInfo, ZoomCommand,
 };
 use gpui::{
     div, prelude::*, App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId,
@@ -48,15 +54,16 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
+        GetDC, MapWindowPoints, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CAPTUREBLT, DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
     },
     Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY},
     UI::{
         Input::KeyboardAndMouse::{GetFocus, MapVirtualKeyW, MAPVK_VK_TO_VSC},
         WindowsAndMessaging::{
-            GetClientRect, GetWindow, PostMessageW, GW_CHILD, PW_RENDERFULLCONTENT, WM_KEYDOWN,
-            WM_KEYUP, WS_VISIBLE,
+            ChildWindowFromPointEx, GetClientRect, GetWindow, PostMessageW, CWP_SKIPDISABLED,
+            CWP_SKIPINVISIBLE, GW_CHILD, PW_RENDERFULLCONTENT, WM_KEYDOWN, WM_KEYUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_VISIBLE,
         },
     },
 };
@@ -560,6 +567,64 @@ pub fn post_windows_key_to_webview(
     }
 }
 
+fn make_mouse_lparam(x: i32, y: i32) -> LPARAM {
+    let lx = (x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16) as usize;
+    let ly = (y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16) as usize;
+    LPARAM((lx | (ly << 16)) as isize)
+}
+
+/// Posts synthetic Win32 `WM_MOUSEMOVE` + `WM_LBUTTONDOWN` + `WM_LBUTTONUP` +
+/// `WM_MOUSEMOVE` messages at physical client coordinates `(x, y)` inside
+/// `child_hwnd` (descending to the deepest visible enabled child such as
+/// `Chrome_RenderWidgetHostHWND`) so they traverse GPUI's real Win32 message
+/// loop end-to-end.
+pub fn post_windows_mouse_click_to_webview(
+    child_hwnd: isize,
+    x: i32,
+    y: i32,
+) -> Result<isize, String> {
+    const MK_LBUTTON_FLAG: usize = 0x0001;
+    if child_hwnd == 0 {
+        return Err("post_windows_mouse_click_to_webview called with null child HWND".into());
+    }
+    // SAFETY: UI-thread Win32 child hit-testing, coordinate mapping, and
+    // `PostMessageW` targeting handles owned by this process's CEF child tree.
+    unsafe {
+        let mut target = HWND(child_hwnd as *mut c_void);
+        let mut pt = POINT { x, y };
+        for _ in 0..16 {
+            let next =
+                ChildWindowFromPointEx(target, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            if next.0.is_null() || next == target {
+                break;
+            }
+            let mut mapped = [pt];
+            let _ = MapWindowPoints(Some(target), Some(next), &mut mapped);
+            pt = mapped[0];
+            target = next;
+        }
+        let move_before = make_mouse_lparam(pt.x.saturating_sub(16).max(0), pt.y);
+        let click_pos = make_mouse_lparam(pt.x, pt.y);
+        let move_after = make_mouse_lparam(pt.x.saturating_add(16), pt.y);
+        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), move_before)
+            .map_err(|err| format!("PostMessageW(WM_MOUSEMOVE pre) failed: {err}"))?;
+        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), click_pos)
+            .map_err(|err| format!("PostMessageW(WM_MOUSEMOVE center) failed: {err}"))?;
+        PostMessageW(
+            Some(target),
+            WM_LBUTTONDOWN,
+            WPARAM(MK_LBUTTON_FLAG),
+            click_pos,
+        )
+        .map_err(|err| format!("PostMessageW(WM_LBUTTONDOWN) failed: {err}"))?;
+        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), click_pos)
+            .map_err(|err| format!("PostMessageW(WM_LBUTTONUP) failed: {err}"))?;
+        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), move_after)
+            .map_err(|err| format!("PostMessageW(WM_MOUSEMOVE post) failed: {err}"))?;
+        Ok(target.0 as isize)
+    }
+}
+
 impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
 
 /// A CEF `RuntimeStyle::ALLOY` browser hosted as a Win32 child `HWND` inside a
@@ -610,14 +675,22 @@ impl Webview {
 
             let parent_handle = cef::sys::HWND(parent_hwnd as *mut _);
             let mut window_info = WindowInfo::default().set_as_child(parent_handle, &initial_rect);
-            window_info.runtime_style = RuntimeStyle::ALLOY;
+            // Use Chrome style with `set_as_child` (`chrome_child_window`):
+            // creates a chromeless child HWND (no toolbar/tabs/address bar)
+            // backed by `ChromeBrowserWebContentsDelegate`, which implements
+            // `WebContentsDelegate::RequestPointerLock` -> `PointerLockController`
+            // (`AlloyBrowserHostImpl` does not override `RequestPointerLock`).
+            window_info.runtime_style = RuntimeStyle::CHROME;
             if options.hidden {
                 window_info.style &= !WS_VISIBLE.0;
+                window_info.ex_style |= WS_EX_NOACTIVATE.0;
             }
 
             let mut client = GpuiCefWinClient::build(shared.clone());
             let url = CefString::from(options.url.as_str());
-            let browser_settings = BrowserSettings::default();
+            let mut browser_settings = BrowserSettings::default();
+            browser_settings.chrome_status_bubble = State::DISABLED;
+            browser_settings.chrome_zoom_bubble = State::DISABLED;
 
             log::info!(
                 "gpui-cef (win): creating browser parent_hwnd=0x{:x} hidden={} initial_dip={}x{} url={:?}",
@@ -940,7 +1013,7 @@ impl Webview {
     }
 
     pub fn move_to_window(&self, window: &Window) {
-        self.shared.set_window(window.window_handle());
+        self.shared.set_window(Window::window_handle(window));
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
             self.shared.reparent(parent_hwnd);
         }

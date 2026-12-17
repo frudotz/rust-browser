@@ -689,6 +689,7 @@ mod windows_smoke {
     const DEFAULT_TIMEOUT_SECS: u64 = 45;
     const SMOKE_PREFIX: &str = "windows-smoke:";
     const SMOKE_TYPED_PREFIX: &str = "windows-smoke-typed:";
+    const SMOKE_POINTER_PREFIX: &str = "windows-smoke-pointer:";
     const SMOKE_TITLE: &str = "orbit-win-smoke";
     const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body><input id=smoke-input autofocus style='position:fixed;top:4px;left:4px;background:%23ff00ff;border:0;outline:0'></body>";
     const CEF_LOG_TAIL_LINES: usize = 120;
@@ -1024,6 +1025,32 @@ mod windows_smoke {
         Some((value, arrow_left, post_status))
     }
 
+    #[derive(Clone, Debug)]
+    struct PointerAck {
+        clicks: u32,
+        moves: u32,
+        lock_element: String,
+        lock_error: String,
+        post_status: String,
+    }
+
+    fn parse_pointer_ack(payload: &str) -> Option<PointerAck> {
+        let rest = payload.strip_prefix(SMOKE_POINTER_PREFIX)?;
+        let mut parts = rest.splitn(5, ':');
+        let clicks = parts.next()?.parse::<u32>().ok()?;
+        let moves = parts.next()?.parse::<u32>().ok()?;
+        let lock_element = parts.next()?.to_string();
+        let lock_error = parts.next()?.to_string();
+        let post_status = parts.next()?.to_string();
+        Some(PointerAck {
+            clicks,
+            moves,
+            lock_element,
+            lock_error,
+            post_status,
+        })
+    }
+
     struct BeaconSummary {
         viewport: (u32, u32),
         bounds: (i32, i32),
@@ -1057,6 +1084,15 @@ mod windows_smoke {
             key_target_hwnd: isize,
             focus_matched: bool,
         },
+        WaitPointerAck {
+            beacon: BeaconSummary,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+            pointer_target_hwnd: isize,
+        },
         WaitSecondTabReady {
             beacon: BeaconSummary,
             tab1_id: u64,
@@ -1065,6 +1101,8 @@ mod windows_smoke {
             post_status: String,
             key_target_hwnd: isize,
             focus_matched: bool,
+            pointer_target_hwnd: isize,
+            pointer: PointerAck,
         },
         WaitSecondTabClosed {
             beacon: BeaconSummary,
@@ -1074,6 +1112,8 @@ mod windows_smoke {
             post_status: String,
             key_target_hwnd: isize,
             focus_matched: bool,
+            pointer_target_hwnd: isize,
+            pointer: PointerAck,
             settled_since: Option<Instant>,
         },
         WaitLastTabClosed {
@@ -1083,6 +1123,8 @@ mod windows_smoke {
             post_status: String,
             key_target_hwnd: isize,
             focus_matched: bool,
+            pointer_target_hwnd: isize,
+            pointer: PointerAck,
             settled_since: Option<Instant>,
         },
     }
@@ -1093,6 +1135,7 @@ mod windows_smoke {
                 Self::WaitBeacon => "wait-beacon",
                 Self::SendKeys { .. } => "send-keys",
                 Self::WaitTypedAck { .. } => "wait-typed-ack",
+                Self::WaitPointerAck { .. } => "wait-pointer-ack",
                 Self::WaitSecondTabReady { .. } => "wait-second-tab-ready",
                 Self::WaitSecondTabClosed { .. } => "wait-second-tab-closed",
                 Self::WaitLastTabClosed { .. } => "wait-last-tab-closed",
@@ -1107,6 +1150,7 @@ mod windows_smoke {
         frame_ok: bool,
         viewport: Option<(u32, u32)>,
         typed_ack: Option<&(String, bool, String)>,
+        pointer_ack: Option<&PointerAck>,
         tab_count: usize,
         active_tab: Option<u64>,
         capture_note: &str,
@@ -1119,7 +1163,8 @@ mod windows_smoke {
              last_load_error={:?} render_process_terminated={:?} \
              pump_hwnd=0x{:x} pump_ticks={} schedule_calls={} open_browsers={} \
              has_browser={} subprocess={:?} viewport={:?} typed_ack={typed_ack:?} \
-             tab_count={tab_count} active_tab={active_tab:?} capture=({capture_note})",
+             pointer_ack={pointer_ack:?} tab_count={tab_count} active_tab={active_tab:?} \
+             capture=({capture_note})",
             state.parent_hwnd,
             state.child_hwnd,
             state.focused_hwnd,
@@ -1171,10 +1216,12 @@ mod windows_smoke {
         let gpui_frame = Arc::new(AtomicBool::new(false));
         let js_viewport = Arc::new(Mutex::new(None::<(u32, u32)>));
         let typed_ack = Arc::new(Mutex::new(None::<(String, bool, String)>));
+        let pointer_ack = Arc::new(Mutex::new(None::<PointerAck>));
 
         let gpui_frame_cb = gpui_frame.clone();
         let js_viewport_cb = js_viewport.clone();
         let typed_ack_cb = typed_ack.clone();
+        let pointer_ack_cb = pointer_ack.clone();
         let webview_weak = window_handle
             .update(cx, |this, window, cx| {
                 window.on_next_frame(move |_, _| {
@@ -1184,6 +1231,7 @@ mod windows_smoke {
                 if let Some(ref view) = webview {
                     let viewport_slot = js_viewport_cb.clone();
                     let typed_slot = typed_ack_cb.clone();
+                    let pointer_slot = pointer_ack_cb.clone();
                     cx.subscribe(view, move |_, _, event: &gpui_cef::WebviewEvent, _| {
                         if let gpui_cef::WebviewEvent::Message(payload) = event {
                             if let Some(dims) = parse_js_viewport(payload) {
@@ -1192,6 +1240,10 @@ mod windows_smoke {
                                 }
                             } else if let Some(ack) = parse_typed_ack(payload) {
                                 if let Ok(mut guard) = typed_slot.lock() {
+                                    *guard = Some(ack);
+                                }
+                            } else if let Some(ack) = parse_pointer_ack(payload) {
+                                if let Ok(mut guard) = pointer_slot.lock() {
                                     *guard = Some(ack);
                                 }
                             }
@@ -1496,6 +1548,58 @@ mod windows_smoke {
                                     && arrow_left
                                     && (post_status == "200" || post_status == "local")
                                 {
+                                    let (_, _, rw, rh) =
+                                        state.child_rect.unwrap_or((0, 0, 400, 300));
+                                    let click_x = (rw / 2).max(24);
+                                    let click_y = (rh / 2).max(24);
+                                    let pointer_target_hwnd =
+                                        match gpui_cef::post_windows_mouse_click_to_webview(
+                                            state.child_hwnd,
+                                            click_x,
+                                            click_y,
+                                        ) {
+                                            Ok(target) => target,
+                                            Err(err) => {
+                                                let line = format!(
+                                                    "WINDOWS_SMOKE_FAIL post_windows_mouse_click_to_webview: {err}"
+                                                );
+                                                log::error!("{line}");
+                                                eprintln!("{line}");
+                                                let _ = std::io::stderr().flush();
+                                                EXIT_CODE.store(2, Ordering::Release);
+                                                finished.store(true, Ordering::Release);
+                                                cx.quit();
+                                                return true;
+                                            }
+                                        };
+                                    let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::WaitTypedAck {
+                                        beacon,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                    } = prev
+                                    {
+                                        stage = SmokeStage::WaitPointerAck {
+                                            beacon,
+                                            typed_value: value,
+                                            arrow_left,
+                                            post_status,
+                                            key_target_hwnd,
+                                            focus_matched,
+                                            pointer_target_hwnd,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitPointerAck { .. } => {
+                            let ack = pointer_ack.lock().ok().and_then(|guard| guard.clone());
+                            if let Some(pointer) = ack {
+                                if pointer.clicks >= 1
+                                    && pointer.moves >= 1
+                                    && (pointer.post_status == "200"
+                                        || pointer.post_status == "local")
+                                {
                                     let Some(tab1_id) = active_tab else {
                                         let line =
                                             "WINDOWS_SMOKE_FAIL missing active tab id before tab-close check";
@@ -1511,20 +1615,26 @@ mod windows_smoke {
                                         this.open_tab_for_smoke(target_url.clone(), window, cx);
                                     });
                                     let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
-                                    if let SmokeStage::WaitTypedAck {
+                                    if let SmokeStage::WaitPointerAck {
                                         beacon,
+                                        typed_value,
+                                        arrow_left,
+                                        post_status,
                                         key_target_hwnd,
                                         focus_matched,
+                                        pointer_target_hwnd,
                                     } = prev
                                     {
                                         stage = SmokeStage::WaitSecondTabReady {
                                             beacon,
                                             tab1_id,
-                                            typed_value: value,
+                                            typed_value,
                                             arrow_left,
                                             post_status,
                                             key_target_hwnd,
                                             focus_matched,
+                                            pointer_target_hwnd,
+                                            pointer,
                                         };
                                     }
                                 }
@@ -1553,6 +1663,8 @@ mod windows_smoke {
                                     post_status,
                                     key_target_hwnd,
                                     focus_matched,
+                                    pointer_target_hwnd,
+                                    pointer,
                                 } = prev
                                 {
                                     stage = SmokeStage::WaitSecondTabClosed {
@@ -1563,6 +1675,8 @@ mod windows_smoke {
                                         post_status,
                                         key_target_hwnd,
                                         focus_matched,
+                                        pointer_target_hwnd,
+                                        pointer,
                                         settled_since: None,
                                     };
                                 }
@@ -1594,6 +1708,8 @@ mod windows_smoke {
                                         post_status,
                                         key_target_hwnd,
                                         focus_matched,
+                                        pointer_target_hwnd,
+                                        pointer,
                                         ..
                                     } = prev
                                     {
@@ -1604,6 +1720,8 @@ mod windows_smoke {
                                             post_status,
                                             key_target_hwnd,
                                             focus_matched,
+                                            pointer_target_hwnd,
+                                            pointer,
                                             settled_since: None,
                                         };
                                     }
@@ -1617,6 +1735,8 @@ mod windows_smoke {
                             post_status,
                             key_target_hwnd,
                             focus_matched,
+                            pointer_target_hwnd,
+                            pointer,
                             settled_since,
                         } => {
                             let last_closed_ok = tab_count == 0
@@ -1636,6 +1756,8 @@ mod windows_smoke {
                                          parent_hwnd=0x{:x} child_hwnd=0x{:x} pump_ticks={} \
                                          key_target_hwnd=0x{:x} focus_matched={} \
                                          typed={typed_value:?} arrow_left={arrow_left} post_status={post_status} \
+                                         pointer_target_hwnd=0x{:x} pointer_clicks={} pointer_moves={} \
+                                         pointer_lock_element={:?} pointer_lock_error={:?} pointer_post_status={} \
                                          tab_close_survived=true last_tab_close_survived=true \
                                          open_browsers={} subprocess={:?} capture_method={} \
                                          beacon_pixels={}/{} ({:.1}%) screenshot={:?}",
@@ -1647,6 +1769,12 @@ mod windows_smoke {
                                         beacon.pump_ticks,
                                         key_target_hwnd,
                                         focus_matched,
+                                        pointer_target_hwnd,
+                                        pointer.clicks,
+                                        pointer.moves,
+                                        pointer.lock_element,
+                                        pointer.lock_error,
+                                        pointer.post_status,
                                         gpui_cef::windows_open_browsers(),
                                         beacon.subprocess,
                                         beacon.capture_method,
@@ -1681,6 +1809,7 @@ mod windows_smoke {
                             }
                             let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
                             let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                            let ptr = pointer_ack.lock().ok().and_then(|guard| guard.clone());
                             dump_timeout_diagnostics(
                                 "WINDOWS_SMOKE_RENDERER_TERMINATED",
                                 stage.name(),
@@ -1688,6 +1817,7 @@ mod windows_smoke {
                                 frame_ok,
                                 viewport,
                                 ack.as_ref(),
+                                ptr.as_ref(),
                                 tab_count,
                                 active_tab,
                                 &last_capture_note,
@@ -1748,6 +1878,7 @@ mod windows_smoke {
                         }
                         let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
                         let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                        let ptr = pointer_ack.lock().ok().and_then(|guard| guard.clone());
                         dump_timeout_diagnostics(
                             "WINDOWS_SMOKE_TIMEOUT",
                             stage.name(),
@@ -1755,6 +1886,7 @@ mod windows_smoke {
                             frame_ok,
                             viewport,
                             ack.as_ref(),
+                            ptr.as_ref(),
                             tab_count,
                             active_tab,
                             &last_capture_note,

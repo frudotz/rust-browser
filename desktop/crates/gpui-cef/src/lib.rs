@@ -66,8 +66,8 @@ pub use platform::{
 #[cfg(target_os = "windows")]
 pub use platform::{
     capture_windows_client_rgba, execute_windows_subprocess, is_windows_descendant,
-    post_windows_key_to_webview, set_windows_bootstrap, windows_open_browsers,
-    WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
+    post_windows_key_to_webview, post_windows_mouse_click_to_webview, set_windows_bootstrap,
+    windows_open_browsers, WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
 };
 
 /// Controls Chromium's extension system. Needs

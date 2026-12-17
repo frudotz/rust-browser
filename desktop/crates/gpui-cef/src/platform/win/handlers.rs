@@ -1,5 +1,5 @@
-//! Windows CEF `App` and per-browser `Client` handlers for WP-0 child-`HWND`
-//! embedding (`RuntimeStyle::ALLOY`).
+//! Windows CEF `App` and per-browser `Client` handlers for child-`HWND`
+//! embedding (`RuntimeStyle::CHROME` chromeless child window).
 //!
 //! Security invariant: never append `--no-sandbox`, `--disable-gpu-sandbox`,
 //! `--disable-site-isolation-trials`, or any switch weakening Chromium's
@@ -357,6 +357,19 @@ impl Shared {
         // Safe to flush immediately here: `on_after_created` / `on_before_close`
         // run inside `pump::do_pump_tick()` outside any GPUI `Window`/`App` borrow.
         self.flush_native();
+        // In `RuntimeStyle::CHROME` child-window mode, CEF's `ChildWindowDelegate::OnWindowCreated`
+        // calls `ShowWindow()` and `RequestFocus()` immediately *after* `on_after_created`
+        // returns. Re-arm geometry/region/visibility/focus for the next pump tick so GPUI's
+        // exact bounds, rounded corners, hidden-tab state, and focus always win.
+        if self.child_hwnd.get() != 0 {
+            self.geometry_dirty.set(true);
+            self.region_dirty.set(true);
+            self.visibility_dirty.set(true);
+            if self.wants_focus.get() || self.hidden.get() || self.closing.get() {
+                self.focus_dirty.set(true);
+            }
+            pump::schedule(0);
+        }
     }
 
     pub(crate) fn request_load_url(&self, url: &str) {
@@ -387,6 +400,10 @@ impl Shared {
                     let _ = ShowWindow(HWND(child as *mut c_void), SW_HIDE);
                 }
             }
+            // Reparent away from GPUI's top-level HWND before `close_browser(1)`
+            // so Chrome child-window teardown (`CloseHostWindow` -> `PostMessage(GA_ROOT, WM_CLOSE)`)
+            // cannot close the host browser window.
+            pump::park_closing_hwnd(child);
         }
         if let Some(host) = self.host() {
             super::devtools::close(&host);
@@ -1109,9 +1126,13 @@ wrap_life_span_handler! {
             if let Some(host) = browser.and_then(|browser| browser.host()) {
                 super::devtools::close(&host);
             }
+            if !self.shared.is_closing() {
+                self.shared.push_event(crate::WebviewEvent::CloseRequested);
+            }
             let child = self.shared.child_hwnd();
             let parent = self.shared.parent_hwnd();
             reclaim_focus_to_parent(child, parent);
+            pump::park_closing_hwnd(child);
             self.shared.set_browser(None);
             pump::note_browser_closed();
         }
@@ -1144,9 +1165,13 @@ wrap_keyboard_handler! {
                 return 0;
             }
             // Alloy pages have no browser chrome to exit fullscreen on Esc.
+            // Chrome-style child browsers handle Esc via Chromium's
+            // ExclusiveAccessManager (releasing Pointer Lock first, then fullscreen).
             if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
                 let host = browser.and_then(|browser| browser.host());
-                if let Some(host) = host.filter(|host| host.is_fullscreen() != 0) {
+                if let Some(host) = host.filter(|host| {
+                    host.runtime_style() == RuntimeStyle::ALLOY && host.is_fullscreen() != 0
+                }) {
                     host.exit_fullscreen(1);
                     return 1;
                 }

@@ -9,6 +9,11 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::Instant,
 };
 
 use cef::{rc::Rc as _, *};
@@ -104,7 +109,71 @@ pub(crate) struct AppConfig {
     pub(crate) log_to_stderr: bool,
     pub(crate) spellcheck_languages: Vec<String>,
     pub(crate) plain_arguments: Option<Vec<String>>,
+    /// Test-only nav-stall experiment flag (`ORBIT_DEV_WIN_EXP_DISABLE_LNA`).
+    /// Always `false` in default/product builds.
+    pub(crate) disable_lna_features: bool,
 }
+
+/// Test-only startup toggles for the Windows navigation-stall experiment matrix
+/// (`docs/research/windows-nav-stall.md`). Read only when
+/// `RuntimeOptions::dev_switches` is true (never in signed releases) and all
+/// default to `false`, leaving default/product behaviour completely unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WinExperimentFlags {
+    pub(crate) permission_handler: bool,
+    pub(crate) resource_request_handler: bool,
+    pub(crate) disable_lna_features: bool,
+}
+
+impl WinExperimentFlags {
+    fn env_enabled(name: &str) -> bool {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    pub(crate) fn from_env() -> Self {
+        Self {
+            permission_handler: Self::env_enabled("ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER"),
+            resource_request_handler: Self::env_enabled(
+                "ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER",
+            ),
+            disable_lna_features: Self::env_enabled("ORBIT_DEV_WIN_EXP_DISABLE_LNA"),
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.permission_handler || self.resource_request_handler || self.disable_lna_features
+    }
+}
+
+static WIN_EXPERIMENTS: OnceLock<WinExperimentFlags> = OnceLock::new();
+static EXP_PERMISSION_CALLS: AtomicU64 = AtomicU64::new(0);
+static EXP_RESOURCE_REQUEST_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_experiment_flags(flags: WinExperimentFlags) {
+    let _ = WIN_EXPERIMENTS.set(flags);
+}
+
+pub(crate) fn experiment_flags() -> WinExperimentFlags {
+    WIN_EXPERIMENTS.get().copied().unwrap_or_default()
+}
+
+pub(crate) fn exp_permission_calls() -> u64 {
+    EXP_PERMISSION_CALLS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn exp_resource_request_calls() -> u64 {
+    EXP_RESOURCE_REQUEST_CALLS.load(Ordering::Relaxed)
+}
+
+/// Test-only Local Network Access / Private Network Access features disabled
+/// solely in the `disable-lna` experiment cell (`ORBIT_DEV_WIN_EXP_DISABLE_LNA`).
+/// Never enabled in default/product builds.
+const EXP_DISABLED_LNA_FEATURES: &[&str] = &[
+    "LocalNetworkAccessChecks",
+    "PrivateNetworkAccessSendPreflights",
+];
 
 /// Alloy-incompatible Chrome-UI features disabled in the browser process.
 const ALLOY_DISABLED_FEATURES: &[&str] = &[
@@ -161,6 +230,10 @@ pub(crate) struct Shared {
     is_loading: Cell<bool>,
     can_go_back: Cell<bool>,
     can_go_forward: Cell<bool>,
+    browser_created_at: Cell<Option<Instant>>,
+    first_loading_state_ms: Cell<Option<u64>>,
+    first_load_start_ms: Cell<Option<u64>>,
+    first_load_end_ms: Cell<Option<u64>>,
     loading_state_changes: Cell<u64>,
     address_changes: Cell<u64>,
     console_messages: Cell<u64>,
@@ -245,6 +318,10 @@ impl Shared {
             is_loading: Cell::new(true),
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
+            browser_created_at: Cell::new(None),
+            first_loading_state_ms: Cell::new(None),
+            first_load_start_ms: Cell::new(None),
+            first_load_end_ms: Cell::new(None),
             loading_state_changes: Cell::new(0),
             address_changes: Cell::new(0),
             console_messages: Cell::new(0),
@@ -316,6 +393,9 @@ impl Shared {
 
     pub(crate) fn set_browser(&self, browser: Option<Browser>) {
         if let Some(ref browser) = browser {
+            if self.browser_created_at.get().is_none() {
+                self.browser_created_at.set(Some(Instant::now()));
+            }
             if let Some(host) = browser.host() {
                 let handle = host.window_handle();
                 self.child_hwnd.set(handle.0 as isize);
@@ -810,10 +890,36 @@ impl Shared {
         self.console_messages.get()
     }
 
+    pub(crate) fn ttfl_ms(&self) -> Option<u64> {
+        self.first_load_start_ms.get()
+    }
+
+    pub(crate) fn first_loading_state_ms(&self) -> Option<u64> {
+        self.first_loading_state_ms.get()
+    }
+
+    pub(crate) fn first_load_end_ms(&self) -> Option<u64> {
+        self.first_load_end_ms.get()
+    }
+
+    fn elapsed_since_browser_created_ms(&self) -> Option<u64> {
+        let created = self.browser_created_at.get()?;
+        Some(Instant::now().saturating_duration_since(created).as_millis() as u64)
+    }
+
     pub(crate) fn note_main_frame_load_start(&self, url: String) {
+        if !url.is_empty()
+            && url != "about:blank"
+            && !url.starts_with("chrome-error://")
+            && self.first_load_start_ms.get().is_none()
+        {
+            let elapsed = self.elapsed_since_browser_created_ms().unwrap_or(0);
+            self.first_load_start_ms.set(Some(elapsed));
+        }
         log::info!(
-            "gpui-cef (win): on_load_start child_hwnd=0x{:x} url={url:?}",
-            self.child_hwnd.get()
+            "gpui-cef (win): on_load_start child_hwnd=0x{:x} ttfl_ms={:?} url={url:?}",
+            self.child_hwnd.get(),
+            self.first_load_start_ms.get()
         );
         *self.load_started_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
@@ -824,9 +930,18 @@ impl Shared {
     }
 
     pub(crate) fn note_main_frame_loaded(&self, url: String, status_code: i32) {
+        if !url.is_empty()
+            && url != "about:blank"
+            && !url.starts_with("chrome-error://")
+            && self.first_load_end_ms.get().is_none()
+        {
+            let elapsed = self.elapsed_since_browser_created_ms().unwrap_or(0);
+            self.first_load_end_ms.set(Some(elapsed));
+        }
         log::info!(
-            "gpui-cef (win): on_load_end child_hwnd=0x{:x} status={status_code} url={url:?}",
-            self.child_hwnd.get()
+            "gpui-cef (win): on_load_end child_hwnd=0x{:x} status={status_code} load_end_ms={:?} url={url:?}",
+            self.child_hwnd.get(),
+            self.first_load_end_ms.get()
         );
         *self.loaded_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
@@ -922,14 +1037,19 @@ impl Shared {
         can_go_back: bool,
         can_go_forward: bool,
     ) {
+        if is_loading && self.first_loading_state_ms.get().is_none() {
+            let elapsed = self.elapsed_since_browser_created_ms().unwrap_or(0);
+            self.first_loading_state_ms.set(Some(elapsed));
+        }
         self.loading_state_changes
             .set(self.loading_state_changes.get().saturating_add(1));
         let changed = self.is_loading.replace(is_loading) != is_loading
             || self.can_go_back.replace(can_go_back) != can_go_back
             || self.can_go_forward.replace(can_go_forward) != can_go_forward;
         log::info!(
-            "gpui-cef (win): on_loading_state_change child_hwnd=0x{:x} is_loading={is_loading} can_go_back={can_go_back} can_go_forward={can_go_forward}",
-            self.child_hwnd.get()
+            "gpui-cef (win): on_loading_state_change child_hwnd=0x{:x} is_loading={is_loading} can_go_back={can_go_back} can_go_forward={can_go_forward} elapsed_ms={:?}",
+            self.child_hwnd.get(),
+            self.elapsed_since_browser_created_ms()
         );
         if changed {
             self.dirty.set(true);
@@ -1020,6 +1140,9 @@ wrap_app! {
 
             if browser_process {
                 disable_features(command_line, ALLOY_DISABLED_FEATURES);
+                if self.config.disable_lna_features {
+                    disable_features(command_line, EXP_DISABLED_LNA_FEATURES);
+                }
                 command_line.append_switch(Some(&"disable-chrome-login-prompt".into()));
             }
 
@@ -1348,6 +1471,125 @@ wrap_request_handler! {
     }
 }
 
+/// Test-only `RequestHandler` variant enabled solely by
+/// `ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER=1` (with `dev_switches=true`).
+/// Mirrors commit `a240f3a05` (delegates to `crate::blocking`, returning `None`
+/// when `RB_CEF_FILTER_LIST` is unset) while counting IO-thread invocations.
+wrap_request_handler! {
+    pub(crate) struct GpuiCefWinRequestHandlerWithHook {
+        shared: Rc<Shared>,
+    }
+
+    impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            EXP_RESOURCE_REQUEST_CALLS.fetch_add(1, Ordering::Relaxed);
+            crate::blocking::resource_request_handler(
+                frame.as_deref(),
+                request.as_deref(),
+                is_navigation != 0,
+                request_initiator,
+            )
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let detail = error_string.map(ToString::to_string).unwrap_or_default();
+            let summary = format!("status={status:?} error_code={error_code} detail={detail:?}");
+            log::error!("gpui-cef (win): render process terminated: {summary}");
+            self.shared
+                .note_render_process_terminated(crash_kind(status), summary);
+        }
+
+        fn on_document_available_in_main_frame(&self, _browser: Option<&mut Browser>) {
+            self.shared.note_document_available();
+        }
+    }
+}
+
+// cef_permission_request_types_t::CEF_PERMISSION_TYPE_POINTER_LOCK.
+const EXP_PERMISSION_POINTER_LOCK: u32 = 1 << 17;
+
+/// Test-only `PermissionHandler` enabled solely by
+/// `ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER=1` (with `dev_switches=true`).
+/// Mirrors commit `448826588`: resolves every prompt immediately while logging
+/// and counting invocations so CI logs prove whether CEF ever invokes it.
+wrap_permission_handler! {
+    pub(crate) struct GpuiCefWinExpPermissionHandler {
+        unused: (),
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            EXP_PERMISSION_CALLS.fetch_add(1, Ordering::Relaxed);
+            log::info!(
+                "gpui-cef (win): exp media permission origin={:?} permissions={:#x} -> cancel",
+                requesting_origin.map(ToString::to_string),
+                requested_permissions
+            );
+            let Some(callback) = callback else { return 0 };
+            callback.cancel();
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            EXP_PERMISSION_CALLS.fetch_add(1, Ordering::Relaxed);
+            let Some(callback) = callback else { return 0 };
+            let accept = requested_permissions == EXP_PERMISSION_POINTER_LOCK;
+            log::info!(
+                "gpui-cef (win): exp permission prompt origin={:?} permissions={:#x} -> {}",
+                requesting_origin.map(ToString::to_string),
+                requested_permissions,
+                if accept { "accept (pointer lock)" } else { "deny" }
+            );
+            callback.cont(if accept {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            });
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            result: PermissionRequestResult,
+        ) {
+            log::info!(
+                "gpui-cef (win): exp permission prompt dismissed prompt_id={prompt_id} result={result:?}"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ClientHandlers {
     life_span: LifeSpanHandler,
@@ -1358,6 +1600,7 @@ struct ClientHandlers {
     focus: FocusHandler,
     context_menu: ContextMenuHandler,
     download: DownloadHandler,
+    permission: Option<PermissionHandler>,
 }
 
 wrap_client! {
@@ -1397,20 +1640,34 @@ wrap_client! {
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.handlers.download.clone())
         }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            self.handlers.permission.clone()
+        }
     }
 }
 
 impl GpuiCefWinClient {
     pub(crate) fn build(shared: Rc<Shared>) -> Client {
+        let exp = experiment_flags();
+        let request = if exp.resource_request_handler {
+            GpuiCefWinRequestHandlerWithHook::new(shared.clone())
+        } else {
+            GpuiCefWinRequestHandler::new(shared.clone())
+        };
+        let permission = exp
+            .permission_handler
+            .then(|| GpuiCefWinExpPermissionHandler::new(()));
         Self::new(ClientHandlers {
             life_span: GpuiCefWinLifeSpanHandler::new(shared.clone()),
             display: GpuiCefWinDisplayHandler::new(shared.clone()),
             load: GpuiCefWinLoadHandler::new(shared.clone()),
-            request: GpuiCefWinRequestHandler::new(shared.clone()),
+            request,
             keyboard: GpuiCefWinKeyboardHandler::new(shared.clone()),
             focus: GpuiCefWinFocusHandler::new(shared.clone()),
             context_menu: super::context_menu::GpuiCefWinContextMenuHandler::build(shared.clone()),
             download: super::context_menu::GpuiCefWinDownloadHandler::new(shared),
+            permission,
         })
     }
 }

@@ -756,6 +756,69 @@ mod windows_smoke {
         Duration::from_secs(secs)
     }
 
+    fn nav_only() -> bool {
+        crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_NAV_ONLY")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn matrix_cell() -> String {
+        crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_CELL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    fn sanitize_token(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len().min(120));
+        for ch in raw.chars().take(120) {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '/' | '(' | ')') {
+                out.push(ch);
+            } else {
+                out.push('_');
+            }
+        }
+        if out.is_empty() {
+            "unknown".to_string()
+        } else {
+            out
+        }
+    }
+
+    fn format_opt_ms(ms: Option<u64>) -> String {
+        ms.map_or_else(|| "none".to_string(), |v| v.to_string())
+    }
+
+    fn emit_nav_result(
+        cell: &str,
+        state: &gpui_cef::WindowsSmokeState,
+        ok: bool,
+        reason: &str,
+    ) {
+        let line = format!(
+            "WINDOWS_SMOKE_NAV cell={cell} ttfl_ms={} load_end_ms={} loading_state_ms={} \
+             ok={ok} reason={reason} perm_calls={} rr_calls={} pump_ticks={} \
+             has_browser={} is_loading={} loaded_url={:?}",
+            format_opt_ms(state.ttfl_ms),
+            format_opt_ms(state.first_load_end_ms),
+            format_opt_ms(state.first_loading_state_ms),
+            state.exp_permission_calls,
+            state.exp_resource_request_calls,
+            state.pump_ticks,
+            state.has_browser,
+            state.is_loading,
+            state.loaded_url,
+        );
+        log::info!("{line}");
+        println!("{line}");
+        eprintln!("{line}");
+        if !ok {
+            dump_cef_log_tail();
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    }
+
     fn url_matches_target(loaded_url: &str, target_url: &str) -> bool {
         if target_url.starts_with("data:") {
             loaded_url.starts_with("data:text/html")
@@ -1214,6 +1277,101 @@ mod windows_smoke {
         };
 
         let deadline = Instant::now() + timeout();
+        if nav_only() {
+            let cell = matrix_cell();
+            cx.spawn(async move |cx| {
+                let mut load_error_at: Option<Instant> = None;
+                let mut render_died_at: Option<Instant> = None;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if finished.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let done = cx.update(|cx| {
+                        let active_webview = window_handle
+                            .read(cx)
+                            .ok()
+                            .and_then(|this| this.active_webview_for_smoke());
+                        let fallback_webview = active_webview.or_else(|| webview_weak.upgrade());
+                        let Some(view) = fallback_webview else {
+                            let state = gpui_cef::WindowsSmokeState::default();
+                            emit_nav_result(&cell, &state, false, "window_closed");
+                            EXIT_CODE.store(2, Ordering::Release);
+                            finished.store(true, Ordering::Release);
+                            cx.quit();
+                            return true;
+                        };
+                        let state = view.read(cx).windows_smoke_state();
+
+                        if let Some(err) = state.render_process_terminated.as_deref() {
+                            let died = *render_died_at.get_or_insert_with(Instant::now);
+                            if died.elapsed() >= Duration::from_millis(500) {
+                                let reason = format!("renderer_terminated:{}", sanitize_token(err));
+                                emit_nav_result(&cell, &state, false, &reason);
+                                EXIT_CODE.store(2, Ordering::Release);
+                                finished.store(true, Ordering::Release);
+                                cx.quit();
+                                return true;
+                            }
+                        }
+
+                        if let Some(err) = state.last_load_error.as_deref() {
+                            let seen = *load_error_at.get_or_insert_with(Instant::now);
+                            if !state.is_loading || seen.elapsed() >= Duration::from_millis(500) {
+                                let reason = format!("load_error:{}", sanitize_token(err));
+                                emit_nav_result(&cell, &state, false, &reason);
+                                EXIT_CODE.store(2, Ordering::Release);
+                                finished.store(true, Ordering::Release);
+                                cx.quit();
+                                return true;
+                            }
+                        }
+
+                        let loaded_ok = state.loaded_url.as_deref().is_some_and(|url| {
+                            !url.is_empty()
+                                && url != "about:blank"
+                                && !url.starts_with("chrome-error://")
+                        }) && !state.is_loading
+                            && state.last_load_error.is_none();
+
+                        if loaded_ok {
+                            emit_nav_result(&cell, &state, true, "ok");
+                            EXIT_CODE.store(0, Ordering::Release);
+                            finished.store(true, Ordering::Release);
+                            cx.quit();
+                            return true;
+                        }
+
+                        if Instant::now() >= deadline {
+                            let reason = if let Some(err) = state.last_load_error.as_deref() {
+                                format!("load_error:{}", sanitize_token(err))
+                            } else if state.ttfl_ms.is_some() {
+                                "timeout_after_load_start".to_string()
+                            } else if !state.has_browser {
+                                "timeout_no_browser".to_string()
+                            } else {
+                                "timeout".to_string()
+                            };
+                            emit_nav_result(&cell, &state, false, &reason);
+                            EXIT_CODE.store(2, Ordering::Release);
+                            finished.store(true, Ordering::Release);
+                            cx.quit();
+                            return true;
+                        }
+
+                        false
+                    });
+                    if done {
+                        return;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+
         let script = probe_script();
         cx.spawn(async move |cx| {
             let mut stage = SmokeStage::WaitBeacon;

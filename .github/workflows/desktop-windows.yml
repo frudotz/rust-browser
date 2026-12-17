@@ -279,6 +279,173 @@ jobs:
           name: ${{ env.PRODUCT_NAME }}-windows-smoke-screenshot
           path: desktop/smoke-capture.png
           if-no-files-found: warn
+      - name: Run Windows navigation stall experiment matrix
+        if: always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')
+        timeout-minutes: 25
+        run: |
+          $name = $env:PRODUCT_NAME
+          $exe = (Resolve-Path "smoke/$name/$name.exe").Path
+
+          $webroot = Join-Path $env:RUNNER_TEMP "orbit-matrix-web"
+          if (Test-Path $webroot) { Remove-Item -Recurse -Force $webroot }
+          New-Item -ItemType Directory -Force -Path $webroot | Out-Null
+          Set-Content -LiteralPath (Join-Path $webroot "index.html") -Value @(
+            '<!doctype html>'
+            '<html><head><meta charset="utf-8"><title>orbit-matrix-local</title></head>'
+            '<body style="margin:0;background:#ff00ff;">ok</body></html>'
+          ) -Encoding UTF8
+
+          $serverPy = @(
+            'import functools'
+            'import http.server'
+            'import sys'
+            'port = int(sys.argv[1])'
+            'webroot = sys.argv[2]'
+            'handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=webroot)'
+            'http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()'
+          ) -join "`n"
+          $serverScript = Join-Path $webroot "server.py"
+          Set-Content -LiteralPath $serverScript -Value $serverPy -Encoding UTF8
+
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+          $listener.Stop()
+
+          $httpOut = Join-Path $env:RUNNER_TEMP "orbit-matrix-http-stdout.log"
+          $httpErr = Join-Path $env:RUNNER_TEMP "orbit-matrix-http-stderr.log"
+          $httpProc = Start-Process -FilePath "python" `
+            -ArgumentList @($serverScript, "$port", $webroot) `
+            -RedirectStandardOutput $httpOut -RedirectStandardError $httpErr -PassThru
+          try {
+            $localUrl = "http://127.0.0.1:$port/index.html"
+            $publicUrl = "https://example.org/"
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $localUrl -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            if (-not $ready) {
+              Write-Error "Matrix local HTTP server did not become ready on $localUrl"
+              exit 1
+            }
+
+            $cells = @(
+              @{ Name = "baseline/local"; Perm = "0"; Rr = "0"; Lna = "0"; Url = $localUrl; Timeout = 70 }
+              @{ Name = "baseline/public"; Perm = "0"; Rr = "0"; Lna = "0"; Url = $publicUrl; Timeout = 60 }
+              @{ Name = "+permission-handler/local"; Perm = "1"; Rr = "0"; Lna = "0"; Url = $localUrl; Timeout = 70 }
+              @{ Name = "+permission-handler/public"; Perm = "1"; Rr = "0"; Lna = "0"; Url = $publicUrl; Timeout = 60 }
+              @{ Name = "+resource-request-handler(None)/local"; Perm = "0"; Rr = "1"; Lna = "0"; Url = $localUrl; Timeout = 70 }
+              @{ Name = "+resource-request-handler(None)/public"; Perm = "0"; Rr = "1"; Lna = "0"; Url = $publicUrl; Timeout = 60 }
+              @{ Name = "both/local"; Perm = "1"; Rr = "1"; Lna = "0"; Url = $localUrl; Timeout = 70 }
+              @{ Name = "both/public"; Perm = "1"; Rr = "1"; Lna = "0"; Url = $publicUrl; Timeout = 60 }
+              @{ Name = "+permission-handler+disable-lna/local"; Perm = "1"; Rr = "0"; Lna = "1"; Url = $localUrl; Timeout = 70 }
+              @{ Name = "both+disable-lna/local"; Perm = "1"; Rr = "1"; Lna = "1"; Url = $localUrl; Timeout = 70 }
+            )
+
+            $summaryLines = @()
+            $idx = 0
+            foreach ($cell in $cells) {
+              $idx++
+              $cellAppData = Join-Path $env:RUNNER_TEMP "orbit-matrix-appdata-$idx"
+              if (Test-Path $cellAppData) { Remove-Item -Recurse -Force $cellAppData }
+              New-Item -ItemType Directory -Force -Path $cellAppData | Out-Null
+
+              $stdout = Join-Path $env:RUNNER_TEMP "orbit-matrix-stdout-$idx.log"
+              $stderr = Join-Path $env:RUNNER_TEMP "orbit-matrix-stderr-$idx.log"
+              if (Test-Path $stdout) { Remove-Item -Force $stdout }
+              if (Test-Path $stderr) { Remove-Item -Force $stderr }
+              $appLog = Join-Path $cellAppData "$name\logs\$name.log"
+
+              $env:LOCALAPPDATA = $cellAppData
+              $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
+              $env:ORBIT_DEV_WINDOWS_SMOKE_NAV_ONLY = "1"
+              $env:ORBIT_DEV_WINDOWS_SMOKE_CELL = $cell.Name
+              $env:ORBIT_DEV_WINDOWS_SMOKE_URL = $cell.Url
+              $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "$($cell.Timeout)"
+              Remove-Item Env:ORBIT_DEV_WINDOWS_SMOKE_SCREENSHOT -ErrorAction SilentlyContinue
+              Remove-Item Env:RB_CEF_FILTER_LIST -ErrorAction SilentlyContinue
+
+              if ($cell.Perm -eq "1") { $env:ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER = "1" } else { Remove-Item Env:ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER -ErrorAction SilentlyContinue }
+              if ($cell.Rr -eq "1") { $env:ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER = "1" } else { Remove-Item Env:ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER -ErrorAction SilentlyContinue }
+              if ($cell.Lna -eq "1") { $env:ORBIT_DEV_WIN_EXP_DISABLE_LNA = "1" } else { Remove-Item Env:ORBIT_DEV_WIN_EXP_DISABLE_LNA -ErrorAction SilentlyContinue }
+
+              $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+              $null = $proc.Handle
+              $hardWaitMs = ($cell.Timeout + 25) * 1000
+              $timedOut = -not $proc.WaitForExit($hardWaitMs)
+              if ($timedOut) {
+                taskkill /F /T /PID $proc.Id 2>$null | Out-Null
+                Start-Sleep -Milliseconds 500
+              }
+              $code = if ($timedOut) { 124 } else { $proc.ExitCode }
+
+              $combined = ""
+              foreach ($f in @($stdout, $stderr, $appLog)) {
+                if (Test-Path $f) {
+                  $combined += (Get-Content -Raw -LiteralPath $f) + "`n"
+                }
+              }
+
+              $ttfl = "none"
+              $ok = "false"
+              $reason = if ($timedOut) { "hard_timeout_${hardWaitMs}ms" } else { "missing_marker_exit_$code" }
+              $loadEnd = "none"
+              $loadState = "none"
+              $permCalls = "0"
+              $rrCalls = "0"
+
+              if ($combined -match "WINDOWS_SMOKE_NAV\s+cell=\S+\s+ttfl_ms=(\S+)\s+load_end_ms=(\S+)\s+loading_state_ms=(\S+)\s+ok=(\S+)\s+reason=(\S+)\s+perm_calls=(\S+)\s+rr_calls=(\S+)") {
+                $ttfl = $Matches[1]
+                $loadEnd = $Matches[2]
+                $loadState = $Matches[3]
+                $ok = $Matches[4]
+                $reason = $Matches[5]
+                $permCalls = $Matches[6]
+                $rrCalls = $Matches[7]
+              }
+
+              $matrixLine = if ($ok -eq "true") {
+                "MATRIX cell=$($cell.Name) ttfl_ms=$ttfl ok=true"
+              } else {
+                "MATRIX cell=$($cell.Name) ttfl_ms=$ttfl ok=false reason=$reason"
+              }
+              Write-Host $matrixLine
+              Write-Host "MATRIX_DETAIL cell=$($cell.Name) load_end_ms=$loadEnd loading_state_ms=$loadState perm_calls=$permCalls rr_calls=$rrCalls exit_code=$code"
+              $summaryLines += $matrixLine
+
+              $isSlow = ($ttfl -match '^\d+$') -and ([int]$ttfl -gt 5000)
+              if (($ok -ne "true" -or $isSlow) -and (Test-Path $appLog)) {
+                Write-Host "--- lifecycle log ($($cell.Name)) ---"
+                Get-Content -LiteralPath $appLog | Where-Object { $_ -match "gpui-cef \(win\)|WINDOWS_SMOKE_NAV|windows_smoke" } | Select-Object -First 40 | Write-Host
+              }
+
+              Remove-Item -Recurse -Force $cellAppData -ErrorAction SilentlyContinue
+            }
+
+            Write-Host "=== MATRIX SUMMARY ==="
+            foreach ($line in $summaryLines) {
+              Write-Host $line
+            }
+          } finally {
+            Remove-Item Env:ORBIT_DEV_WINDOWS_SMOKE_NAV_ONLY -ErrorAction SilentlyContinue
+            Remove-Item Env:ORBIT_DEV_WINDOWS_SMOKE_CELL -ErrorAction SilentlyContinue
+            Remove-Item Env:ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER -ErrorAction SilentlyContinue
+            Remove-Item Env:ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER -ErrorAction SilentlyContinue
+            Remove-Item Env:ORBIT_DEV_WIN_EXP_DISABLE_LNA -ErrorAction SilentlyContinue
+            if ($httpProc -and -not $httpProc.HasExited) {
+              Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $global:LASTEXITCODE = 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.PRODUCT_NAME }}-windows-x64

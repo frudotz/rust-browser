@@ -187,6 +187,20 @@ impl Runtime {
             settings.accept_language_list = languages.as_str().into();
         }
 
+        let exp = handlers::experiment_flags();
+        if exp.any() {
+            log::info!(
+                "gpui-cef (win): test-only nav-stall experiment flags active: \
+                 permission_handler={} resource_request_handler={} disable_lna_features={}",
+                exp.permission_handler,
+                exp.resource_request_handler,
+                exp.disable_lna_features
+            );
+        }
+        if exp.resource_request_handler {
+            crate::blocking::initialize();
+        }
+
         let mut app = self.0.app.borrow_mut();
         if initialize(
             Some(&self.0.main_args),
@@ -296,6 +310,13 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
         crate::options::plain_arguments(&argv)
     });
 
+    let experiments = if options.dev_switches {
+        handlers::WinExperimentFlags::from_env()
+    } else {
+        handlers::WinExperimentFlags::default()
+    };
+    handlers::set_experiment_flags(experiments);
+
     let mut app = GpuiCefWinApp::new(AppConfig {
         remote_debugging_port: options.remote_debugging_port,
         // On Windows, `--enable-logging=stderr` overrides `Settings::log_file`,
@@ -303,6 +324,7 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
         log_to_stderr: options.log_to_stderr && options.log_file.is_none(),
         spellcheck_languages: options.spellcheck_languages.clone(),
         plain_arguments,
+        disable_lna_features: experiments.disable_lna_features,
     });
 
     // If this process is a CEF subprocess (renderer, GPU, utility, etc.) and
@@ -360,6 +382,11 @@ pub struct WindowsSmokeState {
     pub has_browser: bool,
     pub browser_is_loading: Option<bool>,
     pub main_frame_url: Option<String>,
+    pub ttfl_ms: Option<u64>,
+    pub first_loading_state_ms: Option<u64>,
+    pub first_load_end_ms: Option<u64>,
+    pub exp_permission_calls: u64,
+    pub exp_resource_request_calls: u64,
 }
 
 /// Captured RGBA pixels of a Windows top-level window's client area, used only
@@ -790,6 +817,11 @@ impl Webview {
             has_browser: browser.is_some(),
             browser_is_loading,
             main_frame_url,
+            ttfl_ms: self.shared.ttfl_ms(),
+            first_loading_state_ms: self.shared.first_loading_state_ms(),
+            first_load_end_ms: self.shared.first_load_end_ms(),
+            exp_permission_calls: handlers::exp_permission_calls(),
+            exp_resource_request_calls: handlers::exp_resource_request_calls(),
         }
     }
 
@@ -940,7 +972,7 @@ impl Webview {
     }
 
     pub fn move_to_window(&self, window: &Window) {
-        self.shared.set_window(window.window_handle());
+        self.shared.set_window(Window::window_handle(window));
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
             self.shared.reparent(parent_hwnd);
         }

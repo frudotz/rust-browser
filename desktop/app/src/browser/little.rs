@@ -594,6 +594,13 @@ impl LittleWindow {
                     browser.on_context_command(NO_TAB, page, command, &target, window, cx)
                 });
             }
+            #[cfg(target_os = "windows")]
+            WebviewEvent::WindowsContextAction(action) => {
+                let action = action.clone();
+                self.with_browser(cx, move |browser, window, cx| {
+                    browser.on_windows_context_action(NO_TAB, &action, window, cx)
+                });
+            }
             WebviewEvent::ExternalUrl {
                 url,
                 frame_url,

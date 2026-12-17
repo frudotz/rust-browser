@@ -66,8 +66,8 @@ pub use platform::{
 #[cfg(target_os = "windows")]
 pub use platform::{
     capture_windows_client_rgba, execute_windows_subprocess, is_windows_descendant,
-    post_windows_key_to_webview, set_windows_bootstrap, windows_open_browsers, WindowsSmokeState,
-    WindowsWindowCapture,
+    post_windows_key_to_webview, set_windows_bootstrap, windows_open_browsers,
+    WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
 };
 
 /// Controls Chromium's extension system. Needs
@@ -200,6 +200,10 @@ pub enum WebviewEvent {
     Fullscreen(bool),
     /// A row of the right-click menu was chosen.
     ContextCommand { command: u32, target: ContextTarget },
+    /// A Windows native context-menu item requested an application-level action
+    /// (open tab/window, search web with app settings, or open `view-source:`).
+    #[cfg(target_os = "windows")]
+    WindowsContextAction(WindowsContextAction),
     /// The page is asking to be closed: `window.close()`.
     CloseRequested,
     /// A link was hovered, or left. Empty when there is none.

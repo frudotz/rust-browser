@@ -22,7 +22,7 @@ pub use imp::profile_ready;
 pub use imp::{
     capture_windows_client_rgba, execute_windows_subprocess, is_windows_descendant,
     post_windows_key_to_webview, set_bootstrap_context as set_windows_bootstrap,
-    windows_open_browsers, WindowsSmokeState, WindowsWindowCapture,
+    windows_open_browsers, WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
 };
 
 /// Whether Chromium extension listing and DevTools-pipe controls are wired on

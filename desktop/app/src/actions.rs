@@ -287,6 +287,7 @@ shortcuts![
         ("ctrl-shift-g", FindPrevious),
         ("shift-f3", FindPrevious),
         ("ctrl-shift-i", DevTools),
+        ("ctrl-shift-j", DevTools),
         ("f12", DevTools),
         ("ctrl-u", ViewSource),
         ("ctrl-p", Print),
@@ -815,6 +816,9 @@ mod tests {
             "ctrl-9",
             "ctrl-shift-n",
             "f11",
+            "f12",
+            "ctrl-shift-i",
+            "ctrl-shift-j",
             "alt-left",
             "alt-right",
         ] {

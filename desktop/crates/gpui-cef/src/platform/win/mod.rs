@@ -15,10 +15,13 @@
 //!   unconditionally `0` and no sandbox- or site-isolation-weakening flags are
 //!   ever added.
 
+mod context_menu;
+mod devtools;
 mod handlers;
 mod input;
-mod pointer_lock;
 mod pump;
+
+pub use self::context_menu::WindowsContextAction;
 
 use std::{
     cell::{Cell, RefCell},
@@ -888,9 +891,21 @@ impl Webview {
         }
     }
 
-    pub fn show_dev_tools(&self) {}
+    pub fn show_dev_tools(&self) {
+        self.shared.request_show_dev_tools();
+    }
 
-    pub fn inspect_at(&self, _x: i32, _y: i32) {}
+    pub fn inspect_at(&self, x: i32, y: i32) {
+        self.shared.request_inspect_at(x, y);
+    }
+
+    pub fn close_dev_tools(&self) {
+        self.shared.close_dev_tools();
+    }
+
+    pub fn has_dev_tools(&self) -> bool {
+        self.shared.has_dev_tools()
+    }
 
     pub fn edit(&self, command: crate::EditCommand) {
         let Some(frame) = self.shared.browser().and_then(|b| b.focused_frame()) else {
@@ -1003,7 +1018,12 @@ impl Webview {
         }
     }
 
-    pub fn download_to(&self, url: &str, _path: &std::path::Path) {
+    pub fn download_to(&self, url: &str, path: &std::path::Path) {
+        self.shared
+            .request_save_as_download(context_menu::PendingSaveAs::ToPath {
+                url: url.to_string(),
+                path: path.to_path_buf(),
+            });
         self.download(url);
     }
 
@@ -1012,8 +1032,12 @@ impl Webview {
     }
 
     pub fn view_source(&self) {
-        if let Some(frame) = self.shared.browser().and_then(|b| b.main_frame()) {
-            frame.view_source();
+        let url = self.shared.url();
+        if context_menu::logic::view_source_url(&url).is_some() {
+            self.shared
+                .push_event(crate::WebviewEvent::WindowsContextAction(
+                    WindowsContextAction::ViewSource { url },
+                ));
         }
     }
 

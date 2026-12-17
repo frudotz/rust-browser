@@ -696,6 +696,24 @@ impl BrowserWindow {
         }
     }
 
+    /// Opens `url` in a new top-level browser window inheriting the source
+    /// tab's space, profile, and private state (Windows "Open link in new
+    /// window").
+    #[cfg(target_os = "windows")]
+    pub(super) fn open_url_in_new_window(&self, tab_id: u64, url: &str, cx: &mut Context<Self>) {
+        let from = self
+            .all_tabs()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url(cx))
+            .unwrap_or_default();
+        if !matches!(page_target(url, &from), Target::Tab) {
+            return;
+        }
+        let profile = self.tab_profile(tab_id);
+        let source = self.source(tab_id, profile);
+        self.open_window_for(Opening::Urls(vec![url.to_string()]), source, None, cx);
+    }
+
     pub(super) fn open_from_page(
         &mut self,
         tab_id: u64,

@@ -128,6 +128,10 @@ impl BrowserWindow {
                 let page = self.page_of(tab_id);
                 self.on_context_command(tab_id, page, *command, target, window, cx)
             }
+            #[cfg(target_os = "windows")]
+            WebviewEvent::WindowsContextAction(action) => {
+                self.on_windows_context_action(tab_id, action, window, cx)
+            }
             WebviewEvent::CloseRequested => {
                 self.page_may_close(tab_id);
                 self.on_page_close_requested(tab_id, window, cx)

@@ -377,6 +377,39 @@ impl BrowserWindow {
         self.show_toast(message, cx);
     }
 
+    #[cfg(target_os = "windows")]
+    pub(super) fn on_windows_context_action(
+        &mut self,
+        tab_id: u64,
+        action: &gpui_cef::WindowsContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            gpui_cef::WindowsContextAction::OpenTab { url, background } => {
+                let disposition = if *background {
+                    Disposition::BackgroundTab
+                } else {
+                    Disposition::ForegroundTab
+                };
+                self.open_from_page(tab_id, url, disposition, window, cx);
+            }
+            gpui_cef::WindowsContextAction::OpenWindow { url } => {
+                self.open_url_in_new_window(tab_id, url, cx);
+            }
+            gpui_cef::WindowsContextAction::SearchWeb { query } => {
+                let engine = crate::settings::current().engine();
+                let url = engine.url(query);
+                self.open_tab(url, window, cx);
+            }
+            gpui_cef::WindowsContextAction::ViewSource { url } => {
+                if let Some(source_url) = view_source_url(url) {
+                    self.open_tab(source_url, window, cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn on_context_command(
         &mut self,
         tab_id: u64,

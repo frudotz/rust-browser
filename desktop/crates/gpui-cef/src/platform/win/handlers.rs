@@ -178,6 +178,8 @@ pub(crate) struct Shared {
     visibility_dirty: Cell<bool>,
     reparent_dirty: Cell<bool>,
     pending_url: RefCell<Option<String>>,
+    pending_devtools: RefCell<Option<super::devtools::PendingDevTools>>,
+    pending_save_as: RefCell<Option<super::context_menu::PendingSaveAs>>,
     message_source: Option<String>,
     reserved_shortcuts: RefCell<Vec<Keystroke>>,
     shortcuts: RefCell<Vec<Keystroke>>,
@@ -264,6 +266,8 @@ impl Shared {
             visibility_dirty: Cell::new(true),
             reparent_dirty: Cell::new(false),
             pending_url: RefCell::new(None),
+            pending_devtools: RefCell::new(None),
+            pending_save_as: RefCell::new(None),
             message_source,
             reserved_shortcuts: RefCell::new(reserved_shortcuts),
             shortcuts: RefCell::new(Vec::new()),
@@ -385,9 +389,52 @@ impl Shared {
             }
         }
         if let Some(host) = self.host() {
+            super::devtools::close(&host);
             host.close_browser(1);
             pump::schedule(0);
         }
+    }
+
+    pub(crate) fn request_show_dev_tools(&self) {
+        *self.pending_devtools.borrow_mut() = Some(super::devtools::PendingDevTools::Open);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn request_inspect_at(&self, x: i32, y: i32) {
+        *self.pending_devtools.borrow_mut() =
+            Some(super::devtools::PendingDevTools::InspectAt(x, y));
+        pump::schedule(0);
+    }
+
+    pub(crate) fn close_dev_tools(&self) {
+        *self.pending_devtools.borrow_mut() = None;
+        if let Some(host) = self.host() {
+            super::devtools::close(&host);
+        }
+    }
+
+    pub(crate) fn has_dev_tools(&self) -> bool {
+        self.host().is_some_and(|host| super::devtools::is_open(&host))
+    }
+
+    pub(crate) fn request_save_as_download(&self, pending: super::context_menu::PendingSaveAs) {
+        *self.pending_save_as.borrow_mut() = Some(pending);
+    }
+
+    pub(crate) fn take_save_as_download(
+        &self,
+        original_url: &str,
+        final_url: &str,
+    ) -> Option<super::context_menu::PendingSaveAs> {
+        let mut slot = self.pending_save_as.borrow_mut();
+        let matches = slot.as_ref().is_some_and(|pending| {
+            let wanted = match pending {
+                super::context_menu::PendingSaveAs::PromptDialog(url)
+                | super::context_menu::PendingSaveAs::ToPath { url, .. } => url.as_str(),
+            };
+            wanted == original_url || wanted == final_url
+        });
+        matches.then(|| slot.take()).flatten()
     }
 
     /// Records a GPUI focus change for this webview and schedules the pump to
@@ -540,6 +587,17 @@ impl Shared {
         }
         if self.focus_dirty.replace(false) {
             self.apply_focus();
+        }
+        if !self.closing.get() {
+            if let Some(request) = self.pending_devtools.borrow_mut().take() {
+                if let Some(host) = self.host() {
+                    let inspect = match request {
+                        super::devtools::PendingDevTools::Open => None,
+                        super::devtools::PendingDevTools::InspectAt(x, y) => Some((x, y)),
+                    };
+                    super::devtools::open(&host, &self.url(), inspect);
+                }
+            }
         }
     }
 
@@ -1047,7 +1105,10 @@ wrap_life_span_handler! {
             }
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                super::devtools::close(&host);
+            }
             let child = self.shared.child_hwnd();
             let parent = self.shared.parent_hwnd();
             reclaim_focus_to_parent(child, parent);
@@ -1295,7 +1356,8 @@ struct ClientHandlers {
     request: RequestHandler,
     keyboard: KeyboardHandler,
     focus: FocusHandler,
-    permission: PermissionHandler,
+    context_menu: ContextMenuHandler,
+    download: DownloadHandler,
 }
 
 wrap_client! {
@@ -1328,8 +1390,12 @@ wrap_client! {
             Some(self.handlers.focus.clone())
         }
 
-        fn permission_handler(&self) -> Option<PermissionHandler> {
-            Some(self.handlers.permission.clone())
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.handlers.context_menu.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.handlers.download.clone())
         }
     }
 }
@@ -1342,8 +1408,9 @@ impl GpuiCefWinClient {
             load: GpuiCefWinLoadHandler::new(shared.clone()),
             request: GpuiCefWinRequestHandler::new(shared.clone()),
             keyboard: GpuiCefWinKeyboardHandler::new(shared.clone()),
-            focus: GpuiCefWinFocusHandler::new(shared),
-            permission: super::pointer_lock::GpuiCefWinPermissionHandler::new(()),
+            focus: GpuiCefWinFocusHandler::new(shared.clone()),
+            context_menu: super::context_menu::GpuiCefWinContextMenuHandler::build(shared.clone()),
+            download: super::context_menu::GpuiCefWinDownloadHandler::new(shared),
         })
     }
 }

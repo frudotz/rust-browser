@@ -1295,6 +1295,7 @@ struct ClientHandlers {
     request: RequestHandler,
     keyboard: KeyboardHandler,
     focus: FocusHandler,
+    permission: PermissionHandler,
 }
 
 wrap_client! {
@@ -1326,6 +1327,10 @@ wrap_client! {
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(self.handlers.focus.clone())
         }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.handlers.permission.clone())
+        }
     }
 }
 
@@ -1338,6 +1343,7 @@ impl GpuiCefWinClient {
             request: GpuiCefWinRequestHandler::new(shared.clone()),
             keyboard: GpuiCefWinKeyboardHandler::new(shared.clone()),
             focus: GpuiCefWinFocusHandler::new(shared),
+            permission: super::pointer_lock::GpuiCefWinPermissionHandler::new(()),
         })
     }
 }

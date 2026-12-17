@@ -17,6 +17,7 @@
 
 mod handlers;
 mod input;
+mod pointer_lock;
 mod pump;
 
 use std::{

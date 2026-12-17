@@ -3250,8 +3250,25 @@ impl BrowserWindow {
             },
             true,
             cx,
-            |this, _, cx| this.toggle_sidebar(cx),
+            // On Windows the strip is a `HTCAPTION` drag region: a stale
+            // `WM_NCHITTEST` can turn the press into a non-client press, and
+            // the release then never reaches `on_click`. Toggle on press (which
+            // also arrives for non-client presses) instead.
+            |this, _, cx| {
+                if !cfg!(target_os = "windows") {
+                    this.toggle_sidebar(cx)
+                }
+            },
         )
+        .when(cfg!(target_os = "windows"), |button| {
+            button.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_sidebar(cx)
+                }),
+            )
+        })
         .aria_label(if self.show_sidebar {
             "Hide Sidebar"
         } else {

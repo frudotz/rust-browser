@@ -208,7 +208,7 @@ pub(crate) fn shutdown() {
             })
             .unwrap_or_default()
     });
-    for shared in shared_list {
+    for shared in &shared_list {
         shared.force_close();
     }
 
@@ -217,6 +217,12 @@ pub(crate) fn shutdown() {
     while OPEN_BROWSERS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
         cef::do_message_loop_work();
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Release any browser references that did not finish closing before timeout
+    // so no CEF RefPtr is dropped after `cef::shutdown()`.
+    for shared in shared_list {
+        shared.set_browser(None);
     }
 
     // Destroy the pump window before `cef::shutdown()`.

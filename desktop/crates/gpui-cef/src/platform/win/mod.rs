@@ -46,12 +46,28 @@ const ZOOM_STEP: f64 = 1.2;
 static BOOTSTRAP_INSTANCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// `windows_sandbox_info` supplied by CEF's `bootstrap.exe` (`RunWinMain`).
 static BOOTSTRAP_SANDBOX_INFO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Set once [`execute_windows_subprocess`] has run `cef::execute_process`.
+static SUBPROCESS_EXECUTED: AtomicBool = AtomicBool::new(false);
 
 /// Records the `HINSTANCE` and `windows_sandbox_info` passed by CEF's Windows
-/// `bootstrap.exe` into `RunWinMain`. Must be called before [`init`].
+/// `bootstrap.exe` into `RunWinMain`. Must be called before [`execute_windows_subprocess`]
+/// or [`init`].
 pub fn set_bootstrap_context(instance: *mut c_void, sandbox_info: *mut c_void) {
     BOOTSTRAP_INSTANCE.store(instance, Ordering::Release);
     BOOTSTRAP_SANDBOX_INFO.store(sandbox_info, Ordering::Release);
+}
+
+/// Runs CEF's subprocess entry point (`cef_execute_process`) if this process is
+/// a CEF child process (renderer, GPU, utility, etc.), returning
+/// `Some(exit_code)` so `RunWinMain` can return directly to `bootstrap.exe`
+/// before any browser-process disk I/O runs. Returns `None` in the browser
+/// process.
+pub fn execute_windows_subprocess() -> Option<i32> {
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    let main_args = build_main_args();
+    let exit_code = execute_process(Some(&main_args), None, sandbox_info_ptr());
+    SUBPROCESS_EXECUTED.store(true, Ordering::Release);
+    (exit_code >= 0).then_some(exit_code)
 }
 
 fn build_main_args() -> MainArgs {
@@ -219,11 +235,14 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
         plain_arguments,
     });
 
-    // If this process is a CEF subprocess (renderer, GPU, utility, etc.),
+    // If this process is a CEF subprocess (renderer, GPU, utility, etc.) and
+    // `execute_windows_subprocess` was not already called from `RunWinMain`,
     // `execute_process` runs it to completion and returns >= 0.
-    let exit_code = execute_process(Some(&main_args), Some(&mut app), sandbox_info_ptr());
-    if exit_code >= 0 {
-        std::process::exit(exit_code);
+    if !SUBPROCESS_EXECUTED.load(Ordering::Acquire) {
+        let exit_code = execute_process(Some(&main_args), Some(&mut app), sandbox_info_ptr());
+        if exit_code >= 0 {
+            std::process::exit(exit_code);
+        }
     }
 
     Ok(Runtime(Rc::new(RuntimeInner {
@@ -240,6 +259,17 @@ fn parent_hwnd_from_window(window: &Window) -> Option<isize> {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,
     }
+}
+
+/// Snapshot of a Windows child-`HWND` [`Webview`]'s render and load state,
+/// used by the bounded CI smoke check.
+#[derive(Clone, Debug, Default)]
+pub struct WindowsSmokeState {
+    pub parent_hwnd: isize,
+    pub child_hwnd: isize,
+    pub bounds: Option<(i32, i32)>,
+    pub loaded_url: Option<String>,
+    pub is_loading: bool,
 }
 
 impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
@@ -386,6 +416,18 @@ impl Webview {
 
     pub fn is_loading(&self) -> bool {
         self.shared.is_loading()
+    }
+
+    /// Snapshot of the Win32 parent/child handles, physical bounds, and main
+    /// frame load completion for the bounded Windows smoke test.
+    pub fn windows_smoke_state(&self) -> WindowsSmokeState {
+        WindowsSmokeState {
+            parent_hwnd: self.shared.parent_hwnd(),
+            child_hwnd: self.shared.child_hwnd(),
+            bounds: self.shared.bounds().map(|rect| (rect.width, rect.height)),
+            loaded_url: self.shared.loaded_url(),
+            is_loading: self.shared.is_loading(),
+        }
     }
 
     pub fn can_go_back(&self) -> bool {

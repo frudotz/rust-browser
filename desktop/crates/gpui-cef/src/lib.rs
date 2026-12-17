@@ -64,7 +64,7 @@ pub use platform::{
     Webview,
 };
 #[cfg(target_os = "windows")]
-pub use platform::set_windows_bootstrap;
+pub use platform::{execute_windows_subprocess, set_windows_bootstrap, WindowsSmokeState};
 
 /// Controls Chromium's extension system. Needs
 /// [`RuntimeOptions::extensions_enabled`]. Every function here blocks until

@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Match CEF's libcef_dll_wrapper (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded /MT)
+# and keep orbit_browser.dll self-contained for CEF's bootstrap.exe loader.
+rustflags = ["-C", "target-feature=+crt-static"]

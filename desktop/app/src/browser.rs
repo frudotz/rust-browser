@@ -1557,6 +1557,11 @@ impl BrowserWindow {
         self.active_tab().and_then(|tab| tab.webview.clone())
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn active_webview_for_smoke(&self) -> Option<Entity<Webview>> {
+        self.active_webview()
+    }
+
     /// How a page of Orbit's is set up, whatever window it ends up in.
     fn page_options(url: &str) -> WebviewOptions {
         WebviewOptions {

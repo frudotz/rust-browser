@@ -56,6 +56,7 @@ pub(crate) struct Shared {
     child_hwnd: Cell<isize>,
     parent_hwnd: Cell<isize>,
     url: RefCell<String>,
+    loaded_url: RefCell<Option<String>>,
     title: RefCell<String>,
     is_loading: Cell<bool>,
     can_go_back: Cell<bool>,
@@ -79,6 +80,7 @@ impl Shared {
             child_hwnd: Cell::new(0),
             parent_hwnd: Cell::new(parent_hwnd),
             url: RefCell::new(initial_url),
+            loaded_url: RefCell::new(None),
             title: RefCell::new(String::new()),
             is_loading: Cell::new(true),
             can_go_back: Cell::new(false),
@@ -188,6 +190,29 @@ impl Shared {
         unsafe {
             let _ = ShowWindow(HWND(child as *mut c_void), cmd);
         }
+    }
+
+    pub(crate) fn parent_hwnd(&self) -> isize {
+        self.parent_hwnd.get()
+    }
+
+    pub(crate) fn child_hwnd(&self) -> isize {
+        self.child_hwnd.get()
+    }
+
+    pub(crate) fn bounds(&self) -> Option<PhysicalRect> {
+        self.bounds.get()
+    }
+
+    pub(crate) fn loaded_url(&self) -> Option<String> {
+        self.loaded_url.borrow().clone()
+    }
+
+    pub(crate) fn note_main_frame_loaded(&self, url: String) {
+        *self.loaded_url.borrow_mut() = Some(url.clone());
+        self.set_url(url);
+        self.dirty.set(true);
+        pump::schedule(0);
     }
 
     pub(crate) fn url(&self) -> String {
@@ -423,6 +448,18 @@ wrap_load_handler! {
         ) {
             self.shared
                 .set_loading_state(is_loading != 0, can_go_back != 0, can_go_forward != 0);
+        }
+
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: ::std::os::raw::c_int,
+        ) {
+            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+                let url = CefStringUtf16::from(&frame.url()).to_string();
+                self.shared.note_main_frame_loaded(url);
+            }
         }
     }
 }

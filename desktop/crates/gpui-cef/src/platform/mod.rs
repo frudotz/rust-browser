@@ -19,7 +19,9 @@ pub use imp::devtools_pipe as devtools;
 #[cfg(target_os = "macos")]
 pub use imp::profile_ready;
 #[cfg(target_os = "windows")]
-pub use imp::set_bootstrap_context as set_windows_bootstrap;
+pub use imp::{
+    execute_windows_subprocess, set_bootstrap_context as set_windows_bootstrap, WindowsSmokeState,
+};
 
 /// Whether sign-ins can be saved: the CEF in use is one built with the patches
 /// in `patches/cef`, and [`Webview::password_prompt`] can have something to

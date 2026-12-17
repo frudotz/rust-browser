@@ -191,14 +191,15 @@ impl Runtime {
         if exp.any() {
             log::info!(
                 "gpui-cef (win): test-only nav-stall experiment flags active: \
-                 permission_handler={} resource_request_handler={} disable_lna_features={}",
+                 permission_handler={} resource_request_handler={} filter_list={} disable_lna_features={}",
                 exp.permission_handler,
                 exp.resource_request_handler,
+                exp.filter_list.is_some(),
                 exp.disable_lna_features
             );
         }
         if exp.resource_request_handler {
-            crate::blocking::initialize();
+            crate::blocking::initialize_from(exp.filter_list.clone());
         }
 
         let mut app = self.0.app.borrow_mut();
@@ -315,6 +316,7 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
     } else {
         handlers::WinExperimentFlags::default()
     };
+    let disable_lna_features = experiments.disable_lna_features;
     handlers::set_experiment_flags(experiments);
 
     let mut app = GpuiCefWinApp::new(AppConfig {
@@ -324,7 +326,7 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
         log_to_stderr: options.log_to_stderr && options.log_file.is_none(),
         spellcheck_languages: options.spellcheck_languages.clone(),
         plain_arguments,
-        disable_lna_features: experiments.disable_lna_features,
+        disable_lna_features,
     });
 
     // If this process is a CEF subprocess (renderer, GPU, utility, etc.) and
@@ -387,6 +389,9 @@ pub struct WindowsSmokeState {
     pub first_load_end_ms: Option<u64>,
     pub exp_permission_calls: u64,
     pub exp_resource_request_calls: u64,
+    pub exp_filter_enabled: bool,
+    pub exp_filter_blocked: u64,
+    pub exp_filter_allowed: u64,
 }
 
 /// Captured RGBA pixels of a Windows top-level window's client area, used only
@@ -822,6 +827,9 @@ impl Webview {
             first_load_end_ms: self.shared.first_load_end_ms(),
             exp_permission_calls: handlers::exp_permission_calls(),
             exp_resource_request_calls: handlers::exp_resource_request_calls(),
+            exp_filter_enabled: crate::blocking::enabled(),
+            exp_filter_blocked: crate::blocking::counts().map_or(0, |(blocked, _)| blocked),
+            exp_filter_allowed: crate::blocking::counts().map_or(0, |(_, allowed)| allowed),
         }
     }
 

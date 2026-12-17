@@ -117,11 +117,13 @@ pub(crate) struct AppConfig {
 /// Test-only startup toggles for the Windows navigation-stall experiment matrix
 /// (`docs/research/windows-nav-stall.md`). Read only when
 /// `RuntimeOptions::dev_switches` is true (never in signed releases) and all
-/// default to `false`, leaving default/product behaviour completely unchanged.
-#[derive(Clone, Copy, Debug, Default)]
+/// default to `false` / `None`, leaving default/product behaviour completely
+/// unchanged.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct WinExperimentFlags {
     pub(crate) permission_handler: bool,
     pub(crate) resource_request_handler: bool,
+    pub(crate) filter_list: Option<std::path::PathBuf>,
     pub(crate) disable_lna_features: bool,
 }
 
@@ -133,17 +135,25 @@ impl WinExperimentFlags {
     }
 
     pub(crate) fn from_env() -> Self {
+        let filter_list = std::env::var_os("ORBIT_DEV_WIN_EXP_FILTER_LIST")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
         Self {
             permission_handler: Self::env_enabled("ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER"),
+            // A test-only filter list implies wiring the blocking request handler hook.
             resource_request_handler: Self::env_enabled(
                 "ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER",
-            ),
+            ) || filter_list.is_some(),
+            filter_list,
             disable_lna_features: Self::env_enabled("ORBIT_DEV_WIN_EXP_DISABLE_LNA"),
         }
     }
 
-    pub(crate) fn any(self) -> bool {
-        self.permission_handler || self.resource_request_handler || self.disable_lna_features
+    pub(crate) fn any(&self) -> bool {
+        self.permission_handler
+            || self.resource_request_handler
+            || self.filter_list.is_some()
+            || self.disable_lna_features
     }
 }
 
@@ -155,8 +165,8 @@ pub(crate) fn set_experiment_flags(flags: WinExperimentFlags) {
     let _ = WIN_EXPERIMENTS.set(flags);
 }
 
-pub(crate) fn experiment_flags() -> WinExperimentFlags {
-    WIN_EXPERIMENTS.get().copied().unwrap_or_default()
+pub(crate) fn experiment_flags() -> &'static WinExperimentFlags {
+    WIN_EXPERIMENTS.get_or_init(WinExperimentFlags::default)
 }
 
 pub(crate) fn exp_permission_calls() -> u64 {
@@ -1471,10 +1481,13 @@ wrap_request_handler! {
     }
 }
 
-/// Test-only `RequestHandler` variant enabled solely by
-/// `ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER=1` (with `dev_switches=true`).
-/// Mirrors commit `a240f3a05` (delegates to `crate::blocking`, returning `None`
-/// when `RB_CEF_FILTER_LIST` is unset) while counting IO-thread invocations.
+// Test-only `RequestHandler` variant enabled solely by
+// `ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER=1` or
+// `ORBIT_DEV_WIN_EXP_FILTER_LIST=<path>` (with `dev_switches=true`).
+// Mirrors commit `a240f3a05`: delegates to `crate::blocking` (returning `None`
+// when no filter list is loaded, or matching against `ContentFilter` and
+// returning `CancelResource` when `ORBIT_DEV_WIN_EXP_FILTER_LIST` is set)
+// while counting IO-thread invocations.
 wrap_request_handler! {
     pub(crate) struct GpuiCefWinRequestHandlerWithHook {
         shared: Rc<Shared>,

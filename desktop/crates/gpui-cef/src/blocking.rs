@@ -75,7 +75,7 @@ pub(crate) fn initialize() {
     initialize_from(std::env::var_os("RB_CEF_FILTER_LIST").map(Into::into));
 }
 
-fn initialize_from(path: Option<std::path::PathBuf>) {
+pub(crate) fn initialize_from(path: Option<std::path::PathBuf>) {
     let Some(path) = path else {
         return;
     };

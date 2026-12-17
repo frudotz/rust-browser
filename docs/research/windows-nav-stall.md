@@ -28,10 +28,11 @@ Implemented inside the single `windows` job in `.github/workflows/desktop-window
 
 Test-only startup toggles (read only when `RuntimeOptions::dev_switches` is true — never in signed releases — and all default to OFF):
 
-| Env variable | Default | Effect when `=1` |
+| Env variable | Default | Effect when set |
 |---|---|---|
 | `ORBIT_DEV_WIN_EXP_PERMISSION_HANDLER` | off | Returns `Some(GpuiCefWinExpPermissionHandler)` from `Client::permission_handler()` (mirrors `448826588`, logs + counts calls) |
-| `ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER` | off | Calls `crate::blocking::initialize()` and instantiates `GpuiCefWinRequestHandlerWithHook` (mirrors `a240f3a05`, returns `None`, counts IO-thread calls) |
+| `ORBIT_DEV_WIN_EXP_RESOURCE_REQUEST_HANDLER` | off | Calls `crate::blocking::initialize_from(None)` (unless `ORBIT_DEV_WIN_EXP_FILTER_LIST` is set) and instantiates `GpuiCefWinRequestHandlerWithHook` (mirrors `a240f3a05`, counts IO-thread calls) |
+| `ORBIT_DEV_WIN_EXP_FILTER_LIST` | off | Loads the given adblock-format filter list into `crate::blocking` and wires `GpuiCefWinRequestHandlerWithHook` so matching subresources return `CancelResource` (`ReturnValue::CANCEL`) on CEF's IO thread |
 | `ORBIT_DEV_WIN_EXP_DISABLE_LNA` | off | Appends `--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessSendPreflights` in the browser process (test-only; never enabled in product) |
 | `ORBIT_DEV_WINDOWS_SMOKE_NAV_ONLY` | off | Lightweight smoke probe measuring `ttfl_ms` (elapsed ms from `on_after_created` to first non-blank, non-`chrome-error://` `on_load_start`) |
 
@@ -111,3 +112,26 @@ mod impl_cef_request_handler_t {
 - The permission handler alone stalls navigation to BOTH the local and the public page, so H1 (loopback-only / LNA) is refuted for this handler. Disabling LNA checks makes the stall disappear, so LNA-related network checks still take part.
 - The resource-request handler returning `None` does not stall in any cell. "both" did not stall either, so the effect depends on the handler combination (H2-like), not on a single handler.
 - Caveat: one run per cell; the earlier ad-block stall used a real blocking handler, which this matrix did not exercise. Treat as a lead and repeat before acting.
+
+## WP-1h Extended 3x Matrix (Real Blocking Handler + Flakiness Check)
+
+Extends `.github/workflows/desktop-windows.yml` with 4 real-blocking cells (`+blocking-handler/{local,public}` and `+blocking-handler+permission-handler/{local,public}`) using `ORBIT_DEV_WIN_EXP_FILTER_LIST` with a tiny adblock rule list (`/rb-ad.js$script`, `/rb-ad.png$image`, `/rb-ws$websocket`, `||ads.example.invalid^`) and synchronous allowed+blocked subresource `<script>` tags on the local fixture so `CancelResource` (`ReturnValue::CANCEL`) is verified before `on_load_end`. All 14 cells run 3 interleaved rounds (`rep=1/3..3/3`, 42 isolated runs total). Product/default Windows builds keep `RB_CEF_FILTER_LIST` unwired until a 3/3 reliable combo is confirmed by CI.
+
+> Populate from `=== MATRIX SUMMARY ===` (`MATRIX_CELL` lines):
+
+| Cell | Target | `pass` | `verdict` | `ttfl_ms` `[r1,r2,r3]` | `filter_on` | `blocked` | `allowed` | Notes / Reasons |
+|---|---|:---:|:---:|---|:---:|---|---|---|
+| `baseline/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `baseline/public` | public | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `+permission-handler/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `+permission-handler/public` | public | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `+resource-request-handler(None)/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `+resource-request-handler(None)/public` | public | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `both/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `both/public` | public | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `+blocking-handler/local` | local | _TBD_ | _TBD_ | _TBD_ | true | _TBD_ | _TBD_ | Real `crate::blocking` (`CancelResource` on `/rb-ad.js`) |
+| `+blocking-handler/public` | public | _TBD_ | _TBD_ | _TBD_ | true | _TBD_ | _TBD_ | Real `crate::blocking` |
+| `+blocking-handler+permission-handler/local` | local | _TBD_ | _TBD_ | _TBD_ | true | _TBD_ | _TBD_ | Real `crate::blocking` + `PermissionHandler` |
+| `+blocking-handler+permission-handler/public` | public | _TBD_ | _TBD_ | _TBD_ | true | _TBD_ | _TBD_ | Real `crate::blocking` + `PermissionHandler` |
+| `+permission-handler+disable-lna/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |
+| `both+disable-lna/local` | local | _TBD_ | _TBD_ | _TBD_ | false | _TBD_ | _TBD_ | |

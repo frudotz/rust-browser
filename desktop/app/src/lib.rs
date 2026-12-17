@@ -797,13 +797,16 @@ mod windows_smoke {
     ) {
         let line = format!(
             "WINDOWS_SMOKE_NAV cell={cell} ttfl_ms={} load_end_ms={} loading_state_ms={} \
-             ok={ok} reason={reason} perm_calls={} rr_calls={} pump_ticks={} \
-             has_browser={} is_loading={} loaded_url={:?}",
+             ok={ok} reason={reason} perm_calls={} rr_calls={} filter_on={} blocked={} allowed={} \
+             pump_ticks={} has_browser={} is_loading={} loaded_url={:?}",
             format_opt_ms(state.ttfl_ms),
             format_opt_ms(state.first_load_end_ms),
             format_opt_ms(state.first_loading_state_ms),
             state.exp_permission_calls,
             state.exp_resource_request_calls,
+            state.exp_filter_enabled,
+            state.exp_filter_blocked,
+            state.exp_filter_allowed,
             state.pump_ticks,
             state.has_browser,
             state.is_loading,

@@ -1328,6 +1328,26 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        /// Opt-in subresource blocking (`RB_CEF_FILTER_LIST`, off by default).
+        /// On CEF's IO thread; see [`crate::blocking`].
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            crate::blocking::resource_request_handler(
+                frame.as_deref(),
+                request.as_deref(),
+                is_navigation != 0,
+                request_initiator,
+            )
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,

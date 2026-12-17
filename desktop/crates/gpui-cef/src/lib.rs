@@ -44,6 +44,7 @@
 // Only the CEF backend has a DevTools pipe to route; elsewhere it is here for
 // its types and its tests.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod blocking;
 mod devtools_router;
 mod options;
 mod page;

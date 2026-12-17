@@ -10,6 +10,10 @@ gpui.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde_json = "1"
+# Permissive (not GPL) crate reused for its adblock-rust matcher. It also pulls
+# rb-core, httparse and friends; only `rb_net_proxy::filter` is used. The
+# dependency points one way only: desktop (GPL) -> core, never the reverse.
+rb-net-proxy = { path = "../../../crates/rb-net-proxy" }
 
 [dev-dependencies]
 # The usage example in the crate docs starts the app the way an app does.

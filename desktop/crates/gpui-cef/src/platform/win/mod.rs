@@ -187,8 +187,6 @@ impl Runtime {
             settings.accept_language_list = languages.as_str().into();
         }
 
-        // Opt-in content filter, built before CEF starts its IO thread.
-        crate::blocking::initialize();
         let mut app = self.0.app.borrow_mut();
         if initialize(
             Some(&self.0.main_args),

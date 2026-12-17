@@ -17,21 +17,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{AsyncApp, WeakEntity};
+use gpui::{AppContext as _, AsyncApp, WeakEntity};
 use windows::{
     core::PCWSTR,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostMessageW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, KillTimer, PostMessageW,
             RegisterClassW, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_TIMER, WNDCLASSW,
             HWND_MESSAGE,
         },
     },
 };
 
-use super::{handlers::Shared, Webview};
+use super::{
+    handlers::{self, Shared},
+    Webview,
+};
 
 /// Regular pump cadence (~60 Hz) while active.
 const TICK_INTERVAL_MS: u32 = 16;
@@ -113,6 +116,49 @@ thread_local! {
     static RUNTIME_LISTENER: RefCell<Option<RuntimeListener>> = const { RefCell::new(None) };
     static IN_WORK: Cell<bool> = const { Cell::new(false) };
     static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static PENDING_DISPOSALS: RefCell<Vec<Rc<Shared>>> = const { RefCell::new(Vec::new()) };
+    static PENDING_DESTROYS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Queues a closing browser to be hidden and force-closed on the pump outside
+/// GPUI's `Window`/`App` borrows.
+pub(crate) fn dispose_browser(shared: Rc<Shared>) {
+    PENDING_DISPOSALS.with(|slot| slot.borrow_mut().push(shared));
+    schedule(0);
+}
+
+/// Queues a CEF child `HWND` to be destroyed on the pump after `do_close`
+/// returns `1`, so CEF tears down the tab browser (`WM_DESTROY` ->
+/// `on_before_close`) without posting `WM_CLOSE` to GPUI's top-level window.
+pub(crate) fn destroy_hwnd(child_hwnd: isize, parent_hwnd: isize) {
+    if child_hwnd == 0 {
+        return;
+    }
+    PENDING_DESTROYS.with(|slot| slot.borrow_mut().push((child_hwnd, parent_hwnd)));
+    schedule(0);
+}
+
+fn flush_disposals() {
+    let disposals = PENDING_DISPOSALS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    for shared in disposals {
+        shared.force_close();
+    }
+}
+
+fn flush_destroys() {
+    let destroys = PENDING_DESTROYS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    for (child_hwnd, parent_hwnd) in destroys {
+        handlers::reclaim_focus_to_parent(child_hwnd, parent_hwnd);
+        let hwnd = HWND(child_hwnd as *mut c_void);
+        // SAFETY: `child_hwnd` is a CEF child window created on this UI thread;
+        // destroying it sends `WM_DESTROY` only to the child, triggering CEF's
+        // `on_before_close` without closing the parent GPUI window.
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
 }
 
 pub(crate) struct Registration {
@@ -244,19 +290,26 @@ pub(crate) fn shutdown() {
     for shared in &shared_list {
         shared.force_close();
     }
+    flush_disposals();
 
-    // Pump CEF briefly so `on_before_close` callbacks complete before shutdown.
+    // Pump CEF briefly so `do_close` -> `DestroyWindow(child)` -> `on_before_close`
+    // callbacks complete before `cef::shutdown()`.
     let deadline = Instant::now() + QUIT_TIMEOUT;
     while OPEN_BROWSERS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        flush_disposals();
         cef::do_message_loop_work();
+        flush_destroys();
         std::thread::sleep(Duration::from_millis(10));
     }
 
     // Release any browser references that did not finish closing before timeout
     // so no CEF RefPtr is dropped after `cef::shutdown()`.
-    for shared in shared_list {
+    let remaining_disposals =
+        PENDING_DISPOSALS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    for shared in shared_list.into_iter().chain(remaining_disposals) {
         shared.set_browser(None);
     }
+    flush_destroys();
 
     // Destroy the pump window before `cef::shutdown()`.
     PUMP.with(|slot| {
@@ -329,11 +382,15 @@ fn do_pump_tick() {
 
     PUMP_TICKS.fetch_add(1, Ordering::Relaxed);
     crate::guard("Windows CEF message loop tick", || {
+        flush_disposals();
         flush_native_views();
         cef::do_message_loop_work();
+        flush_destroys();
         flush_native_views();
         drain_runtime_events();
         drain_webview_updates();
+        flush_disposals();
+        flush_native_views();
     });
 
     IN_WORK.set(false);
@@ -391,6 +448,26 @@ fn drain_webview_updates() {
     });
 
     for (shared, webview, mut cx) in snapshot {
+        let page_got_focus = shared.take_page_got_focus();
+        let shortcuts = shared.take_shortcuts();
+        if page_got_focus || !shortcuts.is_empty() {
+            let target = shared.window();
+            let webview_ref = webview.clone();
+            let _ = cx.update_window(target, |_, window, cx| {
+                if page_got_focus {
+                    if let Some(view) = webview_ref.upgrade() {
+                        let focus = view.read(cx).focus_handle.clone();
+                        if !focus.is_focused(window) {
+                            window.focus(&focus, cx);
+                        }
+                    }
+                }
+                for keystroke in shortcuts {
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+            });
+        }
+
         let messages = shared.take_messages();
         let events = shared.take_events();
         let dirty = shared.take_dirty();

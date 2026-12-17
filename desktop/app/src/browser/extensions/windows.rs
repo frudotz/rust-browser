@@ -279,7 +279,7 @@ impl Hub {
                         cx,
                         WebviewOptions {
                             windowed: true,
-                            reserved_shortcuts: vec!["cmd-w".to_string()],
+                            reserved_shortcuts: vec![crate::actions::CLOSE_TAB_SHORTCUT.to_string()],
                             ..page_options
                         },
                     )

@@ -12,16 +12,89 @@ use std::{
 };
 
 use cef::{rc::Rc as _, *};
+use gpui::{AnyWindowHandle, Keystroke};
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE,
-        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
+    UI::{
+        Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus},
+        WindowsAndMessaging::{
+            GetWindowLongPtrW, IsChild, IsWindow, SetParent, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+            SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
+        },
     },
 };
 
 use super::pump;
+
+thread_local! {
+    /// Shortcuts reserved across every page (see `Runtime::reserve_shortcuts`).
+    static EVERY_PAGE_SHORTCUTS: RefCell<Vec<Keystroke>> = const { RefCell::new(Vec::new()) };
+    /// Shortcuts reserved only until the user types into a page field
+    /// (see `Runtime::reserve_until_typing`).
+    static UNTIL_TYPING_SHORTCUTS: RefCell<Vec<Keystroke>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn set_every_page_shortcuts(shortcuts: Vec<Keystroke>) {
+    EVERY_PAGE_SHORTCUTS.with(|slot| *slot.borrow_mut() = shortcuts);
+}
+
+pub(crate) fn set_until_typing_shortcuts(shortcuts: Vec<Keystroke>) {
+    UNTIL_TYPING_SHORTCUTS.with(|slot| *slot.borrow_mut() = shortcuts);
+}
+
+pub(crate) fn has_until_typing_shortcuts() -> bool {
+    UNTIL_TYPING_SHORTCUTS.with(|slot| !slot.borrow().is_empty())
+}
+
+pub(crate) fn typed_into_a_page() {
+    UNTIL_TYPING_SHORTCUTS.with(|slot| slot.borrow_mut().clear());
+}
+
+fn matches_shortcut(list: &[Keystroke], candidate: &Keystroke) -> bool {
+    list.iter()
+        .any(|reserved| reserved.modifiers == candidate.modifiers && reserved.key == candidate.key)
+}
+
+/// Returns true if `candidate` equals `ancestor` or is a Win32 child/descendant
+/// of `ancestor`.
+pub(crate) fn is_hwnd_or_descendant(ancestor: isize, candidate: isize) -> bool {
+    if ancestor == 0 || candidate == 0 {
+        return false;
+    }
+    if ancestor == candidate {
+        return true;
+    }
+    // SAFETY: read-only Win32 window hierarchy check on UI thread handles.
+    unsafe { IsChild(HWND(ancestor as *mut c_void), HWND(candidate as *mut c_void)).as_bool() }
+}
+
+/// Moves Win32 keyboard focus back from `child_hwnd` (or any descendant such
+/// as `Chrome_RenderWidgetHostHWND`) to `parent_hwnd` when `parent_hwnd` is
+/// still the thread's active window.
+pub(crate) fn reclaim_focus_to_parent(child_hwnd: isize, parent_hwnd: isize) {
+    if child_hwnd == 0 || parent_hwnd == 0 {
+        return;
+    }
+    // SAFETY: UI thread Win32 focus inspection/transfer between handles owned
+    // by this process. Never steal focus if another window in this thread
+    // (such as the command bar popup) is active.
+    unsafe {
+        let focused = GetFocus();
+        if !is_hwnd_or_descendant(child_hwnd, focused.0 as isize) {
+            return;
+        }
+        let parent = HWND(parent_hwnd as *mut c_void);
+        if !IsWindow(Some(parent)).as_bool() {
+            return;
+        }
+        let active = GetActiveWindow();
+        if active.0.is_null() || active == parent {
+            let _ = SetFocus(Some(parent));
+        }
+    }
+}
 
 /// Process-wide settings forwarded into `cef::App`.
 #[derive(Clone)]
@@ -54,6 +127,7 @@ pub(crate) struct PhysicalRect {
 /// Shared state between a [`super::Webview`] and its CEF callbacks on the UI thread.
 pub(crate) struct Shared {
     browser: RefCell<Option<Browser>>,
+    window: Cell<AnyWindowHandle>,
     child_hwnd: Cell<isize>,
     parent_hwnd: Cell<isize>,
     url: RefCell<String>,
@@ -70,12 +144,18 @@ pub(crate) struct Shared {
     address_changes: Cell<u64>,
     console_messages: Cell<u64>,
     hidden: Cell<bool>,
+    closing: Cell<bool>,
+    wants_focus: Cell<bool>,
+    focus_dirty: Cell<bool>,
+    page_got_focus: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
     geometry_dirty: Cell<bool>,
     visibility_dirty: Cell<bool>,
     reparent_dirty: Cell<bool>,
     pending_url: RefCell<Option<String>>,
     message_source: Option<String>,
+    reserved_shortcuts: RefCell<Vec<Keystroke>>,
+    shortcuts: RefCell<Vec<Keystroke>>,
     messages: RefCell<Vec<String>>,
     events: RefCell<Vec<crate::WebviewEvent>>,
     dirty: Cell<bool>,
@@ -114,13 +194,16 @@ fn ensure_parent_clip_children(parent_hwnd: isize) {
 
 impl Shared {
     pub(crate) fn new(
+        window: AnyWindowHandle,
         initial_url: String,
         parent_hwnd: isize,
         hidden: bool,
         message_source: Option<String>,
+        reserved_shortcuts: Vec<Keystroke>,
     ) -> Self {
         Self {
             browser: RefCell::new(None),
+            window: Cell::new(window),
             child_hwnd: Cell::new(0),
             parent_hwnd: Cell::new(parent_hwnd),
             url: RefCell::new(initial_url),
@@ -137,15 +220,50 @@ impl Shared {
             address_changes: Cell::new(0),
             console_messages: Cell::new(0),
             hidden: Cell::new(hidden),
+            closing: Cell::new(false),
+            wants_focus: Cell::new(false),
+            focus_dirty: Cell::new(false),
+            page_got_focus: Cell::new(false),
             bounds: Cell::new(None),
             geometry_dirty: Cell::new(false),
             visibility_dirty: Cell::new(true),
             reparent_dirty: Cell::new(false),
             pending_url: RefCell::new(None),
             message_source,
+            reserved_shortcuts: RefCell::new(reserved_shortcuts),
+            shortcuts: RefCell::new(Vec::new()),
             messages: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn window(&self) -> AnyWindowHandle {
+        self.window.get()
+    }
+
+    pub(crate) fn set_window(&self, window: AnyWindowHandle) {
+        self.window.set(window);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.get()
+    }
+
+    pub(crate) fn begin_close(&self) {
+        self.closing.set(true);
+        self.hidden.set(true);
+        self.wants_focus.set(false);
+        self.focus_dirty.set(true);
+        self.visibility_dirty.set(true);
+    }
+
+    pub(crate) fn close_gracefully(&self) {
+        if let Some(host) = self.host() {
+            host.close_browser(0);
+            pump::schedule(0);
+        } else {
+            self.push_event(crate::WebviewEvent::CloseRequested);
         }
     }
 
@@ -192,6 +310,9 @@ impl Shared {
         }
         self.geometry_dirty.set(true);
         self.visibility_dirty.set(true);
+        if self.wants_focus.get() && !self.hidden.get() && !self.closing.get() {
+            self.focus_dirty.set(true);
+        }
         // Safe to flush immediately here: `on_after_created` / `on_before_close`
         // run inside `pump::do_pump_tick()` outside any GPUI `Window`/`App` borrow.
         self.flush_native();
@@ -215,9 +336,59 @@ impl Shared {
     }
 
     pub(crate) fn force_close(&self) {
+        self.begin_close();
+        let child = self.child_hwnd.get();
+        if child != 0 {
+            reclaim_focus_to_parent(child, self.parent_hwnd.get());
+            // SAFETY: `child` is a live CEF child HWND on this UI thread.
+            unsafe {
+                if IsWindow(Some(HWND(child as *mut c_void))).as_bool() {
+                    let _ = ShowWindow(HWND(child as *mut c_void), SW_HIDE);
+                }
+            }
+        }
         if let Some(host) = self.host() {
             host.close_browser(1);
+            pump::schedule(0);
         }
+    }
+
+    /// Records a GPUI focus change for this webview and schedules the pump to
+    /// update CEF / Win32 focus outside GPUI's `Window`/`App` borrows.
+    pub(crate) fn set_focus_target(&self, focused: bool) {
+        self.wants_focus.set(focused);
+        self.focus_dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn note_page_got_focus(&self) {
+        self.page_got_focus.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn take_page_got_focus(&self) -> bool {
+        self.page_got_focus.replace(false)
+    }
+
+    pub(crate) fn is_reserved_shortcut(&self, candidate: &Keystroke) -> bool {
+        matches_shortcut(&self.reserved_shortcuts.borrow(), candidate)
+            || EVERY_PAGE_SHORTCUTS.with(|slot| matches_shortcut(&slot.borrow(), candidate))
+            || UNTIL_TYPING_SHORTCUTS.with(|slot| matches_shortcut(&slot.borrow(), candidate))
+    }
+
+    pub(crate) fn push_shortcut(&self, keystroke: Keystroke) {
+        self.shortcuts.borrow_mut().push(keystroke);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn take_shortcuts(&self) -> Vec<Keystroke> {
+        std::mem::take(&mut *self.shortcuts.borrow_mut())
+    }
+
+    pub(crate) fn push_event(&self, event: crate::WebviewEvent) {
+        self.events.borrow_mut().push(event);
+        self.dirty.set(true);
+        pump::schedule(0);
     }
 
     /// Records the latest laid-out physical rect from GPUI's `prepaint` and
@@ -285,6 +456,34 @@ impl Shared {
         if self.visibility_dirty.replace(false) {
             self.apply_visibility();
         }
+        if self.focus_dirty.replace(false) {
+            self.apply_focus();
+        }
+    }
+
+    fn apply_focus(&self) {
+        let child = self.child_hwnd.get();
+        if child == 0 {
+            return;
+        }
+        let parent = self.parent_hwnd.get();
+        if self.closing.get() || self.hidden.get() || !self.wants_focus.get() {
+            if let Some(host) = self.host() {
+                host.set_focus(0);
+            }
+            reclaim_focus_to_parent(child, parent);
+            return;
+        }
+        // Only focus the CEF child HWND when another window in this thread
+        // (such as the floating command bar popup) is not currently active.
+        // SAFETY: read-only UI-thread query of the active window handle.
+        let active = unsafe { GetActiveWindow() };
+        let other_window_active = !active.0.is_null() && active.0 as isize != parent;
+        if !other_window_active {
+            if let Some(host) = self.host() {
+                host.set_focus(1);
+            }
+        }
     }
 
     fn apply_geometry(&self) {
@@ -330,6 +529,9 @@ impl Shared {
             return;
         }
         let hidden = self.hidden.get();
+        if hidden {
+            reclaim_focus_to_parent(child, self.parent_hwnd.get());
+        }
         let cmd = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
         // SAFETY: `child` is the live CEF child HWND on this UI thread.
         unsafe {
@@ -345,6 +547,9 @@ impl Shared {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 );
             }
+        }
+        if !hidden && self.wants_focus.get() && !self.closing.get() {
+            self.focus_dirty.set(true);
         }
         log::info!(
             "gpui-cef (win): set_visibility child_hwnd=0x{:x} hidden={hidden}",
@@ -649,15 +854,106 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             pump::note_browser_opened();
             self.shared.set_browser(browser.cloned());
+            if self.shared.is_closing() {
+                pump::dispose_browser(self.shared.clone());
+            }
         }
 
-        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
-            0
+        /// The GPUI window owns the top-level HWND; closing a browser closes
+        /// only its tab, never the parent window.
+        ///
+        /// Returning `0` on Windows causes CEF's `CloseHostWindow` to post
+        /// `WM_CLOSE` to `GetAncestor(child_hwnd, GA_ROOT)` (the GPUI window),
+        /// which would quit the whole app whenever the active tab is closed.
+        /// Instead:
+        /// - Before the app has dropped the webview (`!is_closing()`), emit
+        ///   `WebviewEvent::CloseRequested` and return `1`.
+        /// - Once the app is closing the tab (`is_closing()`), queue
+        ///   `DestroyWindow(child_hwnd)` on the pump and return `1`; Win32
+        ///   sends `WM_DESTROY` to CEF's child HWND alone and CEF fires
+        ///   `on_before_close` without touching the GPUI parent window.
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            if !self.shared.is_closing() {
+                self.shared.push_event(crate::WebviewEvent::CloseRequested);
+                return 1;
+            }
+            let child_hwnd = browser
+                .and_then(|browser| browser.host())
+                .map(|host| host.window_handle().0 as isize)
+                .filter(|&hwnd| hwnd != 0)
+                .unwrap_or_else(|| self.shared.child_hwnd());
+            if child_hwnd != 0 {
+                pump::destroy_hwnd(child_hwnd, self.shared.parent_hwnd());
+                1
+            } else {
+                0
+            }
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let child = self.shared.child_hwnd();
+            let parent = self.shared.parent_hwnd();
+            reclaim_focus_to_parent(child, parent);
             self.shared.set_browser(None);
             pump::note_browser_closed();
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    pub(crate) struct GpuiCefWinKeyboardHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            // Alloy pages have no browser chrome to exit fullscreen on Esc.
+            if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
+                let host = browser.and_then(|browser| browser.host());
+                if let Some(host) = host.filter(|host| host.is_fullscreen() != 0) {
+                    host.exit_fullscreen(1);
+                    return 1;
+                }
+            }
+            match super::input::shortcut_candidates(event.modifiers, event.windows_key_code)
+                .into_iter()
+                .find(|keystroke| self.shared.is_reserved_shortcut(keystroke))
+            {
+                Some(keystroke) => {
+                    self.shared.push_shortcut(keystroke);
+                    1
+                }
+                None => {
+                    if event.focus_on_editable_field != 0
+                        && !super::input::is_modifier_key(event.windows_key_code)
+                    {
+                        typed_into_a_page();
+                    }
+                    0
+                }
+            }
+        }
+    }
+}
+
+wrap_focus_handler! {
+    pub(crate) struct GpuiCefWinFocusHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            self.shared.note_page_got_focus();
         }
     }
 }
@@ -671,6 +967,15 @@ wrap_display_handler! {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let text = title.map(ToString::to_string).unwrap_or_default();
             self.shared.set_title(text);
+        }
+
+        fn on_fullscreen_mode_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            fullscreen: ::std::os::raw::c_int,
+        ) {
+            self.shared
+                .push_event(crate::WebviewEvent::Fullscreen(fullscreen != 0));
         }
 
         fn on_address_change(
@@ -804,6 +1109,8 @@ struct ClientHandlers {
     display: DisplayHandler,
     load: LoadHandler,
     request: RequestHandler,
+    keyboard: KeyboardHandler,
+    focus: FocusHandler,
 }
 
 wrap_client! {
@@ -827,6 +1134,14 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.handlers.request.clone())
         }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(self.handlers.keyboard.clone())
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(self.handlers.focus.clone())
+        }
     }
 }
 
@@ -836,7 +1151,9 @@ impl GpuiCefWinClient {
             life_span: GpuiCefWinLifeSpanHandler::new(shared.clone()),
             display: GpuiCefWinDisplayHandler::new(shared.clone()),
             load: GpuiCefWinLoadHandler::new(shared.clone()),
-            request: GpuiCefWinRequestHandler::new(shared),
+            request: GpuiCefWinRequestHandler::new(shared.clone()),
+            keyboard: GpuiCefWinKeyboardHandler::new(shared.clone()),
+            focus: GpuiCefWinFocusHandler::new(shared),
         })
     }
 }

@@ -16,6 +16,7 @@
 //!   ever added.
 
 mod handlers;
+mod input;
 mod pump;
 
 use std::{
@@ -36,18 +37,24 @@ use cef::{
 };
 use gpui::{
     div, prelude::*, App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Render, Style, Window,
+    InspectorElementId, LayoutId, Pixels, Render, Style, Subscription, Window,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
         DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
     },
     Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY},
-    UI::WindowsAndMessaging::{GetClientRect, PW_RENDERFULLCONTENT, WS_VISIBLE},
+    UI::{
+        Input::KeyboardAndMouse::{GetFocus, MapVirtualKeyW, MAPVK_VK_TO_VSC},
+        WindowsAndMessaging::{
+            GetClientRect, GetWindow, PostMessageW, GW_CHILD, PW_RENDERFULLCONTENT, WM_KEYDOWN,
+            WM_KEYUP, WS_VISIBLE,
+        },
+    },
 };
 
 use self::handlers::{AppConfig, GpuiCefWinApp, GpuiCefWinClient, PhysicalRect, Shared};
@@ -218,14 +225,28 @@ impl Runtime {
     /// Site permission clearing is not wired in the WP-0 spike.
     pub fn forget_site_permissions(&self, _url: &str) {}
 
-    /// Shortcut interception is deferred to WP-2 on Windows.
-    pub fn reserve_shortcuts(&self, _shortcuts: &[String]) {}
+    /// Keystrokes, in gpui binding syntax, intercepted from every page before
+    /// the page sees them, in addition to per-webview `reserved_shortcuts`.
+    pub fn reserve_shortcuts(&self, shortcuts: &[String]) {
+        let parsed = shortcuts
+            .iter()
+            .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
+            .collect();
+        handlers::set_every_page_shortcuts(parsed);
+    }
 
-    /// Shortcut interception is deferred to WP-2 on Windows.
-    pub fn reserve_until_typing(&self, _shortcuts: &[String]) {}
+    /// Keystrokes intercepted from every page until the user next types into
+    /// an editable field on a page (used for Ctrl+Z tab-close undo).
+    pub fn reserve_until_typing(&self, shortcuts: &[String]) {
+        let parsed = shortcuts
+            .iter()
+            .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
+            .collect();
+        handlers::set_until_typing_shortcuts(parsed);
+    }
 
     pub fn reserved_until_typing(&self) -> bool {
-        false
+        handlers::has_until_typing_shortcuts()
     }
 
     /// Shuts CEF down once `gpui::Application::run` returns.
@@ -312,6 +333,7 @@ fn parent_hwnd_from_window(window: &Window) -> Option<isize> {
 pub struct WindowsSmokeState {
     pub parent_hwnd: isize,
     pub child_hwnd: isize,
+    pub focused_hwnd: isize,
     pub bounds: Option<(i32, i32)>,
     pub child_rect: Option<(i32, i32, i32, i32)>,
     pub current_url: String,
@@ -472,6 +494,66 @@ pub fn capture_windows_client_rgba(hwnd: isize) -> Result<WindowsWindowCapture, 
     }
 }
 
+/// Number of currently open CEF browsers tracked by the Windows pump.
+pub fn windows_open_browsers() -> usize {
+    pump::stats().open_browsers
+}
+
+/// Returns true if `candidate` equals `ancestor` or is a Win32 descendant of
+/// `ancestor`.
+pub fn is_windows_descendant(ancestor: isize, candidate: isize) -> bool {
+    handlers::is_hwnd_or_descendant(ancestor, candidate)
+}
+
+/// Posts a synthetic Win32 `WM_KEYDOWN` + `WM_KEYUP` pair to the CEF child
+/// window owning keyboard focus (or its first child / `child_hwnd`), so it
+/// traverses GPUI's `GetMessageW` -> `translate_accelerator` ->
+/// `TranslateMessage` -> `DispatchMessageW` loop end-to-end.
+pub fn post_windows_key_to_webview(
+    child_hwnd: isize,
+    vk: u16,
+    extended: bool,
+) -> Result<isize, String> {
+    if child_hwnd == 0 {
+        return Err("post_windows_key_to_webview called with null child HWND".into());
+    }
+    // SAFETY: UI-thread Win32 queries and `PostMessageW` targeting handles
+    // owned by this process's CEF child window hierarchy.
+    unsafe {
+        let focused = GetFocus().0 as isize;
+        let target_raw = if handlers::is_hwnd_or_descendant(child_hwnd, focused) {
+            focused
+        } else {
+            let first_child = GetWindow(HWND(child_hwnd as *mut c_void), GW_CHILD)
+                .map(|hwnd| hwnd.0 as isize)
+                .unwrap_or(0);
+            if first_child != 0 {
+                first_child
+            } else {
+                child_hwnd
+            }
+        };
+        let target = HWND(target_raw as *mut c_void);
+        let scancode = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) & 0xFF;
+        let ext_bit: usize = if extended { 1 << 24 } else { 0 };
+        let down_lparam = LPARAM((1usize | ((scancode as usize) << 16) | ext_bit) as isize);
+        let up_lparam = LPARAM(
+            (1usize | ((scancode as usize) << 16) | ext_bit | (1usize << 30) | (1usize << 31))
+                as isize,
+        );
+        PostMessageW(
+            Some(target),
+            WM_KEYDOWN,
+            WPARAM(usize::from(vk)),
+            down_lparam,
+        )
+        .map_err(|err| format!("PostMessageW(WM_KEYDOWN, vk=0x{vk:x}) failed: {err}"))?;
+        PostMessageW(Some(target), WM_KEYUP, WPARAM(usize::from(vk)), up_lparam)
+            .map_err(|err| format!("PostMessageW(WM_KEYUP, vk=0x{vk:x}) failed: {err}"))?;
+        Ok(target_raw)
+    }
+}
+
 impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
 
 /// A CEF `RuntimeStyle::ALLOY` browser hosted as a Win32 child `HWND` inside a
@@ -480,19 +562,29 @@ pub struct Webview {
     shared: Rc<Shared>,
     focus_handle: FocusHandle,
     _pump: pump::Registration,
+    _focus_subscriptions: [Subscription; 2],
 }
 
 impl Webview {
     /// Creates a child-`HWND` CEF Alloy browser parented to `window`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>, options: WebviewOptions) -> Self {
         let parent_hwnd = parent_hwnd_from_window(window).unwrap_or(0);
+        let reserved_shortcuts = options
+            .reserved_shortcuts
+            .iter()
+            .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
+            .collect();
         let shared = Rc::new(Shared::new(
+            window.window_handle(),
             options.url.clone(),
             parent_hwnd,
             options.hidden,
             options.message_source.clone(),
+            reserved_shortcuts,
         ));
         let registration = pump::register(shared.clone(), cx.weak_entity(), cx.to_async());
+        let focus_handle = cx.focus_handle();
+        let focus_subscriptions = Self::follow_focus(&focus_handle, window, cx);
 
         if parent_hwnd == 0 {
             log::error!("gpui-cef (win): could not obtain Win32 HWND from GPUI window");
@@ -546,9 +638,27 @@ impl Webview {
 
         Self {
             shared,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             _pump: registration,
+            _focus_subscriptions: focus_subscriptions,
         }
+    }
+
+    /// Synchronizes GPUI focus changes with CEF's `BrowserHost::set_focus` and
+    /// Win32 child/parent `HWND` focus.
+    fn follow_focus(
+        focus_handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        [
+            cx.on_focus_in(focus_handle, window, |this, _, _| {
+                this.shared.set_focus_target(true);
+            }),
+            cx.on_focus_out(focus_handle, window, |this, _, _, _| {
+                this.shared.set_focus_target(false);
+            }),
+        ]
     }
 
     pub fn target_id(&self) -> Option<String> {
@@ -641,9 +751,12 @@ impl Webview {
             .as_ref()
             .and_then(ImplBrowser::main_frame)
             .map(|frame| CefStringUtf16::from(&frame.url()).to_string());
+        // SAFETY: UI-thread read-only query of the focused HWND.
+        let focused_hwnd = unsafe { GetFocus().0 as isize };
         WindowsSmokeState {
             parent_hwnd: self.shared.parent_hwnd(),
             child_hwnd: self.shared.child_hwnd(),
+            focused_hwnd,
             bounds: self.shared.bounds().map(|rect| (rect.width, rect.height)),
             child_rect: self
                 .shared
@@ -803,13 +916,15 @@ impl Webview {
     pub fn set_corner_radius(&mut self, _radius: gpui::Pixels) {}
 
     pub fn move_to_window(&self, window: &Window) {
+        self.shared.set_window(window.window_handle());
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
             self.shared.reparent(parent_hwnd);
         }
     }
 
-    pub fn settle_in_window(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    pub fn settle_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to_window(window);
+        self._focus_subscriptions = Self::follow_focus(&self.focus_handle, window, cx);
     }
 
     pub fn is_moving(&self) -> bool {
@@ -855,12 +970,14 @@ impl Webview {
     }
 
     pub fn close_gracefully(&self) {
-        if let Some(host) = self.shared.host() {
-            let _ = host.try_close_browser();
-        }
+        self.shared.close_gracefully();
     }
 
-    pub fn exit_fullscreen(&self) {}
+    pub fn exit_fullscreen(&self) {
+        if let Some(host) = self.shared.host() {
+            host.exit_fullscreen(1);
+        }
+    }
 
     pub fn print(&self) {
         if let Some(host) = self.shared.host() {
@@ -908,7 +1025,11 @@ impl Webview {
 
 impl Drop for Webview {
     fn drop(&mut self) {
-        self.shared.force_close();
+        if pump::is_shut_down() {
+            return;
+        }
+        self.shared.begin_close();
+        pump::dispose_browser(self.shared.clone());
     }
 }
 
@@ -976,6 +1097,7 @@ impl Element for WebviewBoundsTracker {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        self.shared.set_window(window.window_handle());
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
             self.shared.reparent(parent_hwnd);
         }

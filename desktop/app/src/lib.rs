@@ -664,17 +664,28 @@ mod windows_smoke {
         time::{Duration, Instant},
     };
 
-    use gpui::App;
+    use gpui::{App, Focusable as _};
 
     use crate::browser::WindowStart;
 
-    const DEFAULT_TIMEOUT_SECS: u64 = 30;
+    const DEFAULT_TIMEOUT_SECS: u64 = 45;
     const SMOKE_PREFIX: &str = "windows-smoke:";
+    const SMOKE_TYPED_PREFIX: &str = "windows-smoke-typed:";
     const SMOKE_TITLE: &str = "orbit-win-smoke";
-    const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body></body>";
+    const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body><input id=smoke-input autofocus style='position:fixed;top:4px;left:4px;background:%23ff00ff;border:0;outline:0'></body>";
     const CEF_LOG_TAIL_LINES: usize = 120;
     const BEACON_INSET_PX: i32 = 8;
     const MIN_BEACON_PIXELS: usize = 1000;
+    /// Synthetic Win32 keystrokes ("orbt", ArrowLeft, "i" -> "orbit") sent via
+    /// `PostMessageW(WM_KEYDOWN/WM_KEYUP)` through GPUI's real message loop.
+    const SMOKE_KEYS: &[(u16, bool)] = &[
+        (0x4F, false), // 'o'
+        (0x52, false), // 'r'
+        (0x42, false), // 'b'
+        (0x54, false), // 't'
+        (0x25, true),  // VK_LEFT (extended)
+        (0x49, false), // 'i'
+    ];
 
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
@@ -891,23 +902,110 @@ mod windows_smoke {
         }
     }
 
+    fn parse_typed_ack(payload: &str) -> Option<(String, bool, String)> {
+        let rest = payload.strip_prefix(SMOKE_TYPED_PREFIX)?;
+        let mut parts = rest.splitn(3, ':');
+        let value = parts.next()?.to_string();
+        let arrow_left = parts.next()? == "true";
+        let post_status = parts.next()?.to_string();
+        Some((value, arrow_left, post_status))
+    }
+
+    struct BeaconSummary {
+        viewport: (u32, u32),
+        bounds: (i32, i32),
+        child_rect: (i32, i32, i32, i32),
+        parent_hwnd: isize,
+        child_hwnd: isize,
+        subprocess: Option<String>,
+        capture_method: &'static str,
+        matched: usize,
+        total: usize,
+        pct: f64,
+        screenshot: String,
+    }
+
+    enum SmokeStage {
+        WaitBeacon,
+        SendKeys {
+            beacon: BeaconSummary,
+            started_at: Instant,
+            next_key: usize,
+            last_focus_try: Option<Instant>,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+        },
+        WaitTypedAck {
+            beacon: BeaconSummary,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+        },
+        WaitSecondTabReady {
+            beacon: BeaconSummary,
+            tab1_id: u64,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+        },
+        WaitSecondTabClosed {
+            beacon: BeaconSummary,
+            tab1_id: u64,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+            settled_since: Option<Instant>,
+        },
+        WaitLastTabClosed {
+            beacon: BeaconSummary,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            key_target_hwnd: isize,
+            focus_matched: bool,
+            settled_since: Option<Instant>,
+        },
+    }
+
+    impl SmokeStage {
+        fn name(&self) -> &'static str {
+            match self {
+                Self::WaitBeacon => "wait-beacon",
+                Self::SendKeys { .. } => "send-keys",
+                Self::WaitTypedAck { .. } => "wait-typed-ack",
+                Self::WaitSecondTabReady { .. } => "wait-second-tab-ready",
+                Self::WaitSecondTabClosed { .. } => "wait-second-tab-closed",
+                Self::WaitLastTabClosed { .. } => "wait-last-tab-closed",
+            }
+        }
+    }
+
     fn dump_timeout_diagnostics(
         reason: &str,
+        stage: &str,
         state: &gpui_cef::WindowsSmokeState,
         frame_ok: bool,
         viewport: Option<(u32, u32)>,
+        typed_ack: Option<&(String, bool, String)>,
+        tab_count: usize,
+        active_tab: Option<u64>,
         capture_note: &str,
     ) {
         let line = format!(
-            "{reason} gpui_frame={frame_ok} parent_hwnd=0x{:x} child_hwnd=0x{:x} bounds={:?} \
-             child_rect={:?} loaded_url={:?} load_started_url={:?} main_frame_url={:?} current_url={:?} \
-             is_loading={} browser_is_loading={:?} document_available={} \
-             loading_state_changes={} address_changes={} console_messages={} \
+            "{reason} stage={stage} gpui_frame={frame_ok} parent_hwnd=0x{:x} child_hwnd=0x{:x} \
+             focused_hwnd=0x{:x} bounds={:?} child_rect={:?} loaded_url={:?} load_started_url={:?} \
+             main_frame_url={:?} current_url={:?} is_loading={} browser_is_loading={:?} \
+             document_available={} loading_state_changes={} address_changes={} console_messages={} \
              last_load_error={:?} render_process_terminated={:?} \
              pump_hwnd=0x{:x} pump_ticks={} schedule_calls={} open_browsers={} \
-             has_browser={} subprocess={:?} viewport={:?} capture=({capture_note})",
+             has_browser={} subprocess={:?} viewport={:?} typed_ack={typed_ack:?} \
+             tab_count={tab_count} active_tab={active_tab:?} capture=({capture_note})",
             state.parent_hwnd,
             state.child_hwnd,
+            state.focused_hwnd,
             state.bounds,
             state.child_rect,
             state.loaded_url,
@@ -925,7 +1023,7 @@ mod windows_smoke {
             state.pump_hwnd,
             state.pump_ticks,
             state.schedule_calls,
-            state.open_browsers,
+            gpui_cef::windows_open_browsers(),
             state.has_browser,
             state.browser_subprocess_path,
             viewport
@@ -955,10 +1053,12 @@ mod windows_smoke {
         let finished = Arc::new(AtomicBool::new(false));
         let gpui_frame = Arc::new(AtomicBool::new(false));
         let js_viewport = Arc::new(Mutex::new(None::<(u32, u32)>));
+        let typed_ack = Arc::new(Mutex::new(None::<(String, bool, String)>));
 
         let gpui_frame_cb = gpui_frame.clone();
         let js_viewport_cb = js_viewport.clone();
-        let webview = window_handle
+        let typed_ack_cb = typed_ack.clone();
+        let webview_weak = window_handle
             .update(cx, |this, window, cx| {
                 window.on_next_frame(move |_, _| {
                     gpui_frame_cb.store(true, Ordering::Release);
@@ -966,23 +1066,28 @@ mod windows_smoke {
                 let webview = this.active_webview_for_smoke();
                 if let Some(ref view) = webview {
                     let viewport_slot = js_viewport_cb.clone();
+                    let typed_slot = typed_ack_cb.clone();
                     cx.subscribe(view, move |_, _, event: &gpui_cef::WebviewEvent, _| {
                         if let gpui_cef::WebviewEvent::Message(payload) = event {
                             if let Some(dims) = parse_js_viewport(payload) {
                                 if let Ok(mut guard) = viewport_slot.lock() {
                                     *guard = Some(dims);
                                 }
+                            } else if let Some(ack) = parse_typed_ack(payload) {
+                                if let Ok(mut guard) = typed_slot.lock() {
+                                    *guard = Some(ack);
+                                }
                             }
                         }
                     })
                     .detach();
                 }
-                webview
+                webview.map(|view| view.downgrade())
             })
             .ok()
             .flatten();
 
-        let Some(webview) = webview else {
+        let Some(webview_weak) = webview_weak else {
             log::error!("WINDOWS_SMOKE_FAIL active tab has no webview");
             eprintln!("WINDOWS_SMOKE_FAIL active tab has no webview");
             dump_cef_log_tail();
@@ -994,6 +1099,7 @@ mod windows_smoke {
         let deadline = Instant::now() + timeout();
         let script = probe_script();
         cx.spawn(async move |cx| {
+            let mut stage = SmokeStage::WaitBeacon;
             let mut last_probe: Option<Instant> = None;
             let mut last_capture_try: Option<Instant> = None;
             let mut last_capture_note = String::from("not-attempted");
@@ -1006,100 +1112,407 @@ mod windows_smoke {
                     return;
                 }
                 let done = cx.update(|cx| {
-                    let state = webview.read(cx).windows_smoke_state();
                     let frame_ok = gpui_frame.load(Ordering::Acquire);
-                    let bounds_ok = state.bounds.is_some_and(|(w, h)| w > 0 && h > 0);
-                    let loaded_ok = state
-                        .loaded_url
-                        .as_deref()
-                        .is_some_and(|url| url_matches_target(url, &target_url))
-                        && !state.is_loading;
-                    let hwnd_ok = state.parent_hwnd != 0 && state.child_hwnd != 0;
+                    let window_state = window_handle.read(cx).ok().map(|this| {
+                        (
+                            this.tab_count_for_smoke(),
+                            this.active_tab_id_for_smoke(),
+                            this.active_webview_for_smoke(),
+                        )
+                    });
+                    let Some((tab_count, active_tab, active_webview)) = window_state else {
+                        let line = format!(
+                            "WINDOWS_SMOKE_FAIL window closed unexpectedly during stage={} open_browsers={}",
+                            stage.name(),
+                            gpui_cef::windows_open_browsers()
+                        );
+                        log::error!("{line}");
+                        eprintln!("{line}");
+                        dump_cef_log_tail();
+                        let _ = std::io::stderr().flush();
+                        EXIT_CODE.store(2, Ordering::Release);
+                        finished.store(true, Ordering::Release);
+                        cx.quit();
+                        return true;
+                    };
 
-                    if frame_ok && hwnd_ok && bounds_ok && loaded_ok {
-                        let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
-                        if let Some((vw, vh)) = viewport {
-                            if last_capture_try
-                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
-                            {
-                                last_capture_try = Some(Instant::now());
-                                match gpui_cef::capture_windows_client_rgba(state.parent_hwnd) {
-                                    Ok(capture) => {
-                                        let child_rect = state.child_rect.unwrap_or((
-                                            0,
-                                            0,
-                                            capture.width as i32,
-                                            capture.height as i32,
-                                        ));
-                                        let (matched, total) = count_beacon_pixels(
-                                            &capture.rgba,
-                                            capture.width,
-                                            capture.height,
-                                            child_rect,
-                                        );
-                                        let pct = if total > 0 {
-                                            (matched as f64 * 100.0) / (total as f64)
-                                        } else {
-                                            0.0
-                                        };
-                                        last_capture_note = format!(
-                                            "method={} size={}x{} child_rect={:?} beacon={}/{} ({:.1}%)",
-                                            capture.method,
-                                            capture.width,
-                                            capture.height,
-                                            child_rect,
-                                            matched,
-                                            total,
-                                            pct
-                                        );
-                                        if matched >= MIN_BEACON_PIXELS && matched * 4 >= total {
-                                            let saved = save_capture_png(&capture);
-                                            let (marker, code, saved_str) = match &saved {
-                                                Ok(path) => (
-                                                    "WINDOWS_SMOKE_OK",
+                    let fallback_webview = active_webview
+                        .clone()
+                        .or_else(|| webview_weak.upgrade());
+                    let state = fallback_webview
+                        .as_ref()
+                        .map(|view| view.read(cx).windows_smoke_state())
+                        .unwrap_or_default();
+
+                    match &mut stage {
+                        SmokeStage::WaitBeacon => {
+                            let bounds_ok = state.bounds.is_some_and(|(w, h)| w > 0 && h > 0);
+                            let loaded_ok = state
+                                .loaded_url
+                                .as_deref()
+                                .is_some_and(|url| url_matches_target(url, &target_url))
+                                && !state.is_loading;
+                            let hwnd_ok = state.parent_hwnd != 0 && state.child_hwnd != 0;
+
+                            if frame_ok && hwnd_ok && bounds_ok && loaded_ok {
+                                let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                                if let Some((vw, vh)) = viewport {
+                                    if last_capture_try.is_none_or(|at| {
+                                        at.elapsed() >= Duration::from_millis(200)
+                                    }) {
+                                        last_capture_try = Some(Instant::now());
+                                        match gpui_cef::capture_windows_client_rgba(
+                                            state.parent_hwnd,
+                                        ) {
+                                            Ok(capture) => {
+                                                let child_rect = state.child_rect.unwrap_or((
                                                     0,
-                                                    path.display().to_string(),
-                                                ),
-                                                Err(err) => (
-                                                    "WINDOWS_SMOKE_FAIL",
-                                                    2,
-                                                    format!("save-error:{err}"),
-                                                ),
-                                            };
-                                            let (bw, bh) = state.bounds.unwrap_or((0, 0));
-                                            let line = format!(
-                                                "{marker} title={SMOKE_TITLE} url={target_url} \
-                                                 viewport={vw}x{vh} bounds={bw}x{bh} child_rect={child_rect:?} \
-                                                 parent_hwnd=0x{:x} child_hwnd=0x{:x} pump_ticks={} \
-                                                 subprocess={:?} capture_method={} beacon_pixels={matched}/{total} ({pct:.1}%) \
-                                                 screenshot={saved_str:?}",
-                                                state.parent_hwnd,
-                                                state.child_hwnd,
-                                                state.pump_ticks,
-                                                state.browser_subprocess_path,
-                                                capture.method,
-                                            );
-                                            log::info!("{line}");
-                                            println!("{line}");
-                                            eprintln!("{line}");
-                                            let _ = std::io::stdout().flush();
-                                            let _ = std::io::stderr().flush();
-                                            EXIT_CODE.store(code, Ordering::Release);
-                                            finished.store(true, Ordering::Release);
-                                            cx.quit();
-                                            return true;
+                                                    0,
+                                                    capture.width as i32,
+                                                    capture.height as i32,
+                                                ));
+                                                let (matched, total) = count_beacon_pixels(
+                                                    &capture.rgba,
+                                                    capture.width,
+                                                    capture.height,
+                                                    child_rect,
+                                                );
+                                                let pct = if total > 0 {
+                                                    (matched as f64 * 100.0) / (total as f64)
+                                                } else {
+                                                    0.0
+                                                };
+                                                last_capture_note = format!(
+                                                    "method={} size={}x{} child_rect={:?} beacon={}/{} ({:.1}%)",
+                                                    capture.method,
+                                                    capture.width,
+                                                    capture.height,
+                                                    child_rect,
+                                                    matched,
+                                                    total,
+                                                    pct
+                                                );
+                                                if matched >= MIN_BEACON_PIXELS
+                                                    && matched * 4 >= total
+                                                {
+                                                    match save_capture_png(&capture) {
+                                                        Ok(path) => {
+                                                            if let Some(view) =
+                                                                webview_weak.upgrade()
+                                                            {
+                                                                let _ = window_handle.update(
+                                                                    cx,
+                                                                    |_, window, cx| {
+                                                                        let focus =
+                                                                            view.focus_handle(cx);
+                                                                        window.focus(&focus, cx);
+                                                                    },
+                                                                );
+                                                                view.read(cx).eval(
+                                                                    "document.getElementById('smoke-input')?.focus()",
+                                                                );
+                                                            }
+                                                            stage = SmokeStage::SendKeys {
+                                                                beacon: BeaconSummary {
+                                                                    viewport: (vw, vh),
+                                                                    bounds: state
+                                                                        .bounds
+                                                                        .unwrap_or((0, 0)),
+                                                                    child_rect,
+                                                                    parent_hwnd: state.parent_hwnd,
+                                                                    child_hwnd: state.child_hwnd,
+                                                                    subprocess: state
+                                                                        .browser_subprocess_path
+                                                                        .clone(),
+                                                                    capture_method: capture.method,
+                                                                    matched,
+                                                                    total,
+                                                                    pct,
+                                                                    screenshot: path
+                                                                        .display()
+                                                                        .to_string(),
+                                                                },
+                                                                started_at: Instant::now(),
+                                                                next_key: 0,
+                                                                last_focus_try: Some(
+                                                                    Instant::now(),
+                                                                ),
+                                                                key_target_hwnd: 0,
+                                                                focus_matched: false,
+                                                            };
+                                                        }
+                                                        Err(err) => {
+                                                            let line = format!(
+                                                                "WINDOWS_SMOKE_FAIL save_capture_png: {err}"
+                                                            );
+                                                            log::error!("{line}");
+                                                            eprintln!("{line}");
+                                                            let _ = std::io::stderr().flush();
+                                                            EXIT_CODE.store(2, Ordering::Release);
+                                                            finished.store(true, Ordering::Release);
+                                                            cx.quit();
+                                                            return true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                last_capture_note = format!("capture-error:{err}");
+                                            }
                                         }
                                     }
+                                } else if last_probe
+                                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+                                {
+                                    if let Some(view) = webview_weak.upgrade() {
+                                        view.read(cx).eval(&script);
+                                    }
+                                    last_probe = Some(Instant::now());
+                                }
+                            }
+                        }
+                        SmokeStage::SendKeys {
+                            started_at,
+                            next_key,
+                            last_focus_try,
+                            key_target_hwnd,
+                            focus_matched,
+                            ..
+                        } => {
+                            let focused_in_child = gpui_cef::is_windows_descendant(
+                                state.child_hwnd,
+                                state.focused_hwnd,
+                            );
+                            if focused_in_child {
+                                *focus_matched = true;
+                            }
+                            if !focused_in_child && started_at.elapsed() < Duration::from_secs(2) {
+                                if last_focus_try
+                                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(300))
+                                {
+                                    *last_focus_try = Some(Instant::now());
+                                    if let Some(view) = webview_weak.upgrade() {
+                                        let _ = window_handle.update(cx, |_, window, cx| {
+                                            let focus = view.focus_handle(cx);
+                                            window.focus(&focus, cx);
+                                        });
+                                        view.read(cx).eval(
+                                            "document.getElementById('smoke-input')?.focus()",
+                                        );
+                                    }
+                                }
+                            } else if let Some(&(vk, extended)) = SMOKE_KEYS.get(*next_key) {
+                                match gpui_cef::post_windows_key_to_webview(
+                                    state.child_hwnd,
+                                    vk,
+                                    extended,
+                                ) {
+                                    Ok(target) => {
+                                        *key_target_hwnd = target;
+                                        *next_key += 1;
+                                    }
                                     Err(err) => {
-                                        last_capture_note = format!("capture-error:{err}");
+                                        let line = format!(
+                                            "WINDOWS_SMOKE_FAIL post_windows_key_to_webview: {err}"
+                                        );
+                                        log::error!("{line}");
+                                        eprintln!("{line}");
+                                        let _ = std::io::stderr().flush();
+                                        EXIT_CODE.store(2, Ordering::Release);
+                                        finished.store(true, Ordering::Release);
+                                        cx.quit();
+                                        return true;
+                                    }
+                                }
+                                if *next_key >= SMOKE_KEYS.len() {
+                                    let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::SendKeys {
+                                        beacon,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                        ..
+                                    } = prev
+                                    {
+                                        stage = SmokeStage::WaitTypedAck {
+                                            beacon,
+                                            key_target_hwnd,
+                                            focus_matched,
+                                        };
                                     }
                                 }
                             }
-                        } else if last_probe
-                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
-                        {
-                            webview.read(cx).eval(&script);
-                            last_probe = Some(Instant::now());
+                        }
+                        SmokeStage::WaitTypedAck { .. } => {
+                            let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                            if let Some((value, arrow_left, post_status)) = ack {
+                                if value == "orbit"
+                                    && arrow_left
+                                    && (post_status == "200" || post_status == "local")
+                                {
+                                    let Some(tab1_id) = active_tab else {
+                                        let line =
+                                            "WINDOWS_SMOKE_FAIL missing active tab id before tab-close check";
+                                        log::error!("{line}");
+                                        eprintln!("{line}");
+                                        let _ = std::io::stderr().flush();
+                                        EXIT_CODE.store(2, Ordering::Release);
+                                        finished.store(true, Ordering::Release);
+                                        cx.quit();
+                                        return true;
+                                    };
+                                    let _ = window_handle.update(cx, |this, window, cx| {
+                                        this.open_tab_for_smoke(target_url.clone(), window, cx);
+                                    });
+                                    let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::WaitTypedAck {
+                                        beacon,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                    } = prev
+                                    {
+                                        stage = SmokeStage::WaitSecondTabReady {
+                                            beacon,
+                                            tab1_id,
+                                            typed_value: value,
+                                            arrow_left,
+                                            post_status,
+                                            key_target_hwnd,
+                                            focus_matched,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitSecondTabReady { tab1_id, .. } => {
+                            let tab1 = *tab1_id;
+                            let second_ready = tab_count == 2
+                                && active_tab.is_some_and(|id| id != tab1)
+                                && state.has_browser
+                                && state.child_hwnd != 0
+                                && gpui_cef::windows_open_browsers() >= 2;
+                            if second_ready {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::actions::CloseTab),
+                                        cx,
+                                    );
+                                });
+                                let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                if let SmokeStage::WaitSecondTabReady {
+                                    beacon,
+                                    tab1_id,
+                                    typed_value,
+                                    arrow_left,
+                                    post_status,
+                                    key_target_hwnd,
+                                    focus_matched,
+                                } = prev
+                                {
+                                    stage = SmokeStage::WaitSecondTabClosed {
+                                        beacon,
+                                        tab1_id,
+                                        typed_value,
+                                        arrow_left,
+                                        post_status,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                        settled_since: None,
+                                    };
+                                }
+                            }
+                        }
+                        SmokeStage::WaitSecondTabClosed {
+                            tab1_id,
+                            settled_since,
+                            ..
+                        } => {
+                            let closed_ok = tab_count == 1
+                                && active_tab == Some(*tab1_id)
+                                && gpui_cef::windows_open_browsers() == 1;
+                            if closed_ok {
+                                let since = *settled_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(500) {
+                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::actions::CloseTab),
+                                            cx,
+                                        );
+                                    });
+                                    let prev =
+                                        std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::WaitSecondTabClosed {
+                                        beacon,
+                                        typed_value,
+                                        arrow_left,
+                                        post_status,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                        ..
+                                    } = prev
+                                    {
+                                        stage = SmokeStage::WaitLastTabClosed {
+                                            beacon,
+                                            typed_value,
+                                            arrow_left,
+                                            post_status,
+                                            key_target_hwnd,
+                                            focus_matched,
+                                            settled_since: None,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitLastTabClosed {
+                            beacon,
+                            typed_value,
+                            arrow_left,
+                            post_status,
+                            key_target_hwnd,
+                            focus_matched,
+                            settled_since,
+                        } => {
+                            let last_closed_ok = tab_count == 0
+                                && active_tab.is_none()
+                                && gpui_cef::windows_open_browsers() == 0;
+                            if last_closed_ok {
+                                let since = *settled_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(500) {
+                                    let (vw, vh) = beacon.viewport;
+                                    let (bw, bh) = beacon.bounds;
+                                    let line = format!(
+                                        "WINDOWS_SMOKE_OK title={SMOKE_TITLE} url={target_url} \
+                                         viewport={vw}x{vh} bounds={bw}x{bh} child_rect={:?} \
+                                         parent_hwnd=0x{:x} child_hwnd=0x{:x} \
+                                         key_target_hwnd=0x{:x} focus_matched={} \
+                                         typed={typed_value:?} arrow_left={arrow_left} post_status={post_status} \
+                                         tab_close_survived=true last_tab_close_survived=true \
+                                         open_browsers={} subprocess={:?} capture_method={} \
+                                         beacon_pixels={}/{} ({:.1}%) screenshot={:?}",
+                                        beacon.child_rect,
+                                        beacon.parent_hwnd,
+                                        beacon.child_hwnd,
+                                        key_target_hwnd,
+                                        focus_matched,
+                                        gpui_cef::windows_open_browsers(),
+                                        beacon.subprocess,
+                                        beacon.capture_method,
+                                        beacon.matched,
+                                        beacon.total,
+                                        beacon.pct,
+                                        beacon.screenshot,
+                                    );
+                                    log::info!("{line}");
+                                    println!("{line}");
+                                    eprintln!("{line}");
+                                    let _ = std::io::stdout().flush();
+                                    let _ = std::io::stderr().flush();
+                                    EXIT_CODE.store(0, Ordering::Release);
+                                    finished.store(true, Ordering::Release);
+                                    cx.quit();
+                                    return true;
+                                }
+                            }
                         }
                     }
 
@@ -1114,11 +1527,16 @@ mod windows_smoke {
                                 }
                             }
                             let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                            let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
                             dump_timeout_diagnostics(
                                 "WINDOWS_SMOKE_RENDERER_TERMINATED",
+                                stage.name(),
                                 &state,
                                 frame_ok,
                                 viewport,
+                                ack.as_ref(),
+                                tab_count,
+                                active_tab,
                                 &last_capture_note,
                             );
                             EXIT_CODE.store(2, Ordering::Release);
@@ -1159,11 +1577,16 @@ mod windows_smoke {
                             }
                         }
                         let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                        let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
                         dump_timeout_diagnostics(
                             "WINDOWS_SMOKE_TIMEOUT",
+                            stage.name(),
                             &state,
                             frame_ok,
                             viewport,
+                            ack.as_ref(),
+                            tab_count,
+                            active_tab,
                             &last_capture_note,
                         );
                         EXIT_CODE.store(2, Ordering::Release);

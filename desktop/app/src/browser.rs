@@ -1562,6 +1562,21 @@ impl BrowserWindow {
         self.active_webview()
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn active_tab_id_for_smoke(&self) -> Option<u64> {
+        self.active
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn tab_count_for_smoke(&self) -> usize {
+        self.tabs().len()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn open_tab_for_smoke(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(url, window, cx);
+    }
+
     /// How a page of Orbit's is set up, whatever window it ends up in.
     fn page_options(url: &str) -> WebviewOptions {
         WebviewOptions {
@@ -1818,6 +1833,9 @@ impl BrowserWindow {
         self.remember_closed(vec![closed], cx);
         if pinned {
             self.save_spaces(cx);
+            #[cfg(target_os = "windows")]
+            self.show_toast("Removed. Ctrl+Z brings it back.", cx);
+            #[cfg(not(target_os = "windows"))]
             self.show_toast("Removed. ⌘Z brings it back.", cx);
         }
     }
@@ -1843,7 +1861,7 @@ impl BrowserWindow {
         let keys: &[String] = if self.undo_closed.is_empty() {
             &[]
         } else {
-            &["cmd-z".to_string()]
+            &[crate::actions::UNDO_SHORTCUT.to_string()]
         };
         if let Some(engine) = cx.try_global::<crate::Engine>() {
             engine.0.reserve_until_typing(keys);
@@ -1955,10 +1973,19 @@ impl BrowserWindow {
     /// space that is still loaded, or is a Today tab that only slept or was
     /// restored. With none left the window shows its empty state.
     fn activate_most_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.recent.iter().copied().find(|id| {
-            self.tabs_in_view()
-                .any(|tab| tab.id == *id && (tab.webview.is_some() || !tab.pinned))
-        });
+        let next = self
+            .recent
+            .iter()
+            .copied()
+            .find(|id| {
+                self.tabs_in_view()
+                    .any(|tab| tab.id == *id && (tab.webview.is_some() || !tab.pinned))
+            })
+            .or_else(|| {
+                self.tabs_in_view()
+                    .find(|tab| tab.webview.is_some() || !tab.pinned)
+                    .map(|tab| tab.id)
+            });
         match next {
             Some(id) => self.activate(id, window, cx),
             None => window.focus(&self.root_focus, cx),
@@ -4510,6 +4537,11 @@ impl BrowserWindow {
                 .child(label)
                 .child(key_hint(keys))
         };
+        #[cfg(target_os = "windows")]
+        let (k_new, k_reopen, k_switch, k_sidebar) =
+            ("Ctrl+T", "Ctrl+Shift+T", "Ctrl+1–9", "Ctrl+S");
+        #[cfg(not(target_os = "windows"))]
+        let (k_new, k_reopen, k_switch, k_sidebar) = ("⌘T", "⌘⇧T", "⌘1–9", "⌘S");
         div()
             .size_full()
             .flex()
@@ -4520,10 +4552,10 @@ impl BrowserWindow {
             .rounded(px(12.))
             .border_1()
             .border_color(rgba(colors().stroke))
-            .child(hint("⌘T", "New tab"))
-            .child(hint("⌘⇧T", "Reopen closed tab"))
-            .child(hint("⌘1–9", "Switch to tab"))
-            .child(hint("⌘S", "Toggle sidebar"))
+            .child(hint(k_new, "New tab"))
+            .child(hint(k_reopen, "Reopen closed tab"))
+            .child(hint(k_switch, "Switch to tab"))
+            .child(hint(k_sidebar, "Toggle sidebar"))
     }
 
     /// Whether the active page is a native view, which gpui cannot draw over.

@@ -8,8 +8,11 @@ pub fn make_default_browser(cx: &App) {
     cx.background_executor()
         .spawn(async {
             for scheme in [c"http", c"https"] {
-                if let Err(status) = platform::set_default_handler(scheme) {
-                    log::error!("could not make Orbit the default browser: {status}");
+                if let Err(error) = platform::set_default_handler(scheme) {
+                    log::error!(
+                        "could not make {} the default browser: {error}",
+                        crate::brand::SHORT_NAME
+                    );
                 }
             }
         })
@@ -52,7 +55,7 @@ mod platform {
         fn LSSetDefaultHandlerForURLScheme(scheme: *const c_void, handler: *const c_void) -> i32;
     }
 
-    pub fn set_default_handler(scheme: &CStr) -> Result<(), i32> {
+    pub fn set_default_handler(scheme: &CStr) -> Result<(), String> {
         // SAFETY: the bundle and its identifier belong to the process and are
         // not released here; the scheme is ours and released once used.
         // Outside a bundle there is no identifier, and macOS has nothing to
@@ -60,18 +63,18 @@ mod platform {
         unsafe {
             let identifier = CFBundleGetIdentifier(CFBundleGetMainBundle());
             if identifier.is_null() {
-                return Err(-1);
+                return Err("missing bundle identifier".into());
             }
             let scheme = CFStringCreateWithCString(ptr::null(), scheme.as_ptr(), UTF8);
             if scheme.is_null() {
-                return Err(-1);
+                return Err("failed to create CFString".into());
             }
             let status = LSSetDefaultHandlerForURLScheme(scheme, identifier);
             CFRelease(scheme);
             if status == 0 {
                 Ok(())
             } else {
-                Err(status)
+                Err(format!("status {status}"))
             }
         }
     }
@@ -107,8 +110,8 @@ mod platform {
 mod platform {
     use std::ffi::CStr;
 
-    pub fn set_default_handler(_scheme: &CStr) -> Result<(), i32> {
-        Ok(())
+    pub fn set_default_handler(_scheme: &CStr) -> Result<(), String> {
+        Err("setting default browser is unsupported on this platform".into())
     }
 
     pub fn app_for_url(_url: &str) -> Option<String> {

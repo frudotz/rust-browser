@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+name = "orbit_browser"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "orbit-browser"
 path = "src/main.rs"
@@ -43,9 +48,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # macOS reports on notifications from threads of its own.
 futures = "0.3"
 # Reading other browsers' history and keeping what came of it for the command
-# bar. The SQLite that comes with macOS, so nothing has to be compiled or
-# shipped.
-rusqlite = "0.32"
+# bar. macOS uses the system SQLite; Windows statically compiles the bundled
+# amalgamation so no external sqlite3.dll is needed.
+rusqlite = { version = "0.32", features = ["bundled-windows"] }
 
 [dev-dependencies]
 # Signing test packages: `ring` can check an RSA signature but not make a key.

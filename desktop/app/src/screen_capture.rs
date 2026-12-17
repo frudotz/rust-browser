@@ -104,7 +104,7 @@ mod other {
     use super::{Source, SourceKind, Thumbnail};
 
     pub fn has_access() -> bool {
-        true
+        false
     }
     pub fn request_access() {}
     pub fn sources() -> Vec<Source> {

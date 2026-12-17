@@ -294,7 +294,7 @@ mod native {
     use super::AppIcon;
 
     pub fn set_dock_icon(_: Option<&[u8]>) -> bool {
-        true
+        false
     }
 
     pub fn marked(_: &Path) -> Option<String> {
@@ -302,7 +302,7 @@ mod native {
     }
 
     pub fn set_bundle_icon(_: &Path, _: Option<&AppIcon>) -> bool {
-        true
+        false
     }
 }
 

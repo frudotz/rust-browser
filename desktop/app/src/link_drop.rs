@@ -189,7 +189,7 @@ mod platform {
 
     impl LinkDropArea {
         pub fn new(_window: &Window, _on_link: impl Fn(String) + 'static) -> Option<Self> {
-            Some(Self)
+            None
         }
 
         pub fn set_width(&mut self, _width: f32) {}

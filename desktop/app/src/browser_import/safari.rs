@@ -22,10 +22,11 @@
 //! each only up to a size. A name that points out of the archive, or one too
 //! many entries, and the file is not read.
 
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
     io::{Read as _, Write as _},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -77,6 +78,12 @@ pub struct Export {
 /// main thread. `saves_passwords` is whether this build keeps passwords at
 /// all, which changes what the user is told about them.
 pub fn read_export(zip: &Path, saves_passwords: bool) -> Result<Export, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (zip, saves_passwords);
+        return Err("Safari import is unsupported on this platform".into());
+    }
+    #[cfg(target_os = "macos")]
     read_export_in(zip, saves_passwords, &std::env::temp_dir())
 }
 
@@ -277,7 +284,10 @@ impl Unpacked {
         let number = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
         let dir = inside.join(format!(".orbit-safari-{}-{number}", std::process::id()));
         // Only this user can look in, and a folder already there is not ours.
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir)?;
         Ok(Self(dir))
     }
 

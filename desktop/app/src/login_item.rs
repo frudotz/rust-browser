@@ -76,5 +76,5 @@ pub fn is_on() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set(_on: bool) -> Result<(), String> {
-    Err("Only on a Mac.".into())
+    Err("launch at login is unsupported on this platform".into())
 }

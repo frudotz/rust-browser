@@ -7,20 +7,29 @@
 //! nothing to decide about it.
 
 use std::{
-    collections::HashMap,
-    io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
+    io,
     path::Path,
+    sync::mpsc,
+};
+
+use futures::channel::mpsc::UnboundedSender;
+use orbit_agent::protocol::Request;
+
+#[cfg(unix)]
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Mutex,
     },
     thread::JoinHandle,
 };
 
-use futures::channel::mpsc::UnboundedSender;
+#[cfg(unix)]
 use orbit_agent::{
-    protocol::{Error, Reply, Request, MAX_LINE},
+    protocol::{Error, Reply, MAX_LINE},
     socket::{stop_pair, Listener, Stop, Stopped},
 };
 
@@ -45,6 +54,7 @@ pub enum Inbound {
 }
 
 /// The socket while it is served. [`Serving::stop`] ends it.
+#[cfg(unix)]
 pub struct Serving {
     /// Ends the accepting thread's wait for a connection.
     stop: Stop,
@@ -54,6 +64,7 @@ pub struct Serving {
 }
 
 /// Serves the socket at `path`, telling `inbound` what happens on it.
+#[cfg(unix)]
 pub fn serve(path: &Path, inbound: UnboundedSender<Inbound>) -> io::Result<Serving> {
     let listener = Listener::bind(path)?;
     let (stop, stopped) = stop_pair()?;
@@ -71,6 +82,7 @@ pub fn serve(path: &Path, inbound: UnboundedSender<Inbound>) -> io::Result<Servi
     })
 }
 
+#[cfg(unix)]
 impl Serving {
     /// Stops accepting, hangs up on everyone, and removes the socket.
     pub fn stop(mut self) {
@@ -88,6 +100,7 @@ impl Serving {
     }
 }
 
+#[cfg(unix)]
 fn accept(
     listener: Listener,
     stopped: &Stopped,
@@ -116,6 +129,7 @@ fn accept(
     }
 }
 
+#[cfg(unix)]
 fn start_connection(
     connection: u64,
     stream: UnixStream,
@@ -149,6 +163,7 @@ fn start_connection(
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_requests(
     connection: u64,
     stream: UnixStream,
@@ -196,6 +211,7 @@ fn read_requests(
 
 /// Ends when everyone holding the connection's [`Replies`] has let go, or the
 /// connection breaks.
+#[cfg(unix)]
 fn write_replies(mut stream: UnixStream, outgoing: &mpsc::Receiver<String>) {
     for mut line in outgoing {
         line.push('\n');
@@ -205,13 +221,31 @@ fn write_replies(mut stream: UnixStream, outgoing: &mpsc::Receiver<String>) {
     }
 }
 
+#[cfg(unix)]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
+/// Placeholder for platforms where the agent IPC transport is not yet wired.
+#[cfg(not(unix))]
+pub struct Serving;
+
+#[cfg(not(unix))]
+impl Serving {
+    pub fn stop(self) {}
+}
+
+#[cfg(not(unix))]
+pub fn serve(_path: &Path, _inbound: UnboundedSender<Inbound>) -> io::Result<Serving> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "agent socket is unsupported on this platform",
+    ))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use futures::channel::mpsc::{unbounded, UnboundedReceiver};

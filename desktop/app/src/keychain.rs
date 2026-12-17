@@ -58,8 +58,8 @@ pub fn bring_key_over(profile: &Path) {
     }
     let has_new_key = match store::exists(SERVICE, ACCOUNT) {
         Ok(has) => has,
-        Err(status) => {
-            log::warn!("could not look for the Keychain item: status {status}");
+        Err(error) => {
+            log::warn!("could not look for the Keychain item: {error}");
             return;
         }
     };
@@ -69,11 +69,11 @@ pub fn bring_key_over(profile: &Path) {
     match store::read(OLD_SERVICE, OLD_ACCOUNT) {
         Ok(Some(key)) => match store::add(SERVICE, ACCOUNT, &key) {
             Ok(()) => log::info!("brought the profile's key over to {SERVICE}"),
-            Err(status) => log::warn!("could not save the key as {SERVICE}: status {status}"),
+            Err(error) => log::warn!("could not save the key as {SERVICE}: {error}"),
         },
         // A profile that never used the Keychain, such as a development one.
         Ok(None) => {}
-        Err(status) => log::warn!("could not read the key in {OLD_SERVICE}: status {status}"),
+        Err(error) => log::warn!("could not read the key in {OLD_SERVICE}: {error}"),
     }
 }
 
@@ -145,8 +145,8 @@ mod store {
         }
     }
 
-    pub fn exists(service: &str, account: &str) -> Result<bool, i32> {
-        let found = find(service, account)?;
+    pub fn exists(service: &str, account: &str) -> Result<bool, String> {
+        let found = find(service, account).map_err(|status| format!("status {status}"))?;
         if let Some(item) = found {
             // SAFETY: a reference `find` was given to hold.
             unsafe { CFRelease(item) };
@@ -155,7 +155,7 @@ mod store {
     }
 
     /// The secret of an item, or `None` if there is no such item.
-    pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, i32> {
+    pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         let mut length = 0u32;
         let mut data: *mut c_void = std::ptr::null_mut();
         // SAFETY: as in `find`. What comes back in `data` is `length` bytes
@@ -179,14 +179,14 @@ mod store {
                     Ok(Some(secret))
                 }
                 0 | NOT_FOUND => Ok(None),
-                other => Err(other),
+                other => Err(format!("status {other}")),
             }
         }
     }
 
     /// Makes an item. The app that makes one may read it without the user
     /// being asked, which is the point of making it here.
-    pub fn add(service: &str, account: &str, secret: &[u8]) -> Result<(), i32> {
+    pub fn add(service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
         // SAFETY: as in `find`, and the secret is passed with its length.
         let status = unsafe {
             SecKeychainAddGenericPassword(
@@ -202,7 +202,7 @@ mod store {
         };
         match status {
             0 => Ok(()),
-            other => Err(other),
+            other => Err(format!("status {other}")),
         }
     }
 
@@ -225,16 +225,18 @@ mod store {
 
 #[cfg(not(target_os = "macos"))]
 mod store {
-    pub fn exists(_service: &str, _account: &str) -> Result<bool, i32> {
-        Ok(true)
+    const UNSUPPORTED: &str = "macOS Keychain is unsupported on this platform";
+
+    pub fn exists(_service: &str, _account: &str) -> Result<bool, String> {
+        Err(UNSUPPORTED.into())
     }
 
-    pub fn read(_service: &str, _account: &str) -> Result<Option<Vec<u8>>, i32> {
-        Ok(None)
+    pub fn read(_service: &str, _account: &str) -> Result<Option<Vec<u8>>, String> {
+        Err(UNSUPPORTED.into())
     }
 
-    pub fn add(_service: &str, _account: &str, _secret: &[u8]) -> Result<(), i32> {
-        Ok(())
+    pub fn add(_service: &str, _account: &str, _secret: &[u8]) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
     }
 }
 

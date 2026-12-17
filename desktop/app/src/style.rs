@@ -628,6 +628,94 @@ pub fn key_hint(keys: &'static str) -> Div {
         .child(keys)
 }
 
+/// Height of the strip Windows gives the page for the caption buttons when
+/// the sidebar, which normally carries them, is away.
+pub const CAPTION_STRIP: f32 = 32.;
+/// One caption button's width; three fill [`TRAFFIC_LIGHTS_WIDTH`].
+const CAPTION_BUTTON_WIDTH: f32 = TRAFFIC_LIGHTS_WIDTH / 3.;
+
+/// Marks an element as part of the window's caption on Windows: `WM_NCHITTEST`
+/// answers `HTCAPTION` over it, so the system drags the window by it, maximizes
+/// on a double click and snaps it (Aero). Anything clickable laid over it has
+/// to `occlude()` it. A no-op elsewhere, where gpui's mouse handlers do it.
+pub trait DragRegion: InteractiveElement + Sized {
+    fn drag_region(self) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            self.window_control_area(gpui::WindowControlArea::Drag)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self
+        }
+    }
+}
+
+impl<T: InteractiveElement> DragRegion for T {}
+
+/// Windows' minimize, maximize/restore and close, drawn by us since the
+/// window has no native title bar. Each answers `WM_NCHITTEST` with its own
+/// button code (`HTMINBUTTON`, `HTMAXBUTTON`, `HTCLOSE`), so the system does the
+/// work: snap layouts, the click itself, and Alt+F4 stay native.
+pub fn caption_buttons(maximized: bool) -> Div {
+    use gpui::{Role, WindowControlArea};
+    // Segoe MDL2 Assets: ChromeMinimize, ChromeMaximize, ChromeRestore,
+    // ChromeClose.
+    let button = |id: &'static str,
+                  label: &'static str,
+                  glyph: &'static str,
+                  area: WindowControlArea,
+                  close: bool| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(CAPTION_BUTTON_WIDTH))
+            .h(px(28.))
+            .rounded(px(6.))
+            .font_family("Segoe MDL2 Assets")
+            .text_size(px(10.))
+            .text_color(rgba(colors().text))
+            .occlude()
+            .window_control_area(area)
+            .hover(move |style| {
+                if close {
+                    style.bg(rgba(0xe81123ff)).text_color(rgba(0xffffffff))
+                } else {
+                    style.bg(rgba(colors().glass_hover))
+                }
+            })
+            .child(glyph)
+    };
+    div()
+        .flex()
+        .items_center()
+        .child(button(
+            "caption-minimize",
+            "Minimize",
+            "\u{E921}",
+            WindowControlArea::Min,
+            false,
+        ))
+        .child(button(
+            "caption-maximize",
+            if maximized { "Restore" } else { "Maximize" },
+            if maximized { "\u{E923}" } else { "\u{E922}" },
+            WindowControlArea::Max,
+            false,
+        ))
+        .child(button(
+            "caption-close",
+            "Close",
+            "\u{E8BB}",
+            WindowControlArea::Close,
+            true,
+        ))
+}
+
 /// Lets a strip of the window drag it around, the way a native titlebar does.
 pub fn window_drag_handle(event: &MouseDownEvent, window: &mut Window, _: &mut gpui::App) {
     if event.click_count == 2 {

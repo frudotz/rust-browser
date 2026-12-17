@@ -14,10 +14,11 @@ use std::{
 use cef::{rc::Rc as _, *};
 use windows::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, HGDIOBJ},
     UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE,
-        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
+        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowRgn, ShowWindow,
+        GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
     },
 };
 
@@ -71,6 +72,14 @@ pub(crate) struct Shared {
     console_messages: Cell<u64>,
     hidden: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
+    /// The page's corner radius in DIPs, and the window's DPI scale, which
+    /// together give the rounded `SetWindowRgn` clip (as macOS rounds its
+    /// page view's layer).
+    corner_radius: Cell<f32>,
+    scale: Cell<f32>,
+    /// The (width, height, radius in physical pixels) the clip region was
+    /// last built for, so it is only rebuilt when one of them changes.
+    clip_applied: Cell<Option<(i32, i32, i32)>>,
     geometry_dirty: Cell<bool>,
     visibility_dirty: Cell<bool>,
     reparent_dirty: Cell<bool>,
@@ -138,6 +147,9 @@ impl Shared {
             console_messages: Cell::new(0),
             hidden: Cell::new(hidden),
             bounds: Cell::new(None),
+            corner_radius: Cell::new(0.),
+            scale: Cell::new(1.),
+            clip_applied: Cell::new(None),
             geometry_dirty: Cell::new(false),
             visibility_dirty: Cell::new(true),
             reparent_dirty: Cell::new(false),
@@ -232,6 +244,60 @@ impl Shared {
         pump::schedule(0);
     }
 
+    /// Sets the rounded-corner radius (DIPs) of the page's child `HWND`.
+    pub(crate) fn set_corner_radius(&self, radius: f32) {
+        let radius = radius.max(0.);
+        if self.corner_radius.replace(radius) == radius {
+            return;
+        }
+        self.geometry_dirty.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn corner_radius(&self) -> f32 {
+        self.corner_radius.get()
+    }
+
+    /// Records the window's DPI scale; a change re-rounds the clip.
+    pub(crate) fn set_scale(&self, scale: f32) {
+        if self.scale.replace(scale) == scale {
+            return;
+        }
+        self.geometry_dirty.set(true);
+        pump::schedule(0);
+    }
+
+    /// Clips the child `HWND` to a rounded rectangle of its current size, or
+    /// removes the clip when there is no rounding. The system owns the region
+    /// once `SetWindowRgn` accepts it.
+    fn apply_clip(&self, child: isize, width: i32, height: i32) {
+        let radius = (self.corner_radius.get() * self.scale.get()).round() as i32;
+        let radius = radius.min(width / 2).min(height / 2).max(0);
+        let key = (width, height, radius);
+        if self.clip_applied.get() == Some(key) {
+            return;
+        }
+        self.clip_applied.set(Some(key));
+        let hwnd = HWND(child as *mut c_void);
+        // SAFETY: `hwnd` is the live CEF child HWND on this UI thread; on
+        // success the OS takes ownership of the region, otherwise we free it.
+        unsafe {
+            if radius == 0 {
+                let _ = SetWindowRgn(hwnd, None, true);
+                return;
+            }
+            // The ellipse width/height are diameters; the region's right and
+            // bottom edges are exclusive, hence the +1.
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+            if region.is_invalid() {
+                return;
+            }
+            if SetWindowRgn(hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(HGDIOBJ::from(region));
+            }
+        }
+    }
+
     /// Records visibility changes and defers Win32 `ShowWindow`/`SetWindowPos`
     /// to the Windows CEF pump outside GPUI's `RefCell` borrow.
     pub(crate) fn set_hidden(&self, hidden: bool) {
@@ -313,6 +379,7 @@ impl Shared {
                 flags,
             );
         }
+        self.apply_clip(child, rect.width.max(1), rect.height.max(1));
         log::info!(
             "gpui-cef (win): set_geometry child_hwnd=0x{:x} rect=({}, {}, {}x{}) hidden={}",
             child,

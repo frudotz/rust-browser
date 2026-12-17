@@ -3333,7 +3333,12 @@ impl BrowserWindow {
     /// Windowed, it leaves room for the traffic lights and keeps every button
     /// on the right. Fullscreen has no traffic lights, so the sidebar toggle
     /// takes their place on the left.
-    fn render_titlebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(
+        &self,
+        layout: SidebarLayout,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let strip = div()
             .flex()
             .flex_shrink_0()
@@ -3348,11 +3353,43 @@ impl BrowserWindow {
                 .child(self.render_sidebar_toggle(cx))
                 .child(div().flex_1())
                 .child(self.render_nav_buttons(cx)),
+            // Windows has no traffic lights: our own caption buttons sit where
+            // they would, and the strip is a native caption (`HTCAPTION`) for
+            // dragging, double-click maximize and Aero snap. Its buttons occlude
+            // the drag area so they stay clickable.
+            #[cfg(target_os = "windows")]
             SidebarLayout::Window => strip
+                .relative()
+                .drag_region()
                 .justify_end()
-                .pl(px(TRAFFIC_LIGHTS_WIDTH - self.sidebar_inset))
-                .child(self.render_sidebar_toggle(cx))
-                .child(self.render_nav_buttons(cx)),
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(caption_buttons(maximized)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .occlude()
+                        .child(self.render_sidebar_toggle(cx))
+                        .child(self.render_nav_buttons(cx)),
+                ),
+            #[cfg(not(target_os = "windows"))]
+            SidebarLayout::Window => {
+                let _ = maximized;
+                strip
+                    .justify_end()
+                    .pl(px(TRAFFIC_LIGHTS_WIDTH - self.sidebar_inset))
+                    .child(self.render_sidebar_toggle(cx))
+                    .child(self.render_nav_buttons(cx))
+            }
         }
     }
 
@@ -3927,7 +3964,12 @@ impl BrowserWindow {
         ))
     }
 
-    fn render_sidebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(
+        &self,
+        layout: SidebarLayout,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -3946,7 +3988,7 @@ impl BrowserWindow {
             .gap(px(2.))
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(rgba(colors().glass_hover)))
             .on_drop(cx.listener(Self::open_dropped_files))
-            .child(self.render_titlebar(layout, cx))
+            .child(self.render_titlebar(layout, maximized, cx))
             .child(self.render_address_bar(cx))
             .child(div().h(px(6.)))
             .children(self.render_favorites(cx))
@@ -4059,6 +4101,7 @@ impl BrowserWindow {
                 div()
                     .flex_1()
                     .min_h(px(12.))
+                    .drag_region()
                     .on_mouse_down(MouseButton::Left, window_drag_handle),
                 DropSlot::TodayEnd,
                 cx,
@@ -4702,6 +4745,7 @@ impl BrowserWindow {
         // Kept open, the page moves aside for it; peeking, it floats over the
         // page like a sheet.
         let fullscreen = window.is_fullscreen();
+        let maximized = window.is_maximized();
         self.visible_sidebar_width = self.sidebar_width.min(Self::sidebar_max_width(window));
         let sidebar_width = self.visible_sidebar_width;
         let windowed = self.page_is_windowed(cx);
@@ -4776,6 +4820,7 @@ impl BrowserWindow {
                     } else {
                         SidebarLayout::Window
                     },
+                    maximized,
                     cx,
                 ))
         });
@@ -4789,6 +4834,11 @@ impl BrowserWindow {
         // to make room for them.
         // An agent's window has no sidebar, and keeps them in its strip.
         let hide_traffic_lights = shown <= 0.001 && !self.is_agent();
+        let win_strip = cfg!(target_os = "windows")
+            && !self.show_sidebar
+            && !self.is_agent()
+            && !fullscreen
+            && !onboarding;
         if hide_traffic_lights != self.traffic_lights_hidden {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
@@ -5193,6 +5243,7 @@ impl BrowserWindow {
                                 .w_full()
                                 .h(px(crate::style::ONBOARDING_STRIP))
                                 .bg(rgba(crate::style::onboarding_ground()))
+                                .drag_region()
                                 .on_mouse_down(MouseButton::Left, window_drag_handle),
                         )
                     })
@@ -5205,8 +5256,25 @@ impl BrowserWindow {
                             .left_0()
                             .w_full()
                             .h(px(PAGE_MARGIN * docked))
+                            .drag_region()
                             .on_mouse_down(MouseButton::Left, window_drag_handle),
                     )
+                    // Windows, sidebar away: the page has no strip above it to
+                    // carry the caption buttons, so it gets one of its own.
+                    .when(win_strip, |area| {
+                        area.pt(px(CAPTION_STRIP)).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(CAPTION_STRIP))
+                                .flex()
+                                .justify_end()
+                                .drag_region()
+                                .child(caption_buttons(maximized)),
+                        )
+                    })
                     // An agent's window: its strip, whether or not a page
                     // is under it.
                     .children(self.render_agent_strip(cx))

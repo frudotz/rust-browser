@@ -210,6 +210,21 @@ shortcuts![
 /// Keys that belong to whatever has the keyboard, the page included.
 const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
 
+/// Shortcuts only Windows has: F11 toggles borderless fullscreen (the window
+/// style swap is gpui's `toggle_fullscreen`). TODO: make fullscreen a user
+/// preference (borderless, or fullscreen only when a page asks for it).
+#[cfg(target_os = "windows")]
+const WINDOWS_SHORTCUTS: &[&str] = &["f11"];
+#[cfg(not(target_os = "windows"))]
+const WINDOWS_SHORTCUTS: &[&str] = &[];
+
+/// Binds [`WINDOWS_SHORTCUTS`].
+pub fn bind_platform_keys(cx: &mut App) {
+    if cfg!(target_os = "windows") {
+        cx.bind_keys([KeyBinding::new("f11", ToggleFullscreen, None)]);
+    }
+}
+
 /// The shortcuts the browser takes even while a web page has the keyboard.
 /// In windowed mode keys go straight to the page's own view, so these are
 /// handed over (see `WebviewOptions::reserved_shortcuts`); editing keys are
@@ -217,6 +232,7 @@ const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "
 pub fn browser_shortcuts() -> Vec<String> {
     ALL_SHORTCUTS
         .iter()
+        .chain(WINDOWS_SHORTCUTS)
         .filter(|keys| !EDITING_SHORTCUTS.contains(keys))
         .map(|keys| keys.to_string())
         .collect()
@@ -416,7 +432,7 @@ pub fn command_named(name: &str) -> Option<&'static Command> {
 
 /// Whether the browser itself uses a keystroke.
 pub fn is_browser_shortcut(keystroke: &gpui::Keystroke) -> bool {
-    ALL_SHORTCUTS.iter().any(|keys| {
+    ALL_SHORTCUTS.iter().chain(WINDOWS_SHORTCUTS).any(|keys| {
         gpui::Keystroke::parse(keys)
             .is_ok_and(|ours| ours.modifiers == keystroke.modifiers && ours.key == keystroke.key)
     })

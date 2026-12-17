@@ -492,6 +492,7 @@ fn finish_launch(
     history::History::init(cx);
 
     actions::bind_keys(cx);
+    actions::bind_platform_keys(cx);
     text_input::bind_keys(cx);
     command_bar::bind_keys(cx);
     cx.set_menus(actions::menus(&[]));
@@ -673,7 +674,8 @@ mod windows_smoke {
     const SMOKE_TITLE: &str = "orbit-win-smoke";
     const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-win-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body></body>";
     const CEF_LOG_TAIL_LINES: usize = 120;
-    const BEACON_INSET_PX: i32 = 8;
+    // Clear of the page's rounded corners (12 DIPs, up to 2x DPI).
+    const BEACON_INSET_PX: i32 = 26;
     const MIN_BEACON_PIXELS: usize = 1000;
 
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);

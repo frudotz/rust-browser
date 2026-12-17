@@ -492,6 +492,7 @@ impl Webview {
             options.hidden,
             options.message_source.clone(),
         ));
+        shared.set_corner_radius(options.corner_radius);
         let registration = pump::register(shared.clone(), cx.weak_entity(), cx.to_async());
 
         if parent_hwnd == 0 {
@@ -797,10 +798,14 @@ impl Webview {
     pub fn set_overlay_spots(&self, _spots: Vec<(gpui::Bounds<gpui::Pixels>, gpui::Pixels)>) {}
 
     pub fn corner_radius(&self) -> gpui::Pixels {
-        gpui::px(0.)
+        gpui::px(self.shared.corner_radius())
     }
 
-    pub fn set_corner_radius(&mut self, _radius: gpui::Pixels) {}
+    /// Rounds the page's child `HWND` with `SetWindowRgn`, applied by the
+    /// pump with the next geometry and re-applied on resize and DPI change.
+    pub fn set_corner_radius(&mut self, radius: gpui::Pixels) {
+        self.shared.set_corner_radius(f32::from(radius));
+    }
 
     pub fn move_to_window(&self, window: &Window) {
         if let Some(parent_hwnd) = parent_hwnd_from_window(window) {
@@ -980,6 +985,7 @@ impl Element for WebviewBoundsTracker {
             self.shared.reparent(parent_hwnd);
         }
         let scale = window.scale_factor();
+        self.shared.set_scale(scale);
         let rect = PhysicalRect {
             x: (f32::from(bounds.origin.x) * scale).round() as i32,
             y: (f32::from(bounds.origin.y) * scale).round() as i32,

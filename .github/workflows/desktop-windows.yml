@@ -1,10 +1,11 @@
-name: Desktop (Windows) check
+name: Desktop (Windows) build and smoke
 on:
   workflow_dispatch:
   push:
     paths:
       - 'desktop/**'
       - '.github/workflows/desktop-windows.yml'
+      - 'pins.json'
 
 permissions:
   contents: read
@@ -13,6 +14,8 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      PRODUCT_NAME: ${{ vars.PRODUCT_NAME }}
     defaults:
       run:
         working-directory: desktop
@@ -26,6 +29,20 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
+      - name: Test Windows packaging script
+        run: python scripts/test_package_windows.py
+      - name: Select product name
+        run: |
+          if (!$env:PRODUCT_NAME) {
+            $name = python scripts/package_windows.py --print-product-name
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            "PRODUCT_NAME=$name" >> $env:GITHUB_ENV
+          }
+      - name: Fetch and verify pinned CEF standard distribution
+        run: |
+          $cef = python scripts/package_windows.py --download "$env:RUNNER_TEMP/cef"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CEF_ROOT=$cef" >> $env:GITHUB_ENV
       - name: Vendor patched gpui
         shell: bash
         env:
@@ -33,10 +50,71 @@ jobs:
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: "false"
         run: bash scripts/vendor-gpui.sh
-      - name: Check Windows target
+      - name: Build Windows release cdylib
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS_PATH=%%i"
           call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
           where ninja >nul 2>&1 || choco install -y --no-progress ninja
-          cargo check --locked -p orbit-browser -p gpui-cef --target x86_64-pc-windows-msvc
+          cargo build --locked --release -p orbit-browser --lib --target x86_64-pc-windows-msvc || exit /b 1
+          dumpbin /exports target\x86_64-pc-windows-msvc\release\orbit_browser.dll | findstr /C:"RunWinMain" || exit /b 1
+      - name: Package Windows portable zip
+        run: |
+          python scripts/package_windows.py --dll target/x86_64-pc-windows-msvc/release/orbit_browser.dll --cef-root "$env:CEF_ROOT" --out dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Smoke test unpacked Windows build
+        timeout-minutes: 5
+        run: |
+          $name = $env:PRODUCT_NAME
+          if (Test-Path smoke) { Remove-Item -Recurse -Force smoke }
+          Expand-Archive -LiteralPath "dist/$name-windows-x64.zip" -DestinationPath smoke
+          icacls "smoke/$name" /grant '*S-1-15-2-2:(OI)(CI)(RX)'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $appdata = Join-Path $env:RUNNER_TEMP "orbit-smoke-appdata"
+          if (Test-Path $appdata) { Remove-Item -Recurse -Force $appdata }
+          New-Item -ItemType Directory -Force -Path $appdata | Out-Null
+
+          $stdout = Join-Path $env:RUNNER_TEMP "orbit-smoke-stdout.log"
+          $stderr = Join-Path $env:RUNNER_TEMP "orbit-smoke-stderr.log"
+          $env:LOCALAPPDATA = $appdata
+          $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
+          $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "30"
+
+          $exe = (Resolve-Path "smoke/$name/$name.exe").Path
+          $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          $null = $proc.Handle
+          if (-not $proc.WaitForExit(60000)) {
+            taskkill /F /T /PID $proc.Id | Out-Null
+            Write-Error "Windows smoke process timed out after 60s"
+            exit 1
+          }
+          $code = $proc.ExitCode
+          $appLog = Join-Path $appdata "$name\logs\$name.log"
+
+          Write-Host "=== exit code: $code ==="
+          $combined = ""
+          foreach ($f in @($stdout, $stderr, $appLog)) {
+            if (Test-Path $f) {
+              Write-Host "=== $f ==="
+              $content = Get-Content -Raw -LiteralPath $f
+              Write-Host $content
+              $combined += $content + "`n"
+            }
+          }
+
+          if ($code -ne 0) {
+            Write-Error "Windows smoke exited with code $code"
+            exit $code
+          }
+          if ($combined -notmatch "WINDOWS_SMOKE_OK") {
+            Write-Error "Missing WINDOWS_SMOKE_OK marker in smoke logs"
+            exit 1
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.PRODUCT_NAME }}-windows-x64
+          path: desktop/dist/*.zip
+          if-no-files-found: error
+          compression-level: 0

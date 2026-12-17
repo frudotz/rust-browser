@@ -29,15 +29,25 @@ wrap_permission_handler! {
             &self,
             _browser: Option<&mut Browser>,
             _prompt_id: u64,
-            _requesting_origin: Option<&CefString>,
+            requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else { return 0 };
-            if !is_pointer_lock_only(requested_permissions) {
-                return 0;
-            }
-            callback.cont(PermissionRequestResult::ACCEPT);
+            let accept = is_pointer_lock_only(requested_permissions);
+            log::info!(
+                "gpui-cef (win): permission prompt origin={:?} permissions={:#x} -> {}",
+                requesting_origin.map(|o| o.to_string()),
+                requested_permissions,
+                if accept { "accept (pointer lock)" } else { "deny" }
+            );
+            // Resolve every prompt at once: an unanswered prompt stalls the
+            // navigation that raised it until CEF times it out (~50 s).
+            callback.cont(if accept {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            });
             1
         }
     }

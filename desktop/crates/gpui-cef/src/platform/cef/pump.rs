@@ -443,9 +443,11 @@ fn check_after_panics(cx: Option<&AsyncApp>) {
     if !crate::panics::take_caught() {
         return;
     }
+    let panic = crate::panics::take_panic();
     let app = APP.with(|slot| slot.borrow().clone());
     let Some(cx) = cx.cloned().or(app) else {
         log::error!("a panic was caught before the browser was up; ending");
+        log_panic_before_abort(panic.as_ref());
         std::process::abort();
     };
     if gpui_still_runs(&cx) {
@@ -453,7 +455,16 @@ fn check_after_panics(cx: Option<&AsyncApp>) {
         return;
     }
     log::error!("gpui cannot go on after the panic; ending, as the panic would have");
+    log_panic_before_abort(panic.as_ref());
     std::process::abort();
+}
+
+/// Logs the caught panic's location and message before the process ends.
+fn log_panic_before_abort(panic: Option<&crate::panics::PanicRecord>) {
+    match panic {
+        Some(panic) => log::error!("caught panic: {}", panic.describe()),
+        None => log::error!("caught panic: unknown location: (no message)"),
+    }
 }
 
 /// Whether gpui still runs what is put off for it. A panic through one of

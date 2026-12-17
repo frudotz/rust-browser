@@ -17,6 +17,9 @@ jobs:
       run:
         working-directory: desktop
     steps:
+      - name: Keep LF line endings (patches must apply)
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:

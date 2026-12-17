@@ -331,8 +331,9 @@ pub(crate) fn shortcut_candidates(flags: u32, windows_key_code: i32) -> Vec<gpui
         platform: flags & EVENTFLAG_COMMAND_DOWN != 0,
         function: false,
     };
-    // Plain typing never counts as a shortcut.
-    if !modifiers.control && !modifiers.alt && !modifiers.platform {
+    // Plain typing never counts as a shortcut; function keys are not typing.
+    let function_key = key.len() > 1 && key.starts_with('f');
+    if !function_key && !modifiers.control && !modifiers.alt && !modifiers.platform {
         return Vec::new();
     }
     let keystroke = |key: &str, modifiers: Modifiers| gpui::Keystroke {
@@ -360,11 +361,17 @@ fn shortcut_key(code: i32) -> Option<(&'static str, Option<&'static str>)> {
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
         "s", "t", "u", "v", "w", "x", "y", "z",
     ];
+    const FUNCTION_KEYS: [&str; 12] = [
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ];
     const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     Some(match code {
         0x41..=0x5A => (LETTERS[(code - 0x41) as usize], None),
         0x30..=0x39 => (DIGITS[(code - 0x30) as usize], None),
         0x09 => ("tab", None),
+        0x21 => ("pageup", None),
+        0x22 => ("pagedown", None),
+        0x70..=0x7B => (FUNCTION_KEYS[(code - 0x70) as usize], None),
         0x25 => ("left", None),
         0x26 => ("up", None),
         0x27 => ("right", None),

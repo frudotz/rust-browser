@@ -181,6 +181,92 @@ jobs:
               Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue
             }
           }
+      - name: Smoke test keyboard input and tab close
+        id: smoke_input
+        timeout-minutes: 5
+        run: |
+          $name = $env:PRODUCT_NAME
+          $appdata = Join-Path $env:RUNNER_TEMP "orbit-input-appdata"
+          if (Test-Path $appdata) { Remove-Item -Recurse -Force $appdata }
+          New-Item -ItemType Directory -Force -Path $appdata | Out-Null
+
+          $webroot = Join-Path $env:RUNNER_TEMP "orbit-input-web"
+          if (Test-Path $webroot) { Remove-Item -Recurse -Force $webroot }
+          New-Item -ItemType Directory -Force -Path $webroot | Out-Null
+          # The page reports every change of its field back to the local
+          # server (visible in the server's request log) as /typed?v=<text>.
+          $html = @(
+            '<!doctype html>'
+            '<html><head><meta charset="utf-8"><title>orbit-win-input</title></head>'
+            '<body><input id="t" autofocus style="width:80%;font-size:32px">'
+            '<script>document.getElementById("t").addEventListener("input",function(e){fetch("/typed?v="+encodeURIComponent(e.target.value))});</script>'
+            '</body></html>'
+          ) -join "`n"
+          Set-Content -LiteralPath (Join-Path $webroot "input.html") -Value $html -Encoding UTF8
+
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+          $listener.Stop()
+
+          $httpOut = Join-Path $env:RUNNER_TEMP "orbit-input-http-stdout.log"
+          $httpErr = Join-Path $env:RUNNER_TEMP "orbit-input-http-stderr.log"
+          $httpProc = Start-Process -FilePath "python" `
+            -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", $webroot) `
+            -RedirectStandardOutput $httpOut -RedirectStandardError $httpErr -PassThru
+          try {
+            $url = "http://127.0.0.1:$port/input.html"
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) { $ready = $true; break }
+              } catch { Start-Sleep -Milliseconds 200 }
+            }
+            if (-not $ready) { Write-Error "Local input HTTP server did not become ready on $url"; exit 1 }
+
+            $stdout = Join-Path $env:RUNNER_TEMP "orbit-input-stdout.log"
+            $stderr = Join-Path $env:RUNNER_TEMP "orbit-input-stderr.log"
+            $appLog = Join-Path $appdata "$name\logs\$name.log"
+            $env:LOCALAPPDATA = $appdata
+            $env:ORBIT_DEV_WINDOWS_SMOKE = "1"
+            $env:ORBIT_DEV_WINDOWS_SMOKE_INPUT = "1"
+            $env:ORBIT_DEV_WINDOWS_SMOKE_URL = $url
+            $env:ORBIT_DEV_WINDOWS_SMOKE_TIMEOUT_SECS = "45"
+
+            $exe = (Resolve-Path "smoke/$name/$name.exe").Path
+            $proc = Start-Process -FilePath $exe -ArgumentList "--windows-smoke" `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            $null = $proc.Handle
+            $timedOut = -not $proc.WaitForExit(80000)
+            if ($timedOut) { taskkill /F /T /PID $proc.Id | Out-Null }
+            $code = if ($timedOut) { 124 } else { $proc.ExitCode }
+
+            Write-Host "=== exit code: $code ==="
+            $combined = ""
+            foreach ($f in @($stdout, $stderr, $appLog, $httpErr)) {
+              if (Test-Path $f) {
+                Write-Host "=== $f ==="
+                $content = Get-Content -Raw -LiteralPath $f
+                Write-Host $content
+                $combined += $content + "`n"
+              }
+            }
+            if ($timedOut) { Write-Error "Input smoke timed out"; exit 1 }
+            if ($code -ne 0) { Write-Error "Input smoke exited with code $code"; exit $code }
+            foreach ($marker in @("WINDOWS_INPUT_OK", "WINDOWS_TABCLOSE_OK", "WINDOWS_LASTTAB_OK")) {
+              if ($combined -notmatch $marker) { Write-Error "Missing $marker marker"; exit 1 }
+            }
+            # The page itself told the server what was typed into it.
+            if ((Get-Content -Raw -LiteralPath $httpErr) -notmatch "GET /typed\?v=orbit") {
+              Write-Error "Local server never saw the typed text (GET /typed?v=orbit)"
+              exit 1
+            }
+          } finally {
+            if ($httpProc -and -not $httpProc.HasExited) {
+              Stop-Process -Id $httpProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
       - name: Upload Windows smoke screenshot
         if: always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

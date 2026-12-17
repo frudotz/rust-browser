@@ -16,6 +16,9 @@
 //!   ever added.
 
 mod handlers;
+#[allow(dead_code)]
+#[path = "../cef/input.rs"]
+mod input;
 mod pump;
 
 use std::{
@@ -36,7 +39,8 @@ use cef::{
 };
 use gpui::{
     div, prelude::*, App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Render, Style, Window,
+    InspectorElementId, KeyDownEvent, KeyUpEvent, LayoutId, Pixels, Render, Style, Subscription,
+    Window,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -218,8 +222,16 @@ impl Runtime {
     /// Site permission clearing is not wired in the WP-0 spike.
     pub fn forget_site_permissions(&self, _url: &str) {}
 
-    /// Shortcut interception is deferred to WP-2 on Windows.
-    pub fn reserve_shortcuts(&self, _shortcuts: &[String]) {}
+    /// Keystrokes, in gpui binding syntax, taken from every page before it
+    /// sees them (see `GpuiCefWinKeyboardHandler`). Replaces the last list.
+    pub fn reserve_shortcuts(&self, shortcuts: &[String]) {
+        handlers::set_every_page_shortcuts(
+            shortcuts
+                .iter()
+                .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
+                .collect(),
+        );
+    }
 
     /// Shortcut interception is deferred to WP-2 on Windows.
     pub fn reserve_until_typing(&self, _shortcuts: &[String]) {}
@@ -480,6 +492,7 @@ pub struct Webview {
     shared: Rc<Shared>,
     focus_handle: FocusHandle,
     _pump: pump::Registration,
+    _focus: [Subscription; 2],
 }
 
 impl Webview {
@@ -493,7 +506,19 @@ impl Webview {
             options.message_source.clone(),
         ));
         shared.set_corner_radius(options.corner_radius);
-        let registration = pump::register(shared.clone(), cx.weak_entity(), cx.to_async());
+        shared.set_reserved_shortcuts(
+            options
+                .reserved_shortcuts
+                .iter()
+                .filter_map(|shortcut| gpui::Keystroke::parse(shortcut).ok())
+                .collect(),
+        );
+        let registration = pump::register(
+            shared.clone(),
+            cx.weak_entity(),
+            cx.to_async(),
+            window.window_handle(),
+        );
 
         if parent_hwnd == 0 {
             log::error!("gpui-cef (win): could not obtain Win32 HWND from GPUI window");
@@ -545,10 +570,57 @@ impl Webview {
             }
         }
 
+        let focus_handle = cx.focus_handle();
+        // gpui focus decides whether CEF treats the page as focused; the
+        // Win32 side of it is applied by the pump (`Shared::request_focus`).
+        let focus = [
+            cx.on_focus_in(&focus_handle, window, |this, _, _| {
+                this.shared.request_focus(true)
+            }),
+            cx.on_focus_out(&focus_handle, window, |this, _, _, _| {
+                this.shared.request_focus(false)
+            }),
+        ];
         Self {
             shared,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             _pump: registration,
+            _focus: focus,
+        }
+    }
+
+    /// A key gpui had (it has Win32 focus until the page's HWND is clicked)
+    /// is given to the page the way Windows would: key down, then the
+    /// character it makes, then key up.
+    fn send_key_down(&self, event: &KeyDownEvent) {
+        let Some(host) = self.shared.host() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        host.send_key_event(Some(&input::key_down_event(keystroke)));
+        let modifiers = keystroke.modifiers;
+        // Ctrl-letter and Win-key combinations are commands, not text; Ctrl
+        // with Alt is AltGr, which makes text.
+        if (modifiers.control && !modifiers.alt) || modifiers.platform || modifiers.function {
+            return;
+        }
+        let text = match keystroke.key.as_str() {
+            "enter" => Some("\r"),
+            _ => keystroke
+                .key_char
+                .as_deref()
+                .filter(|text| !text.is_empty() && text.chars().all(|c| !c.is_control())),
+        };
+        if let Some(text) = text {
+            for character in input::text_events(text) {
+                host.send_key_event(Some(&character));
+            }
+        }
+    }
+
+    fn send_key_up(&self, event: &KeyUpEvent) {
+        if let Some(host) = self.shared.host() {
+            host.send_key_event(Some(&input::key_up_event(&event.keystroke)));
         }
     }
 
@@ -933,6 +1005,8 @@ impl Render for Webview {
         }
         div()
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| this.send_key_down(event)))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| this.send_key_up(event)))
             .size_full()
             .child(WebviewBoundsTracker {
                 shared: self.shared.clone(),

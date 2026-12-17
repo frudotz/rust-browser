@@ -70,6 +70,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-end", SelectEnd, Some(CONTEXT)),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some(CONTEXT)),
     ]);
+    // Windows' word and line movement is on Ctrl (and Home/End, bound above).
+    #[cfg(target_os = "windows")]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some(CONTEXT)),
+        KeyBinding::new("ctrl-left", WordLeft, Some(CONTEXT)),
+        KeyBinding::new("ctrl-right", WordRight, Some(CONTEXT)),
+        KeyBinding::new("shift-ctrl-left", SelectWordLeft, Some(CONTEXT)),
+        KeyBinding::new("shift-ctrl-right", SelectWordRight, Some(CONTEXT)),
+    ]);
 }
 
 /// The text changed, by typing, pasting, or IME.

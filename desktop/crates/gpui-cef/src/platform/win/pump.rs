@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{AsyncApp, WeakEntity};
+use gpui::{AnyWindowHandle, AsyncApp, WeakEntity};
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -88,6 +88,7 @@ struct RegisteredView {
     shared: Rc<Shared>,
     webview: WeakEntity<Webview>,
     cx: AsyncApp,
+    window: AnyWindowHandle,
 }
 
 struct Pump {
@@ -160,6 +161,7 @@ pub(crate) fn register(
     shared: Rc<Shared>,
     webview: WeakEntity<Webview>,
     cx: AsyncApp,
+    window: AnyWindowHandle,
 ) -> Registration {
     ensure_running();
     PUMP.with(|slot| {
@@ -174,6 +176,7 @@ pub(crate) fn register(
             shared,
             webview,
             cx,
+            window,
         });
         Registration { id }
     })
@@ -334,6 +337,7 @@ fn do_pump_tick() {
         flush_native_views();
         drain_runtime_events();
         drain_webview_updates();
+        drain_page_input();
     });
 
     IN_WORK.set(false);
@@ -374,6 +378,52 @@ fn drain_runtime_events() {
             }
         }
     });
+}
+
+/// Hands gpui what the page's own HWND received: browser shortcuts, and the
+/// keyboard moving into the page.
+fn drain_page_input() {
+    let snapshot: Vec<(Rc<Shared>, WeakEntity<Webview>, AsyncApp, AnyWindowHandle)> =
+        PUMP.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|pump| {
+                    pump.views
+                        .borrow()
+                        .iter()
+                        .map(|view| {
+                            (
+                                view.shared.clone(),
+                                view.webview.clone(),
+                                view.cx.clone(),
+                                view.window,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    for (shared, webview, mut cx, window) in snapshot {
+        let shortcuts = shared.take_shortcuts();
+        let got_focus = shared.take_page_got_focus();
+        if shortcuts.is_empty() && !got_focus {
+            continue;
+        }
+        let result = cx.update_window(window, |_, window, cx| {
+            if got_focus {
+                if let Some(webview) = webview.upgrade() {
+                    let focus = webview.read(cx).focus_handle.clone();
+                    window.focus(&focus, cx);
+                }
+            }
+            for keystroke in shortcuts {
+                window.dispatch_keystroke(keystroke, cx);
+            }
+        });
+        if let Err(error) = result {
+            log::warn!("could not hand a page event to gpui: {error}");
+        }
+    }
 }
 
 fn drain_webview_updates() {

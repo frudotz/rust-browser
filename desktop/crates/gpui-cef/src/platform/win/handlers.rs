@@ -15,10 +15,11 @@ use cef::{rc::Rc as _, *};
 use windows::Win32::{
     Foundation::HWND,
     Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
+    UI::Input::KeyboardAndMouse::{GetFocus, SetFocus},
     UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
+        GetWindowLongPtrW, IsChild, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE,
+        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CLIPCHILDREN,
     },
 };
 
@@ -88,6 +89,22 @@ pub(crate) struct Shared {
     messages: RefCell<Vec<String>>,
     events: RefCell<Vec<crate::WebviewEvent>>,
     dirty: Cell<bool>,
+    reserved_shortcuts: RefCell<Vec<gpui::Keystroke>>,
+    pending_shortcuts: RefCell<Vec<gpui::Keystroke>>,
+    page_got_focus: Cell<bool>,
+    /// A `CefBrowserHost::SetFocus` to make on the next pump tick.
+    browser_focus: Cell<Option<bool>>,
+    /// Win32 keyboard focus is to go back to the gpui window on the next tick.
+    release_native_focus: Cell<bool>,
+}
+
+thread_local! {
+    static EVERY_PAGE_SHORTCUTS: RefCell<Vec<gpui::Keystroke>> = const { RefCell::new(Vec::new()) };
+}
+
+/// See `Runtime::reserve_shortcuts`.
+pub(crate) fn set_every_page_shortcuts(shortcuts: Vec<gpui::Keystroke>) {
+    EVERY_PAGE_SHORTCUTS.with(|slot| *slot.borrow_mut() = shortcuts);
 }
 
 /// Ensures `parent_hwnd` has `WS_CLIPCHILDREN` so Win32 parent painting never
@@ -158,7 +175,55 @@ impl Shared {
             messages: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
+            reserved_shortcuts: RefCell::new(Vec::new()),
+            pending_shortcuts: RefCell::new(Vec::new()),
+            page_got_focus: Cell::new(false),
+            browser_focus: Cell::new(None),
+            release_native_focus: Cell::new(false),
         }
+    }
+
+    pub(crate) fn set_reserved_shortcuts(&self, shortcuts: Vec<gpui::Keystroke>) {
+        *self.reserved_shortcuts.borrow_mut() = shortcuts;
+    }
+
+    pub(crate) fn is_reserved_shortcut(&self, keystroke: &gpui::Keystroke) -> bool {
+        let matches = |reserved: &gpui::Keystroke| {
+            reserved.modifiers == keystroke.modifiers && reserved.key == keystroke.key
+        };
+        self.reserved_shortcuts.borrow().iter().any(matches)
+            || EVERY_PAGE_SHORTCUTS.with(|shortcuts| shortcuts.borrow().iter().any(matches))
+    }
+
+    /// A browser shortcut the page's own HWND received: handed to gpui by the pump.
+    pub(crate) fn push_shortcut(&self, keystroke: gpui::Keystroke) {
+        self.pending_shortcuts.borrow_mut().push(keystroke);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn take_shortcuts(&self) -> Vec<gpui::Keystroke> {
+        std::mem::take(&mut *self.pending_shortcuts.borrow_mut())
+    }
+
+    /// CEF reports the page took the keyboard (a click in it).
+    pub(crate) fn set_page_got_focus(&self) {
+        self.page_got_focus.set(true);
+        pump::schedule(0);
+    }
+
+    pub(crate) fn take_page_got_focus(&self) -> bool {
+        self.page_got_focus.replace(false)
+    }
+
+    /// Queues CEF's focus flag (and, on losing it, Win32 keyboard focus) for
+    /// the pump: Win32 focus changes send messages straight into gpui's
+    /// `WndProc`, which must not happen inside a gpui callback.
+    pub(crate) fn request_focus(&self, focused: bool) {
+        self.browser_focus.set(Some(focused));
+        if !focused {
+            self.release_native_focus.set(true);
+        }
+        pump::schedule(0);
     }
 
     pub(crate) fn browser(&self) -> Option<Browser> {
@@ -224,6 +289,22 @@ impl Shared {
             *self.pending_url.borrow_mut() = Some(url.to_string());
             pump::schedule(0);
         }
+    }
+
+    /// Hides the page's HWND and parents it to nothing, so a close of it
+    /// cannot reach the gpui window (see `do_close`).
+    pub(crate) fn detach_for_close(&self) {
+        let child = self.child_hwnd.get();
+        if child == 0 {
+            return;
+        }
+        let child = HWND(child as *mut c_void);
+        // SAFETY: `child` is this browser's own HWND, on this UI thread.
+        unsafe {
+            let _ = ShowWindow(child, SW_HIDE);
+            let _ = SetParent(child, None);
+        }
+        self.parent_hwnd.set(0);
     }
 
     pub(crate) fn force_close(&self) {
@@ -326,6 +407,25 @@ impl Shared {
         let child = self.child_hwnd.get();
         if child == 0 {
             return;
+        }
+        if let Some(focused) = self.browser_focus.take() {
+            if let Some(host) = self.host() {
+                host.set_focus(focused as i32);
+            }
+        }
+        if self.release_native_focus.replace(false) {
+            let parent = self.parent_hwnd.get();
+            // SAFETY: plain focus queries and a focus move on this UI thread.
+            unsafe {
+                let focus = GetFocus();
+                let child = HWND(child as *mut c_void);
+                if parent != 0
+                    && !focus.0.is_null()
+                    && (focus == child || IsChild(child, focus).as_bool())
+                {
+                    let _ = SetFocus(Some(HWND(parent as *mut c_void)));
+                }
+            }
         }
         if self.reparent_dirty.replace(false) {
             let new_parent_hwnd = self.parent_hwnd.get();
@@ -719,6 +819,12 @@ wrap_life_span_handler! {
         }
 
         fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            // For a browser parented with `SetAsChild`, CEF's default close
+            // posts WM_CLOSE to the *top-level parent*, which is the whole
+            // gpui window: closing a tab closed the app. Take the page's
+            // HWND out from under the window first, so that the default
+            // close only reaches (and destroys) the page itself.
+            self.shared.detach_for_close();
             0
         }
 
@@ -865,8 +971,63 @@ wrap_request_handler! {
     }
 }
 
+/// Keys that reach the page's own HWND (it has Win32 focus after a click in
+/// it) never pass through gpui's key bindings, so the browser's shortcuts are
+/// picked out here, before the page sees them, and handed to gpui.
+wrap_keyboard_handler! {
+    pub(crate) struct GpuiCefWinKeyboardHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: *mut u8,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
+                let host = browser.and_then(|browser| browser.host());
+                if let Some(host) = host.filter(|host| host.is_fullscreen() != 0) {
+                    host.exit_fullscreen(1);
+                    return 1;
+                }
+            }
+            match super::input::shortcut_candidates(event.modifiers, event.windows_key_code)
+                .into_iter()
+                .find(|keystroke| self.shared.is_reserved_shortcut(keystroke))
+            {
+                Some(keystroke) => {
+                    self.shared.push_shortcut(keystroke);
+                    1
+                }
+                None => 0,
+            }
+        }
+    }
+}
+
+wrap_focus_handler! {
+    pub(crate) struct GpuiCefWinFocusHandler {
+        shared: Rc<Shared>,
+    }
+
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            self.shared.set_page_got_focus();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ClientHandlers {
+    keyboard: KeyboardHandler,
+    focus: FocusHandler,
     life_span: LifeSpanHandler,
     display: DisplayHandler,
     load: LoadHandler,
@@ -879,6 +1040,14 @@ wrap_client! {
     }
 
     impl Client {
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(self.handlers.keyboard.clone())
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(self.handlers.focus.clone())
+        }
+
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(self.handlers.life_span.clone())
         }
@@ -900,6 +1069,8 @@ wrap_client! {
 impl GpuiCefWinClient {
     pub(crate) fn build(shared: Rc<Shared>) -> Client {
         Self::new(ClientHandlers {
+            keyboard: GpuiCefWinKeyboardHandler::new(shared.clone()),
+            focus: GpuiCefWinFocusHandler::new(shared.clone()),
             life_span: GpuiCefWinLifeSpanHandler::new(shared.clone()),
             display: GpuiCefWinDisplayHandler::new(shared.clone()),
             load: GpuiCefWinLoadHandler::new(shared.clone()),

@@ -336,6 +336,8 @@ pub struct WindowsSmokeState {
     pub focused_hwnd: isize,
     pub bounds: Option<(i32, i32)>,
     pub child_rect: Option<(i32, i32, i32, i32)>,
+    pub corner_radius_px: i32,
+    pub scale_factor: f32,
     pub current_url: String,
     pub load_started_url: Option<String>,
     pub loaded_url: Option<String>,
@@ -579,6 +581,8 @@ impl Webview {
             options.url.clone(),
             parent_hwnd,
             options.hidden,
+            options.corner_radius,
+            window.scale_factor(),
             options.message_source.clone(),
             reserved_shortcuts,
         ));
@@ -762,6 +766,8 @@ impl Webview {
                 .shared
                 .bounds()
                 .map(|rect| (rect.x, rect.y, rect.width, rect.height)),
+            corner_radius_px: self.shared.corner_radius_px(),
+            scale_factor: self.shared.scale_factor(),
             current_url: self.shared.url(),
             load_started_url: self.shared.load_started_url(),
             loaded_url: self.shared.loaded_url(),
@@ -910,10 +916,12 @@ impl Webview {
     pub fn set_overlay_spots(&self, _spots: Vec<(gpui::Bounds<gpui::Pixels>, gpui::Pixels)>) {}
 
     pub fn corner_radius(&self) -> gpui::Pixels {
-        gpui::px(0.)
+        gpui::px(self.shared.corner_radius())
     }
 
-    pub fn set_corner_radius(&mut self, _radius: gpui::Pixels) {}
+    pub fn set_corner_radius(&mut self, radius: gpui::Pixels) {
+        self.shared.set_corner_radius(f32::from(radius));
+    }
 
     pub fn move_to_window(&self, window: &Window) {
         self.shared.set_window(window.window_handle());
@@ -1108,7 +1116,7 @@ impl Element for WebviewBoundsTracker {
             width: (f32::from(bounds.size.width) * scale).round().max(1.) as i32,
             height: (f32::from(bounds.size.height) * scale).round().max(1.) as i32,
         };
-        self.shared.set_bounds(rect);
+        self.shared.set_bounds(rect, scale);
     }
 
     fn paint(

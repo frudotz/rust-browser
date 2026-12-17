@@ -302,6 +302,10 @@ shortcuts![
         ("ctrl-v", Paste),
         ("ctrl-a", SelectAll),
         // Window / App
+        // Windows: F11 toggles borderless fullscreen cleanly.
+        // TODO(windows-fullscreen): make Windows fullscreen behavior
+        // (e.g. auto-hiding sidebar/chrome vs keeping sidebar toggleable)
+        // a user preference once settings support platform-specific options.
         ("f11", ToggleFullscreen),
         ("ctrl-shift-q", Quit),
     ],

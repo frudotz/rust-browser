@@ -546,3 +546,169 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_ground(_window: &Window, _color: Option<u32>) {}
+
+/// Height of the custom client-side Windows caption bar in logical pixels.
+#[cfg(target_os = "windows")]
+pub const WINDOWS_TITLEBAR_HEIGHT: f32 = 36.;
+
+/// Width of each Windows caption button (Minimize, Maximize/Restore, Close) in logical pixels.
+#[cfg(target_os = "windows")]
+pub const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.;
+
+/// Windows Minimize, Maximize/Restore, and Close buttons backed by GPUI's
+/// `WindowControlArea` (`WM_NCHITTEST` `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`).
+///
+/// Each button calls `.occlude()` so its hitbox supersedes the parent titlebar's
+/// `WindowControlArea::Drag`, and intentionally omits GPUI click handlers so
+/// `gpui_windows` handles native non-client clicks, maximize/restore toggling,
+/// and Windows 11 Snap Layouts.
+#[cfg(target_os = "windows")]
+pub fn windows_caption_buttons(window: &Window) -> gpui::Div {
+    use gpui::{div, prelude::*, px, rgba, WindowControlArea};
+
+    let p = crate::style::colors();
+    let minimizable = window.is_minimizable();
+    let resizable = window.is_resizable();
+    let maximized = window.is_maximized();
+    let fg = rgba(p.text);
+    let disabled_fg = rgba(p.text_faint);
+
+    let min_fg = if minimizable { fg } else { disabled_fg };
+    let min_btn = div()
+        .id("win-minimize")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(WINDOWS_CAPTION_BUTTON_WIDTH))
+        .h_full()
+        .occlude()
+        .window_control_area(WindowControlArea::Min)
+        .when(minimizable, |btn| {
+            btn.hover(|s| s.bg(rgba(p.glass_hover)))
+                .active(|s| s.bg(rgba(p.glass_active)))
+        })
+        .child(div().w(px(10.)).h(px(1.5)).rounded(px(0.5)).bg(min_fg));
+
+    let max_fg = if resizable { fg } else { disabled_fg };
+    let max_glyph = if maximized {
+        div()
+            .relative()
+            .size(px(10.))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .size(px(8.))
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(max_fg)
+                    .rounded_tr(px(1.5)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .size(px(8.))
+                    .border_1()
+                    .border_color(max_fg)
+                    .rounded(px(1.5)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size(px(10.))
+            .border_1()
+            .border_color(max_fg)
+            .rounded(px(1.5))
+            .into_any_element()
+    };
+    let max_btn = div()
+        .id("win-maximize")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(WINDOWS_CAPTION_BUTTON_WIDTH))
+        .h_full()
+        .occlude()
+        .window_control_area(WindowControlArea::Max)
+        .when(resizable, |btn| {
+            btn.hover(|s| s.bg(rgba(p.glass_hover)))
+                .active(|s| s.bg(rgba(p.glass_active)))
+        })
+        .child(max_glyph);
+
+    let close_btn = div()
+        .id("win-close")
+        .group("win-close")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(WINDOWS_CAPTION_BUTTON_WIDTH))
+        .h_full()
+        .occlude()
+        .window_control_area(WindowControlArea::Close)
+        .hover(|s| s.bg(rgba(0xe81123ff)))
+        .active(|s| s.bg(rgba(0xe81123cc)))
+        .child(
+            gpui::svg()
+                .path("icons/x.svg")
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(fg)
+                .group_hover("win-close", |s| s.text_color(gpui::white())),
+        );
+
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .h_full()
+        .child(min_btn)
+        .child(max_btn)
+        .child(close_btn)
+}
+
+/// Custom client-side Windows caption bar: full-width `WindowControlArea::Drag`
+/// (`WM_NCHITTEST` `HTCAPTION` for move, double-click maximize/restore, Aero
+/// Snap, and system menu) with optional left controls, window title, and
+/// top-right Minimize / Maximize-Restore / Close buttons.
+#[cfg(target_os = "windows")]
+pub fn windows_titlebar(
+    window: &Window,
+    title: &str,
+    left: Option<gpui::AnyElement>,
+    bg: Option<u32>,
+) -> gpui::Div {
+    use gpui::{div, prelude::*, px, rgba, SharedString, WindowControlArea};
+
+    let p = crate::style::colors();
+    let left_pad = if left.is_some() { 6. } else { 14. };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(WINDOWS_TITLEBAR_HEIGHT))
+        .flex()
+        .items_center()
+        .pl(px(left_pad))
+        .gap(px(6.))
+        .when_some(bg, |bar, color| bar.bg(rgba(color)))
+        .window_control_area(WindowControlArea::Drag)
+        .children(left)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(rgba(p.text_dim))
+                .child(SharedString::from(title.to_string())),
+        )
+        .child(windows_caption_buttons(window))
+}

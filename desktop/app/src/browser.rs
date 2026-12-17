@@ -465,6 +465,7 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 /// Where the sidebar is being drawn.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarLayout {
     /// Beside the page, under the traffic lights.
@@ -2739,16 +2740,20 @@ impl BrowserWindow {
     /// The gap between the sidebar and the page, all of it grabbable: drag it
     /// to resize the sidebar, double-click it to put the width back. Like
     /// Arc, the cursor is the only sign of it.
-    fn render_sidebar_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_resize_handle(
+        &self,
+        top_offset: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // From where the sidebar's content ends to the page card's edge.
         let left = self.visible_sidebar_width - SIDEBAR_RIGHT_PADDING;
         div()
             .id("sidebar-resize")
             .absolute()
-            .top_0()
+            .top(px(top_offset))
+            .bottom_0()
             .left(px(left))
             .w(px(SIDEBAR_RIGHT_PADDING + PAGE_GAP))
-            .h_full()
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(
                 MouseButton::Left,
@@ -3161,6 +3166,10 @@ impl BrowserWindow {
             .justify_center()
             .size(px(28.))
             .rounded(px(8.))
+            // On Windows, interactive buttons inside a `WindowControlArea::Drag`
+            // strip must occlude the parent drag hitbox so WM_NCHITTEST returns
+            // HTCLIENT rather than HTCAPTION.
+            .when(cfg!(target_os = "windows"), |el| el.occlude())
             // Inside a drag handle, a press on a button must not move the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(icon(
@@ -3324,6 +3333,7 @@ impl BrowserWindow {
             .justify_center()
             .size(px(28.))
             .rounded(px(8.))
+            .when(cfg!(target_os = "windows"), |el| el.occlude())
             // Inside a drag handle, a press on a button must not move the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(arrow);
@@ -3361,25 +3371,42 @@ impl BrowserWindow {
     /// on the right. Fullscreen has no traffic lights, so the sidebar toggle
     /// takes their place on the left.
     fn render_titlebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
-        let strip = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(2.))
-            // Inset from the top, it loses the inset twice to stay centered
-            // on the traffic lights.
-            .h(px(TITLEBAR_HEIGHT - 2. * self.sidebar_inset))
-            .on_mouse_down(MouseButton::Left, window_drag_handle);
-        match layout {
-            SidebarLayout::Fullscreen => strip
+        #[cfg(target_os = "windows")]
+        {
+            let _ = layout;
+            return div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.))
+                .h(px(40.))
+                .window_control_area(gpui::WindowControlArea::Drag)
                 .child(self.render_sidebar_toggle(cx))
                 .child(div().flex_1())
-                .child(self.render_nav_buttons(cx)),
-            SidebarLayout::Window => strip
-                .justify_end()
-                .pl(px(TRAFFIC_LIGHTS_WIDTH - self.sidebar_inset))
-                .child(self.render_sidebar_toggle(cx))
-                .child(self.render_nav_buttons(cx)),
+                .child(self.render_nav_buttons(cx));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let strip = div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.))
+                // Inset from the top, it loses the inset twice to stay centered
+                // on the traffic lights.
+                .h(px(TITLEBAR_HEIGHT - 2. * self.sidebar_inset))
+                .on_mouse_down(MouseButton::Left, window_drag_handle);
+            match layout {
+                SidebarLayout::Fullscreen => strip
+                    .child(self.render_sidebar_toggle(cx))
+                    .child(div().flex_1())
+                    .child(self.render_nav_buttons(cx)),
+                SidebarLayout::Window => strip
+                    .justify_end()
+                    .pl(px(TRAFFIC_LIGHTS_WIDTH - self.sidebar_inset))
+                    .child(self.render_sidebar_toggle(cx))
+                    .child(self.render_nav_buttons(cx)),
+            }
         }
     }
 
@@ -4086,6 +4113,9 @@ impl BrowserWindow {
                 div()
                     .flex_1()
                     .min_h(px(12.))
+                    .when(cfg!(target_os = "windows"), |el| {
+                        el.window_control_area(gpui::WindowControlArea::Drag)
+                    })
                     .on_mouse_down(MouseButton::Left, window_drag_handle),
                 DropSlot::TodayEnd,
                 cx,
@@ -4734,6 +4764,14 @@ impl BrowserWindow {
         // Kept open, the page moves aside for it; peeking, it floats over the
         // page like a sheet.
         let fullscreen = window.is_fullscreen();
+        #[cfg(target_os = "windows")]
+        let win_caption_height = if !fullscreen && !self.is_page_fullscreen() {
+            crate::window_chrome::WINDOWS_TITLEBAR_HEIGHT
+        } else {
+            0.
+        };
+        #[cfg(not(target_os = "windows"))]
+        let win_caption_height = 0.0_f32;
         self.visible_sidebar_width = self.sidebar_width.min(Self::sidebar_max_width(window));
         let sidebar_width = self.visible_sidebar_width;
         let windowed = self.page_is_windowed(cx);
@@ -4748,11 +4786,11 @@ impl BrowserWindow {
         let card = Bounds::new(
             point(
                 px(inset - (sidebar_width + inset) * (1. - shown)),
-                px(inset),
+                px(win_caption_height + inset),
             ),
             size(
                 px(sidebar_width),
-                window.viewport_size().height - px(2. * inset),
+                (window.viewport_size().height - px(win_caption_height + 2. * inset)).max(px(0.)),
             ),
         );
         let card_bounds = card;
@@ -4950,6 +4988,20 @@ impl BrowserWindow {
             .clone()
             .filter(|_| !windowed)
             .map(|text| self.render_toast(text));
+        #[cfg(target_os = "windows")]
+        let win_titlebar = (win_caption_height > 0.).then(|| {
+            let left = (!self.show_sidebar && !onboarding && !self.is_agent())
+                .then(|| self.render_sidebar_toggle(cx).into_any_element());
+            let title = if self.page_ui.title.is_empty() {
+                crate::brand::NAME
+            } else {
+                self.page_ui.title.as_str()
+            };
+            let bg = onboarding.then(crate::style::onboarding_ground);
+            crate::window_chrome::windows_titlebar(window, title, left, bg)
+        });
+        #[cfg(not(target_os = "windows"))]
+        let win_titlebar: Option<Div> = None;
 
         div()
             .track_focus(&self.root_focus)
@@ -5214,9 +5266,14 @@ impl BrowserWindow {
                     // An agent's window: the margin all round, with its
                     // strip in place of the one above.
                     .when(self.is_agent(), |area| area.p(px(PAGE_MARGIN)).pt_0())
+                    // On Windows, reserve space at the top for the custom
+                    // client-side caption bar when not fullscreen.
+                    .when(win_caption_height > 0., |area| {
+                        area.pt(px(win_caption_height))
+                    })
                     // A first run's page has the whole window but a strip
                     // above it, in its own color, to drag the window by.
-                    .when(onboarding, |area| {
+                    .when(onboarding && win_caption_height <= 0., |area| {
                         area.pt(px(crate::style::ONBOARDING_STRIP)).child(
                             div()
                                 .absolute()
@@ -5229,16 +5286,18 @@ impl BrowserWindow {
                         )
                     })
                     // The margin above the page drags the window, as a
-                    // titlebar would.
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w_full()
-                            .h(px(PAGE_MARGIN * docked))
-                            .on_mouse_down(MouseButton::Left, window_drag_handle),
-                    )
+                    // titlebar would (on macOS; Windows uses `win_titlebar`).
+                    .when(win_caption_height <= 0., |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(PAGE_MARGIN * docked))
+                                .on_mouse_down(MouseButton::Left, window_drag_handle),
+                        )
+                    })
                     // An agent's window: its strip, whether or not a page
                     // is under it.
                     .children(self.render_agent_strip(cx))
@@ -5293,7 +5352,8 @@ impl BrowserWindow {
                     .rounded(radius)
                     .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
             }))
-            .children((docked >= 1.).then(|| self.render_sidebar_resize_handle(cx)))
+            .children((docked >= 1.).then(|| self.render_sidebar_resize_handle(win_caption_height, cx)))
+            .children(win_titlebar)
     }
 }
 

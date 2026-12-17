@@ -63,6 +63,8 @@ pub use platform::{
     engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore, Runtime,
     Webview,
 };
+#[cfg(target_os = "windows")]
+pub use platform::set_windows_bootstrap;
 
 /// Controls Chromium's extension system. Needs
 /// [`RuntimeOptions::extensions_enabled`]. Every function here blocks until

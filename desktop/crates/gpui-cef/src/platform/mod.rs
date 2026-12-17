@@ -5,7 +5,7 @@
 mod imp;
 
 #[cfg(target_os = "windows")]
-#[path = "wry/mod.rs"]
+#[path = "win/mod.rs"]
 mod imp;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -18,6 +18,8 @@ pub use imp::{init, EphemeralStore, Runtime, Webview};
 pub use imp::devtools_pipe as devtools;
 #[cfg(target_os = "macos")]
 pub use imp::profile_ready;
+#[cfg(target_os = "windows")]
+pub use imp::set_bootstrap_context as set_windows_bootstrap;
 
 /// Whether sign-ins can be saved: the CEF in use is one built with the patches
 /// in `patches/cef`, and [`Webview::password_prompt`] can have something to
@@ -44,18 +46,18 @@ pub fn floats_videos() -> bool {
 /// for, which the framework in the bundle has to match to load at all. `None`
 /// where the backend is not Chromium.
 pub fn engine_version() -> Option<(&'static str, &'static str)> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     return std::ffi::CStr::from_bytes_until_nul(cef::sys::CEF_VERSION)
         .ok()
         .and_then(|version| version.to_str().ok())
         .and_then(split_cef_version);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None
 }
 
 /// `156.0.31+ge603d97+chromium-156.0.8078.100`, CEF's way of writing both, as
 /// `("156.0.31+ge603d97", "156.0.8078.100")`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn split_cef_version(version: &str) -> Option<(&str, &str)> {
     let (cef, chromium) = version.split_once("+chromium-")?;
     (!cef.is_empty() && !chromium.is_empty()).then_some((cef, chromium))

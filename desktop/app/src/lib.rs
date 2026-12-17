@@ -937,7 +937,202 @@ mod windows_smoke {
         let _ = std::io::stderr().flush();
     }
 
+    /// `ORBIT_DEV_WINDOWS_SMOKE_INPUT=1`: instead of the pixel check, types
+    /// into a page and closes tabs (see [`start_input`]).
+    fn input_mode() -> bool {
+        crate::dev::var("ORBIT_DEV_WINDOWS_SMOKE_INPUT")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum InputPhase {
+        WaitLoad,
+        Typing,
+        CloseActive,
+        AfterClose,
+        CloseLast,
+        AfterLast,
+        Failed,
+    }
+
+    fn input_fail(reason: &str) {
+        let line = format!("WINDOWS_INPUT_FAIL {reason}");
+        log::error!("{line}");
+        eprintln!("{line}");
+        let _ = std::io::stderr().flush();
+    }
+
+    fn input_ok(marker: &str, detail: &str) {
+        let line = format!("{marker} {detail}");
+        log::info!("{line}");
+        println!("{line}");
+        eprintln!("{line}");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    }
+
+    /// Opens two tabs on the local server's input page, types into the
+    /// active one with gpui keystrokes (which take the same road a Win32 key
+    /// does to the page), asserts the text reached the page, then closes both
+    /// tabs, asserting the process and window stay alive each time.
+    fn start_input(cx: &mut App) {
+        use gpui::Focusable as _;
+        EXIT_CODE.store(2, Ordering::Release);
+        let base = smoke_url();
+        let urls = vec![format!("{base}?tab=a"), format!("{base}?tab=b")];
+        let Some(window_handle) = crate::open_window(WindowStart::urls(urls), cx) else {
+            input_fail("could not open GPUI window");
+            cx.quit();
+            return;
+        };
+        let probed = Arc::new(Mutex::new(None::<String>));
+        let deadline = Instant::now() + timeout();
+        cx.spawn(async move |cx| {
+            let mut phase = InputPhase::WaitLoad;
+            let mut phase_at = Instant::now();
+            let mut typed = false;
+            let mut last_probe: Option<Instant> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let done = cx.update(|cx| {
+                    if Instant::now() >= deadline {
+                        input_fail(&format!("timeout in phase {phase:?}"));
+                        cx.quit();
+                        return true;
+                    }
+                    let alive = window_handle.update(cx, |this, window, cx| {
+                        match phase {
+                            InputPhase::WaitLoad => {
+                                let Some(view) = this.active_webview_for_smoke() else {
+                                    return;
+                                };
+                                let state = view.read(cx).windows_smoke_state();
+                                let ready = this.tab_count_for_smoke() >= 2
+                                    && state.loaded_url.is_some()
+                                    && !state.is_loading
+                                    && state.child_hwnd != 0
+                                    && state.bounds.is_some_and(|(w, h)| w > 0 && h > 0);
+                                if !ready {
+                                    return;
+                                }
+                                let slot = probed.clone();
+                                cx.subscribe(&view, move |_, _, event: &gpui_cef::WebviewEvent, _| {
+                                    if let gpui_cef::WebviewEvent::Message(payload) = event {
+                                        if let Some(value) = payload.strip_prefix("windows-input:") {
+                                            if let Ok(mut guard) = slot.lock() {
+                                                *guard = Some(value.to_string());
+                                            }
+                                        }
+                                    }
+                                })
+                                .detach();
+                                window.focus(&view.focus_handle(cx), cx);
+                                view.read(cx)
+                                    .eval("document.getElementById('t').focus()");
+                                phase = InputPhase::Typing;
+                                phase_at = Instant::now();
+                            }
+                            InputPhase::Typing => {
+                                let Some(view) = this.active_webview_for_smoke() else {
+                                    return;
+                                };
+                                if !typed {
+                                    if phase_at.elapsed() < Duration::from_millis(1500) {
+                                        return;
+                                    }
+                                    for ch in "orbit".chars() {
+                                        window.dispatch_keystroke(
+                                            gpui::Keystroke {
+                                                modifiers: Default::default(),
+                                                key: ch.to_string(),
+                                                key_char: Some(ch.to_string()),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    typed = true;
+                                    phase_at = Instant::now();
+                                    return;
+                                }
+                                if last_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(300)) {
+                                    last_probe = Some(Instant::now());
+                                    view.read(cx).eval(&gpui_cef::post_message_script(
+                                        "'windows-input:' + document.getElementById('t').value",
+                                    ));
+                                }
+                                let value = probed.lock().ok().and_then(|guard| guard.clone());
+                                if value.as_deref() == Some("orbit") {
+                                    input_ok("WINDOWS_INPUT_OK", "typed=orbit reached the page");
+                                    phase = InputPhase::CloseActive;
+                                } else if phase_at.elapsed() > Duration::from_secs(10) {
+                                    input_fail(&format!("typed text did not reach the page: {value:?}"));
+                                    phase = InputPhase::Failed;
+                                }
+                            }
+                            InputPhase::CloseActive => {
+                                this.close_active_tab_for_smoke(window, cx);
+                                phase = InputPhase::AfterClose;
+                                phase_at = Instant::now();
+                            }
+                            InputPhase::AfterClose => {
+                                if phase_at.elapsed() < Duration::from_secs(3) {
+                                    return;
+                                }
+                                let tabs = this.tab_count_for_smoke();
+                                let next = this.active_webview_for_smoke();
+                                if tabs == 1 && next.is_some() {
+                                    input_ok("WINDOWS_TABCLOSE_OK", "closed the active tab; the app stayed up with the neighbour tab selected");
+                                    phase = InputPhase::CloseLast;
+                                } else {
+                                    input_fail(&format!("after closing a tab: tabs={tabs} neighbour_selected={}", next.is_some()));
+                                    phase = InputPhase::Failed;
+                                }
+                            }
+                            InputPhase::CloseLast => {
+                                this.close_active_tab_for_smoke(window, cx);
+                                phase = InputPhase::AfterLast;
+                                phase_at = Instant::now();
+                            }
+                            InputPhase::Failed => cx.quit(),
+                            InputPhase::AfterLast => {
+                                if phase_at.elapsed() < Duration::from_secs(3) {
+                                    return;
+                                }
+                                let tabs = this.tab_count_for_smoke();
+                                input_ok(
+                                    "WINDOWS_LASTTAB_OK",
+                                    &format!("closed the last tab; the app and window stayed up, tabs={tabs}"),
+                                );
+                                EXIT_CODE.store(0, Ordering::Release);
+                                cx.quit();
+                            }
+                        }
+                    });
+                    if alive.is_err() {
+                        input_fail(&format!("the window went away in phase {phase:?}"));
+                        cx.quit();
+                        return true;
+                    }
+                    // Quitting is only ever this smoke's own call.
+                    phase == InputPhase::Failed
+                        || (phase == InputPhase::AfterLast
+                            && EXIT_CODE.load(Ordering::Acquire) == 0)
+                });
+                if done {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn start(cx: &mut App) {
+        if input_mode() {
+            return start_input(cx);
+        }
         EXIT_CODE.store(2, Ordering::Release);
         let target_url = smoke_url();
         log::info!("windows_smoke: starting target_url={target_url:?}");

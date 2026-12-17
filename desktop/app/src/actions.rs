@@ -123,7 +123,14 @@ actions!(
 macro_rules! shortcuts {
     ($($(#[$comment:meta])* ($keys:literal, $action:expr)),* $(,)?) => {
         pub fn bind_keys(cx: &mut App) {
-            cx.bind_keys([$(KeyBinding::new($keys, $action, None)),*]);
+            let mut bindings: Vec<KeyBinding> = Vec::new();
+            $(
+                if let Some(keys) = keys_for_this_platform($keys) {
+                    bindings.push(KeyBinding::new(&keys, $action, None));
+                }
+            )*
+            bindings.extend(extra_platform_bindings());
+            cx.bind_keys(bindings);
         }
 
         /// Every shortcut's keystroke, in gpui binding syntax.
@@ -207,6 +214,63 @@ shortcuts![
     ("cmd-q", Quit),
 ];
 
+/// The table above is written for macOS. On Windows `cmd` is the Windows key,
+/// so each keystroke is moved onto Ctrl (and a few onto Windows conventions);
+/// `None` drops shortcuts Windows has no use for.
+pub(crate) fn windows_keys(keys: &str) -> Option<String> {
+    // Arc's own Ctrl bindings would collide with the Ctrl-for-Cmd move.
+    match keys {
+        "ctrl-tab" => return Some("ctrl-shift-a".into()),
+        "ctrl-cmd-f" => return Some("f11".into()),
+        "cmd-q" => return Some("ctrl-shift-q".into()),
+        "cmd-h" | "cmd-alt-h" | "cmd-m" => return None,
+        _ => {}
+    }
+    if let Some(digit) = keys.strip_prefix("ctrl-").filter(|d| d.len() == 1) {
+        return Some(format!("ctrl-alt-{digit}"));
+    }
+    Some(keys.replace("cmd-", "ctrl-"))
+}
+
+fn keys_for_this_platform(keys: &str) -> Option<String> {
+    if cfg!(target_os = "windows") {
+        windows_keys(keys)
+    } else {
+        Some(keys.to_string())
+    }
+}
+
+/// Windows-only conventions that have no macOS twin in the table.
+macro_rules! windows_extras {
+    ($(($keys:literal, $action:expr)),* $(,)?) => {
+        #[cfg(target_os = "windows")]
+        fn extra_platform_bindings() -> Vec<KeyBinding> {
+            vec![$(KeyBinding::new($keys, $action, None)),*]
+        }
+        #[cfg(not(target_os = "windows"))]
+        fn extra_platform_bindings() -> Vec<KeyBinding> {
+            Vec::new()
+        }
+        #[cfg(target_os = "windows")]
+        const EXTRA_PLATFORM_SHORTCUTS: &[&str] = &[$($keys),*];
+        #[cfg(not(target_os = "windows"))]
+        const EXTRA_PLATFORM_SHORTCUTS: &[&str] = &[];
+    };
+}
+
+windows_extras![
+    ("ctrl-tab", NextTab),
+    ("ctrl-shift-tab", PreviousTab),
+    ("ctrl-pagedown", NextTab),
+    ("ctrl-pageup", PreviousTab),
+    ("f5", Reload),
+    ("ctrl-f5", HardReload),
+    ("alt-left", Back),
+    ("alt-right", Forward),
+    ("ctrl-h", ShowHistory),
+    ("ctrl-j", ShowDownloads),
+];
+
 /// Keys that belong to whatever has the keyboard, the page included.
 const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
 
@@ -218,7 +282,8 @@ pub fn browser_shortcuts() -> Vec<String> {
     ALL_SHORTCUTS
         .iter()
         .filter(|keys| !EDITING_SHORTCUTS.contains(keys))
-        .map(|keys| keys.to_string())
+        .filter_map(|keys| keys_for_this_platform(keys))
+        .chain(EXTRA_PLATFORM_SHORTCUTS.iter().map(|keys| keys.to_string()))
         .collect()
 }
 
@@ -642,6 +707,25 @@ mod tests {
         for keys in ALL_SHORTCUTS {
             assert!(gpui::Keystroke::parse(keys).is_ok(), "{keys}");
         }
+    }
+
+    #[test]
+    fn windows_shortcuts_are_readable_and_do_not_collide() {
+        let mut all: Vec<String> = ALL_SHORTCUTS.iter().filter_map(|k| windows_keys(k)).collect();
+        all.extend(
+            ["ctrl-tab", "ctrl-shift-tab", "ctrl-pagedown", "ctrl-pageup", "f5", "ctrl-f5",
+             "alt-left", "alt-right", "ctrl-h", "ctrl-j"]
+                .map(String::from),
+        );
+        for keys in &all {
+            assert!(gpui::Keystroke::parse(keys).is_ok(), "{keys}");
+        }
+        let total = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), total, "duplicate windows shortcut");
+        assert_eq!(windows_keys("cmd-t").as_deref(), Some("ctrl-t"));
+        assert_eq!(windows_keys("cmd-shift-t").as_deref(), Some("ctrl-shift-t"));
     }
 
     #[test]

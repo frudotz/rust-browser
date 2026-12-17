@@ -1557,6 +1557,34 @@ impl BrowserWindow {
         self.active_tab().and_then(|tab| tab.webview.clone())
     }
 
+    /// Ctrl/Cmd-W: closes the tab showing, and nothing else. On Windows,
+    /// closing the last one leaves a fresh new tab prompt rather than an
+    /// empty window.
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active else {
+            return;
+        };
+        if self.is_agent() {
+            self.agent_person_closes(id, window, cx);
+            return;
+        }
+        self.close_tab(id, window, cx);
+        #[cfg(target_os = "windows")]
+        if self.active.is_none() {
+            self.open_command_bar(true, window, cx);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn close_active_tab_for_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_active_tab(window, cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn tab_count_for_smoke(&self) -> usize {
+        self.tabs_in_view().count()
+    }
+
     #[cfg(target_os = "windows")]
     pub fn active_webview_for_smoke(&self) -> Option<Entity<Webview>> {
         self.active_webview()
@@ -5003,12 +5031,7 @@ impl BrowserWindow {
                 cx.listener(|this, _: &NewTab, window, cx| this.open_command_bar(true, window, cx)),
             )
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if let Some(id) = this.active {
-                    match this.is_agent() {
-                        true => this.agent_person_closes(id, window, cx),
-                        false => this.close_tab(id, window, cx),
-                    }
-                }
+                this.close_active_tab(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed(0, window, cx)

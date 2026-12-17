@@ -68,19 +68,38 @@ fn logs_dir_in(home: &Path) -> PathBuf {
     library(home).join("Logs").join(NAME)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// `~/Library/Application Support/<name>`. Everything the browser keeps
-/// between launches is in here.
+/// `~/Library/Application Support/<name>` on macOS; `%LOCALAPPDATA%\<name>\profile`
+/// on Windows. Everything the browser keeps between launches is in here.
 pub fn profile_dir() -> Option<PathBuf> {
-    home().map(|home| profile_dir_in(&home))
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|base| PathBuf::from(base).join(NAME).join("profile"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home().map(|home| profile_dir_in(&home))
+    }
 }
 
-/// `~/Library/Logs/<name>`.
+/// `~/Library/Logs/<name>` on macOS; `%LOCALAPPDATA%\<name>\logs` on Windows.
 pub fn logs_dir() -> Option<PathBuf> {
-    home().map(|home| logs_dir_in(&home))
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|base| PathBuf::from(base).join(NAME).join("logs"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home().map(|home| logs_dir_in(&home))
+    }
 }
 
 /// Moves the folders an earlier name left behind to this name, once: only
@@ -100,6 +119,7 @@ pub fn logs_dir() -> Option<PathBuf> {
 /// be open at once, and the profile would move out from under it. Nor can
 /// this launch go on without it, or it would make a new profile, and with
 /// that in the way the old one would never move: see [`Moved::OldIsRunning`].
+#[cfg(target_os = "macos")]
 pub fn move_folders_from_old_name() -> Moved {
     let Some(home) = home() else {
         return Moved::Done;
@@ -134,6 +154,11 @@ pub fn move_folders_from_old_name() -> Moved {
     moved
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn move_folders_from_old_name() -> Moved {
+    Moved::Done
+}
+
 /// How moving the old name's folders went.
 #[derive(Debug, PartialEq)]
 pub enum Moved {
@@ -150,30 +175,43 @@ pub enum Moved {
 /// moves its profile. There is no window to ask in yet, as in
 /// `crash::fail_to_start`.
 pub fn ask_to_quit_the_old_app() -> ! {
-    let script = concat!(
-        "display alert \"Quit ",
-        old_name!(),
-        " first\" message \"",
-        name!(),
-        " brings over your tabs, sign-ins and settings from it, which it can't do while it is open. Quit it, then open ",
-        name!(),
-        " again.\""
-    );
-    if let Err(error) = std::process::Command::new("osascript")
-        .args(["-e", script])
-        .status()
+    #[cfg(target_os = "macos")]
+    {
+        let script = concat!(
+            "display alert \"Quit ",
+            old_name!(),
+            " first\" message \"",
+            name!(),
+            " brings over your tabs, sign-ins and settings from it, which it can't do while it is open. Quit it, then open ",
+            name!(),
+            " again.\""
+        );
+        if let Err(error) = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .status()
+        {
+            early(
+                log::Level::Warn,
+                format!("could not ask for {OLD_NAME} to be quit: {error}"),
+            );
+        }
+        std::process::exit(0);
+    }
+    #[cfg(not(target_os = "macos"))]
     {
         early(
             log::Level::Warn,
-            format!("could not ask for {OLD_NAME} to be quit: {error}"),
+            format!("migrating from {OLD_NAME} is unsupported on this platform"),
         );
+        eprintln!("migrating from {OLD_NAME} is unsupported on this platform");
+        std::process::exit(1);
     }
-    std::process::exit(0);
 }
 
 /// Whether a browser has the Chromium profile in `dir` open: its
 /// `SingletonLock`, a link to `<host>-<pid>`, names a process that is alive.
 /// A lock left by one that is gone names nobody.
+#[cfg(unix)]
 pub fn profile_in_use(dir: &Path) -> bool {
     let Ok(holder) = std::fs::read_link(dir.join("SingletonLock")) else {
         return false;
@@ -185,8 +223,16 @@ pub fn profile_in_use(dir: &Path) -> bool {
     })
 }
 
+/// On non-Unix platforms Chromium enforces single-instance via OS primitives
+/// rather than a POSIX `SingletonLock` symlink.
+#[cfg(not(unix))]
+pub fn profile_in_use(_dir: &Path) -> bool {
+    false
+}
+
 /// The process named by a `SingletonLock`'s target, `<host>-<pid>`. A host
 /// name can have dashes of its own; the pid is what follows the last.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn lock_holder(target: &str) -> Option<i32> {
     let pid = target.rsplit('-').next()?.parse::<i32>().ok()?;
     (pid > 0).then_some(pid)
@@ -203,6 +249,7 @@ const ARC_HISTORY: [&str; 4] = [
     "Arc History.sqlite-shm",
 ];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn remove_arc_history(profile: &Path) {
     for name in ARC_HISTORY {
         let file = profile.join(name);
@@ -219,6 +266,7 @@ fn remove_arc_history(profile: &Path) {
 
 /// In the order they have to move: the extensions' folder is in the
 /// profile.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn old_and_new_folders(home: &Path) -> [(PathBuf, PathBuf); 3] {
     let library = library(home);
     let profile = profile_dir_in(home);
@@ -237,6 +285,7 @@ fn old_and_new_folders(home: &Path) -> [(PathBuf, PathBuf); 3] {
 
 /// Renames `old` to `new` if `old` is a folder and nothing is at `new`. Says
 /// whether it moved anything.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn move_once(old: &Path, new: &Path) -> std::io::Result<bool> {
     // `symlink_metadata`: a dangling link at `new` still counts as something.
     if !old.is_dir() || new.symlink_metadata().is_ok() {
@@ -316,6 +365,7 @@ mod tests {
         assert_eq!(lock_holder("no pid"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_profile_is_in_use_only_while_its_lock_names_a_live_process() {
         let dir = scratch("lock");

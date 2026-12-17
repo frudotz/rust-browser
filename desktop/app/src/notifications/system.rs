@@ -35,11 +35,23 @@ pub use other::{ask, post, remove, start};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
-    use super::{Center, Events, SystemNotice};
+    use super::{Center, Events, SystemEvent, SystemNotice};
 
     pub fn start(_events: Events) {}
-    pub fn ask(_events: Events) {}
-    pub fn post(_center: Center, _notice: &SystemNotice, _events: Events) {}
+
+    pub fn ask(events: Events) {
+        events
+            .unbounded_send(SystemEvent::Decided(Center::None))
+            .ok();
+    }
+
+    pub fn post(_center: Center, notice: &SystemNotice, events: Events) {
+        log::warn!("system notifications are unsupported on this platform");
+        events
+            .unbounded_send(SystemEvent::Failed(notice.id.clone()))
+            .ok();
+    }
+
     pub fn remove(_center: Center, _id: &str) {}
 }
 

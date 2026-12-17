@@ -10,13 +10,12 @@
 //! again from there. Dev and ad-hoc builds run from wherever they are built.
 
 use std::{
-    ffi::CString,
     io,
-    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    process::Command,
     sync::OnceLock,
 };
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt as _, process::Command};
 
 use gpui::{App, WindowHandle};
 
@@ -25,6 +24,7 @@ use crate::browser::BrowserWindow;
 /// Set by `xtask release --signed`, and only there.
 const SIGNED_RELEASE: bool = option_env!("ORBIT_SIGNED_RELEASE").is_some();
 
+#[cfg(target_os = "macos")]
 const APPLICATIONS: &str = "/Applications";
 
 /// Where the app is running from, when that is somewhere it cannot update.
@@ -191,6 +191,7 @@ pub fn start(cx: &mut App) {
 /// Copies the running app to /Applications, over an older copy there if
 /// that one is not running, and says where it went. Slow: a few seconds of
 /// copying, so not on the main thread.
+#[cfg(target_os = "macos")]
 pub fn move_this_app() -> Result<PathBuf, MoveError> {
     let bundle = this_bundle().ok_or_else(|| MoveError::Failed("it is not in an app".into()))?;
     move_bundle(
@@ -202,9 +203,17 @@ pub fn move_this_app() -> Result<PathBuf, MoveError> {
     )
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn move_this_app() -> Result<PathBuf, MoveError> {
+    Err(MoveError::Failed(
+        "moving to Applications is unsupported on this platform".into(),
+    ))
+}
+
 /// The move, with what it asks of the system handed in, for the tests.
 /// The copy goes in under a hidden name first and is renamed into place,
 /// so a copy cut short never looks like the app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn move_bundle(
     bundle: &Path,
     applications: &Path,
@@ -258,6 +267,7 @@ fn move_bundle(
 }
 
 /// Removes a file or folder, if anything is there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn remove(path: &Path) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
@@ -267,6 +277,7 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_writable(folder: &Path) -> bool {
     let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else {
         return false;
@@ -276,6 +287,7 @@ fn is_writable(folder: &Path) -> bool {
 }
 
 /// Whether any process runs from inside `bundle`: the app, or its helpers.
+#[cfg(target_os = "macos")]
 fn is_running_from(bundle: &Path) -> bool {
     let pattern = format!("^{}/", regex_escape(&bundle.to_string_lossy()));
     Command::new("/usr/bin/pgrep")
@@ -286,6 +298,7 @@ fn is_running_from(bundle: &Path) -> bool {
 }
 
 /// `text` as an extended regular expression that matches only itself.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn regex_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -301,6 +314,7 @@ fn regex_escape(text: &str) -> String {
 /// signature whole, then takes off the download's quarantine: a copy that
 /// kept it would be translocated again. The person already opened this app,
 /// so Gatekeeper has passed it.
+#[cfg(target_os = "macos")]
 fn ditto(from: &Path, to: &Path) -> io::Result<()> {
     let copied = Command::new("/usr/bin/ditto").arg(from).arg(to).status()?;
     if !copied.success() {
@@ -318,6 +332,7 @@ fn ditto(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Opens the app at `bundle` once this process has gone: while this one
 /// runs, the new one would find the profile in use and hand over to it.
+#[cfg(target_os = "macos")]
 pub fn open_when_gone(bundle: &Path) -> io::Result<()> {
     Command::new("/bin/sh")
         .arg("-c")
@@ -327,6 +342,14 @@ pub fn open_when_gone(bundle: &Path) -> io::Result<()> {
         .arg(bundle)
         .spawn()
         .map(drop)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_when_gone(_bundle: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "relaunching an app bundle is unsupported on this platform",
+    ))
 }
 
 #[cfg(target_os = "macos")]

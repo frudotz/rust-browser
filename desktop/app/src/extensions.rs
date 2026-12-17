@@ -15,13 +15,14 @@ pub mod identity;
 pub mod menus;
 mod updates;
 
+#[cfg(unix)]
+use std::process::Command;
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
     fs,
     io::Read as _,
     path::{Path, PathBuf},
-    process::Command,
     sync::OnceLock,
 };
 
@@ -1694,6 +1695,7 @@ pub fn stage_from_store(id: &str) -> Result<Staged, String> {
     staged
 }
 
+#[cfg(unix)]
 fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
     let output = Command::new("/usr/bin/unzip")
         .args(["-q", "-o"])
@@ -1713,6 +1715,11 @@ fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
         .status()
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn unzip(_archive: &Path, _into: &Path) -> Result<(), String> {
+    Err("extension unpacking is unsupported on this platform".into())
 }
 
 /// The folders of the extensions pinned beside the address, in order.
@@ -2222,6 +2229,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symbolic_link_is_refused() {
         let dir = scratch("link");
@@ -2419,6 +2427,7 @@ mod tests {
         assert!(!is_installed_folder(root, Path::new("/etc")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn something_that_is_not_a_file_is_refused() {
         let dir = scratch("fifo");

@@ -455,18 +455,21 @@ fn pick_system_report(
 pub fn fail_to_start(detail: &str) -> ! {
     log::error!("could not start: {detail}");
     eprintln!("could not start: {detail}");
-    let script = concat!(
-        "display alert \"",
-        crate::brand::name!(),
-        " could not start\" message \"Details are in Library/Logs/",
-        crate::brand::name!(),
-        " in your home folder.\" as critical"
-    );
-    if let Err(error) = std::process::Command::new("osascript")
-        .args(["-e", script])
-        .status()
+    #[cfg(target_os = "macos")]
     {
-        log::warn!("could not show the startup error: {error}");
+        let script = concat!(
+            "display alert \"",
+            crate::brand::name!(),
+            " could not start\" message \"Details are in Library/Logs/",
+            crate::brand::name!(),
+            " in your home folder.\" as critical"
+        );
+        if let Err(error) = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .status()
+        {
+            log::warn!("could not show the startup error: {error}");
+        }
     }
     std::process::exit(1);
 }

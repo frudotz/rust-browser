@@ -479,6 +479,7 @@ fn launched_id(dir: &Path, cx: &App) -> Option<String> {
 /// Quits, saving the session as Quit does, and opens Orbit again once this
 /// process has gone: Chromium adds extensions to a profile other than the
 /// main one only as it launches.
+#[cfg(unix)]
 fn relaunch(cx: &mut App) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -510,6 +511,11 @@ fn relaunch(cx: &mut App) {
         super::finish_session(cx);
         cx.quit();
     });
+}
+
+#[cfg(not(unix))]
+fn relaunch(_cx: &mut App) {
+    log::warn!("automatic relaunch is unsupported on this platform");
 }
 
 /// How long an extension waits for a call held for after a first run, as

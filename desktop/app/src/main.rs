@@ -591,7 +591,32 @@ fn quit_unless_downloading(cx: &mut App) {
     .detach();
 }
 
+/// Entry point called by CEF's Windows `bootstrap.exe` sandbox loader, which
+/// supplies the Win32 `HINSTANCE` and `windows_sandbox_info` for both the
+/// browser process and all sandboxed CEF subprocesses.
+#[cfg(target_os = "windows")]
+#[no_mangle]
+pub unsafe extern "system" fn RunWinMain(
+    instance: *mut std::ffi::c_void,
+    _cmd_line: *mut u16,
+    _show_cmd: i32,
+    sandbox_info: *mut std::ffi::c_void,
+    _version_info: *mut std::ffi::c_void,
+) -> i32 {
+    if sandbox_info.is_null() {
+        eprintln!("CEF Windows sandbox bootstrap info is missing");
+        return 1;
+    }
+    gpui_cef::set_windows_bootstrap(instance, sandbox_info);
+    run();
+    0
+}
+
 fn main() {
+    run();
+}
+
+fn run() {
     crash::install();
 
     // Before the log opens: opening it makes the new name's logs folder, and
@@ -620,9 +645,10 @@ fn main() {
     let chosen = settings::current();
     startup_mark("files in place");
 
-    // Only a signed release has a stable identity for the Keychain to
-    // trust. See docs/release.md before changing who gets this.
-    let use_keychain = option_env!("ORBIT_SIGNED_RELEASE").is_some();
+    // Only a signed macOS release has a stable identity for the Keychain to
+    // trust. On Windows Chromium uses DPAPI / App-Bound Encryption natively.
+    // See docs/release.md before changing who gets this.
+    let use_keychain = cfg!(target_os = "macos") && option_env!("ORBIT_SIGNED_RELEASE").is_some();
     if use_keychain {
         // Before the engine looks for its key and, finding none, makes one.
         if let Some(profile) = brand::profile_dir() {

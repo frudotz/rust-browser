@@ -17,6 +17,48 @@ pub(crate) fn is_plain_escape(flags: u32, windows_key_code: i32) -> bool {
     windows_key_code == VK_ESCAPE && (flags & HELD) == 0
 }
 
+/// Console prefix the pointer-lock shim logs to tell the host the page
+/// "locked" (`1`) or "unlocked" (`0`) the pointer.
+pub(crate) const POINTER_LOCK_MARKER: &str = "__gpui_cef_pointer_lock__:";
+
+/// Parses a console line written by [`POINTER_LOCK_SHIM`].
+pub(crate) fn parse_pointer_lock_marker(line: &str) -> Option<bool> {
+    match line.strip_prefix(POINTER_LOCK_MARKER)?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Emulates the Pointer Lock API where the Alloy runtime lacks
+/// `RequestPointerLock`: tracks the lock state, fires `pointerlockchange`,
+/// hides the cursor over the page, and releases on Esc / blur. The host
+/// confines the OS cursor to the view while locked.
+pub(crate) const POINTER_LOCK_SHIM: &str = r#"(function(){
+if(window.__gpuiCefPL)return;window.__gpuiCefPL=1;
+var el=null,sty=null,P='__gpui_cef_pointer_lock__:';
+function say(v){try{console.debug(P+v);}catch(e){}}
+function fire(t){try{document.dispatchEvent(new Event(t));}catch(e){}}
+function lock(t){
+ if(el===t)return;el=t;
+ try{sty=document.createElement('style');sty.textContent='*{cursor:none!important}';(document.head||document.documentElement).appendChild(sty);}catch(e){}
+ say(1);setTimeout(function(){fire('pointerlockchange');},0);
+}
+function unlock(){
+ if(!el)return;el=null;
+ if(sty&&sty.parentNode)sty.parentNode.removeChild(sty);sty=null;
+ say(0);setTimeout(function(){fire('pointerlockchange');},0);
+}
+try{
+ Object.defineProperty(Document.prototype,'pointerLockElement',{configurable:true,get:function(){return el;}});
+ Element.prototype.requestPointerLock=function(){lock(this);return Promise.resolve();};
+ Document.prototype.exitPointerLock=function(){unlock();};
+}catch(e){return;}
+window.addEventListener('keydown',function(e){if(e.key==='Escape')unlock();},true);
+window.addEventListener('blur',unlock);
+window.addEventListener('pagehide',unlock);
+})();"#;
+
 /// Whether a virtual key is purely a modifier key (pressing it does not count
 /// as typing into a page field).
 pub(crate) fn is_modifier_key(windows_key_code: i32) -> bool {
@@ -109,6 +151,19 @@ fn shortcut_key(code: i32) -> Option<(&'static str, Option<&'static str>, bool)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_lock_marker_parses() {
+        assert_eq!(parse_pointer_lock_marker("__gpui_cef_pointer_lock__:1"), Some(true));
+        assert_eq!(parse_pointer_lock_marker("__gpui_cef_pointer_lock__:0"), Some(false));
+        assert_eq!(parse_pointer_lock_marker("__gpui_cef_pointer_lock__:x"), None);
+        assert_eq!(parse_pointer_lock_marker("hello"), None);
+    }
+
+    #[test]
+    fn shim_logs_the_marker_it_is_parsed_with() {
+        assert!(POINTER_LOCK_SHIM.contains(POINTER_LOCK_MARKER));
+    }
 
     #[test]
     fn plain_typing_and_arrows_are_not_shortcuts() {

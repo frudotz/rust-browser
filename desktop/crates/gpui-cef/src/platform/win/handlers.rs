@@ -14,12 +14,12 @@ use std::{
 use cef::{rc::Rc as _, *};
 use gpui::{AnyWindowHandle, Keystroke};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
     UI::{
         Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus},
         WindowsAndMessaging::{
-            GetWindowLongPtrW, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
+            ClipCursor, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
             SetWindowPos, ShowWindow, GWL_STYLE, HWND_TOP, SC_CLOSE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_SYSCOMMAND, WS_CLIPCHILDREN,
@@ -169,6 +169,8 @@ pub(crate) struct Shared {
     wants_focus: Cell<bool>,
     focus_dirty: Cell<bool>,
     page_got_focus: Cell<bool>,
+    pointer_locked: Cell<bool>,
+    pointer_lock_dirty: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
     corner_radius: Cell<f32>,
     scale_factor: Cell<f32>,
@@ -253,6 +255,8 @@ impl Shared {
             wants_focus: Cell::new(false),
             focus_dirty: Cell::new(false),
             page_got_focus: Cell::new(false),
+            pointer_locked: Cell::new(false),
+            pointer_lock_dirty: Cell::new(false),
             bounds: Cell::new(None),
             corner_radius: Cell::new(corner_radius.max(0.)),
             scale_factor: Cell::new(if scale_factor.is_finite() && scale_factor > 0. {
@@ -295,6 +299,7 @@ impl Shared {
         self.wants_focus.set(false);
         self.focus_dirty.set(true);
         self.visibility_dirty.set(true);
+        self.pointer_lock_dirty.set(true);
     }
 
     pub(crate) fn close_gracefully(&self) {
@@ -588,6 +593,9 @@ impl Shared {
         if self.focus_dirty.replace(false) {
             self.apply_focus();
         }
+        if self.pointer_lock_dirty.replace(false) {
+            self.apply_pointer_lock();
+        }
         if !self.closing.get() {
             if let Some(request) = self.pending_devtools.borrow_mut().take() {
                 if let Some(host) = self.host() {
@@ -601,12 +609,40 @@ impl Shared {
         }
     }
 
+    /// Confines the OS cursor to the view while the page holds an emulated
+    /// pointer lock; releases it whenever the view loses focus, hides or closes.
+    fn apply_pointer_lock(&self) {
+        let child = self.child_hwnd.get();
+        let active = self.pointer_locked.get()
+            && child != 0
+            && self.wants_focus.get()
+            && !self.hidden.get()
+            && !self.closing.get();
+        // SAFETY: UI-thread Win32 calls on the live CEF child HWND.
+        unsafe {
+            if active {
+                let mut rect = RECT::default();
+                if GetWindowRect(HWND(child as *mut c_void), &mut rect).is_ok() {
+                    let _ = ClipCursor(Some(&rect as *const RECT));
+                }
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+        if !active {
+            self.pointer_locked.set(false);
+        }
+    }
+
     fn apply_focus(&self) {
         let child = self.child_hwnd.get();
         if child == 0 {
             return;
         }
         let parent = self.parent_hwnd.get();
+        if self.pointer_locked.get() && !self.wants_focus.get() {
+            self.pointer_lock_dirty.set(true);
+        }
         if self.closing.get() || self.hidden.get() || !self.wants_focus.get() {
             if let Some(host) = self.host() {
                 host.set_focus(0);
@@ -739,6 +775,7 @@ impl Shared {
         }
         let hidden = self.hidden.get();
         if hidden {
+            self.pointer_lock_dirty.set(true);
             reclaim_focus_to_parent(child, self.parent_hwnd.get());
         }
         let cmd = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
@@ -940,6 +977,12 @@ impl Shared {
     pub(crate) fn push_message(&self, line: &str, source: &str) -> bool {
         self.console_messages
             .set(self.console_messages.get().saturating_add(1));
+        if let Some(locked) = super::input::parse_pointer_lock_marker(line) {
+            self.pointer_locked.set(locked);
+            self.pointer_lock_dirty.set(true);
+            pump::schedule(0);
+            return true;
+        }
         let page_url = self.url();
         let Some(payload) =
             crate::trusted_payload(line, source, &page_url, self.message_source.as_deref())
@@ -1403,9 +1446,13 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
-                let url = CefStringUtf16::from(&frame.url()).to_string();
-                self.shared.note_main_frame_load_start(url);
+            if let Some(frame) = frame {
+                let code = CefString::from(super::input::POINTER_LOCK_SHIM);
+                frame.execute_java_script(Some(&code), None, 0);
+                if frame.is_main() != 0 {
+                    let url = CefStringUtf16::from(&frame.url()).to_string();
+                    self.shared.note_main_frame_load_start(url);
+                }
             }
         }
 

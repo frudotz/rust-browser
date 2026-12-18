@@ -83,3 +83,30 @@ diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platf
                              _ = unsafe { TranslateMessage(msg) };
                              unsafe { DispatchMessageW(msg) };
                          }
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -155,7 +155,7 @@ impl WindowsWindowInner {
+             WM_CHAR => self.handle_char_msg(wparam),
+             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+-            WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
++            WM_SETCURSOR => self.handle_set_cursor(handle, wparam, lparam),
+             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
+             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+@@ -1176,7 +1176,13 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
+-    fn handle_set_cursor(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
++    fn handle_set_cursor(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++        // Do not overwrite the cursor for embedded native child HWNDs (e.g. CEF
++        // cursor changes or pointer-lock cursor hiding) when WM_SETCURSOR bubbles
++        // to the parent.
++        if wparam.0 != handle.0 as usize {
++            return None;
++        }
+         if unsafe { !IsWindowEnabled(handle).as_bool() }
+             || matches!(
+                 lparam.loword() as u32,

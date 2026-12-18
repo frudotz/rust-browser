@@ -101,6 +101,7 @@ struct Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
+        super::pointer_lock::shutdown();
         PUMP_HWND.store(0, Ordering::Release);
         // SAFETY: `self.hwnd` was created on this UI thread in `Pump::start`.
         unsafe {
@@ -273,6 +274,7 @@ pub(crate) fn shutdown() {
     if SHUT_DOWN.swap(true, Ordering::AcqRel) {
         return;
     }
+    super::pointer_lock::shutdown();
 
     // Ask every registered webview's browser to close cleanly.
     let shared_list: Vec<Rc<Shared>> = PUMP.with(|slot| {
@@ -365,6 +367,7 @@ impl Pump {
             }
 
             PUMP_HWND.store(hwnd.0 as isize, Ordering::Release);
+            super::pointer_lock::install_thread_hook(hwnd);
             log::info!("started Windows CEF message pump (hwnd=0x{:x})", hwnd.0 as isize);
             Ok(Self {
                 hwnd,
@@ -384,7 +387,9 @@ fn do_pump_tick() {
     crate::guard("Windows CEF message loop tick", || {
         flush_disposals();
         flush_native_views();
+        super::pointer_lock::poll_and_flush();
         cef::do_message_loop_work();
+        super::pointer_lock::poll_and_flush();
         flush_destroys();
         flush_native_views();
         drain_runtime_events();

@@ -50,6 +50,8 @@ mod options;
 mod page;
 mod panics;
 mod platform;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod pointer_lock;
 
 pub use options::{CookieSpec, Engine, RuntimeOptions, SameSite, WebviewOptions};
 pub use page::{

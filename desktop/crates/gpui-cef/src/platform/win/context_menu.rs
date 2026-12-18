@@ -1163,6 +1163,10 @@ wrap_context_menu_handler! {
             let (Some(browser), Some(params), Some(model)) = (browser, params, model) else {
                 return;
             };
+            if self.shared.is_pointer_locked() {
+                model.clear();
+                return;
+            }
             let ctx = extract_params(browser, params);
             let entries = logic::build_menu(&ctx);
             *self.last_params.borrow_mut() = Some(ctx);

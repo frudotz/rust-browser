@@ -19,6 +19,7 @@ mod context_menu;
 mod devtools;
 mod handlers;
 mod input;
+mod pointer_lock;
 mod pump;
 
 pub use self::context_menu::WindowsContextAction;

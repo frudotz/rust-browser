@@ -289,7 +289,24 @@ impl Shared {
         self.closing.get()
     }
 
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden.get()
+    }
+
+    pub(crate) fn wants_focus(&self) -> bool {
+        self.wants_focus.get()
+    }
+
+    pub(crate) fn is_pointer_locked(&self) -> bool {
+        super::pointer_lock::is_locked_for(self)
+    }
+
+    pub(crate) fn exit_pointer_lock(&self, notify_js: bool) -> bool {
+        super::pointer_lock::release_for_shared(self, notify_js)
+    }
+
     pub(crate) fn begin_close(&self) {
+        self.exit_pointer_lock(false);
         self.closing.set(true);
         self.hidden.set(true);
         self.wants_focus.set(false);
@@ -329,6 +346,7 @@ impl Shared {
                 self.url()
             );
         } else {
+            self.exit_pointer_lock(false);
             log::info!(
                 "gpui-cef (win): browser cleared parent_hwnd=0x{:x} child_hwnd=0x{:x}",
                 self.parent_hwnd.get(),
@@ -360,6 +378,7 @@ impl Shared {
     }
 
     pub(crate) fn request_load_url(&self, url: &str) {
+        self.exit_pointer_lock(false);
         self.set_url(url.to_string());
         if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
             *self.pending_url.borrow_mut() = None;
@@ -440,14 +459,30 @@ impl Shared {
     /// Records a GPUI focus change for this webview and schedules the pump to
     /// update CEF / Win32 focus outside GPUI's `Window`/`App` borrows.
     pub(crate) fn set_focus_target(&self, focused: bool) {
+        if !focused {
+            self.exit_pointer_lock(true);
+        }
         self.wants_focus.set(focused);
         self.focus_dirty.set(true);
         pump::schedule(0);
     }
 
-    pub(crate) fn note_page_got_focus(&self) {
+    /// Marks this webview focused in response to native Win32/CEF focus (such
+    /// as a direct mouse click inside `Chrome_RenderWidgetHostHWND`) so a
+    /// queued `apply_focus` tick cannot revoke Win32 focus or mouse capture
+    /// before GPUI's `FocusHandle` catches up in `drain_webview_updates`.
+    pub(crate) fn mark_focused_from_page(&self) {
+        if self.closing.get() || self.hidden.get() {
+            return;
+        }
+        self.wants_focus.set(true);
+        self.focus_dirty.set(false);
         self.page_got_focus.set(true);
         pump::schedule(0);
+    }
+
+    pub(crate) fn note_page_got_focus(&self) {
+        self.mark_focused_from_page();
     }
 
     pub(crate) fn take_page_got_focus(&self) -> bool {
@@ -533,6 +568,9 @@ impl Shared {
     pub(crate) fn set_hidden(&self, hidden: bool) {
         if self.hidden.replace(hidden) == hidden {
             return;
+        }
+        if hidden {
+            self.exit_pointer_lock(true);
         }
         self.visibility_dirty.set(true);
         pump::schedule(0);
@@ -811,6 +849,7 @@ impl Shared {
     }
 
     pub(crate) fn note_main_frame_load_start(&self, url: String) {
+        self.exit_pointer_lock(false);
         log::info!(
             "gpui-cef (win): on_load_start child_hwnd=0x{:x} url={url:?}",
             self.child_hwnd.get()
@@ -854,6 +893,7 @@ impl Shared {
     }
 
     pub(crate) fn note_render_process_terminated(&self, kind: crate::CrashKind, summary: String) {
+        self.exit_pointer_lock(false);
         *self.render_process_terminated.borrow_mut() = Some(summary);
         self.is_loading.set(false);
         self.events
@@ -1143,8 +1183,14 @@ wrap_keyboard_handler! {
             if event.type_ != KeyEventType::RAWKEYDOWN {
                 return 0;
             }
-            // Alloy pages have no browser chrome to exit fullscreen on Esc.
-            if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
+            // Alloy pages have no browser chrome to exit pointer lock or
+            // fullscreen on Esc. Release pointer lock first (matching Chrome's
+            // ExclusiveAccessManager), then browser fullscreen.
+            let is_escape = super::input::is_plain_escape(event.modifiers, event.windows_key_code);
+            if is_escape {
+                if self.shared.exit_pointer_lock(true) {
+                    return 1;
+                }
                 let host = browser.and_then(|browser| browser.host());
                 if let Some(host) = host.filter(|host| host.is_fullscreen() != 0) {
                     host.exit_fullscreen(1);
@@ -1156,6 +1202,7 @@ wrap_keyboard_handler! {
             if event.windows_key_code == VK_F4_CODE
                 && (event.modifiers & KEY_MODIFIER_MASK) == EVENTFLAG_ALT_DOWN
             {
+                self.shared.exit_pointer_lock(false);
                 let parent = self.shared.parent_hwnd();
                 if parent != 0 {
                     // SAFETY: `parent` is the GPUI top-level HWND on this UI thread.
@@ -1175,10 +1222,14 @@ wrap_keyboard_handler! {
                 .find(|keystroke| self.shared.is_reserved_shortcut(keystroke))
             {
                 Some(keystroke) => {
+                    self.shared.exit_pointer_lock(true);
                     self.shared.push_shortcut(keystroke);
                     1
                 }
                 None => {
+                    if !is_escape && !super::input::is_modifier_key(event.windows_key_code) {
+                        super::pointer_lock::note_user_key_gesture();
+                    }
                     if event.focus_on_editable_field != 0
                         && !super::input::is_modifier_key(event.windows_key_code)
                     {
@@ -1197,6 +1248,17 @@ wrap_focus_handler! {
     }
 
     impl FocusHandler {
+        fn on_set_focus(
+            &self,
+            _browser: Option<&mut Browser>,
+            _source: FocusSource,
+        ) -> ::std::os::raw::c_int {
+            // Prevent hidden background or closing tabs from stealing Win32
+            // focus and mouse capture from the active foreground page during
+            // navigation commits.
+            i32::from(self.shared.is_hidden() || self.shared.is_closing())
+        }
+
         fn on_got_focus(&self, _browser: Option<&mut Browser>) {
             self.shared.note_page_got_focus();
         }
@@ -1244,6 +1306,9 @@ wrap_display_handler! {
             _line: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let line = message.map(ToString::to_string).unwrap_or_default();
+            if super::pointer_lock::handle_console_control(&self.shared, &line) {
+                return 1;
+            }
             let src = source.map(ToString::to_string).unwrap_or_default();
             i32::from(self.shared.push_message(&line, &src))
         }
@@ -1273,10 +1338,14 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+            let Some(frame) = frame else {
+                return;
+            };
+            if frame.is_main() != 0 {
                 let url = CefStringUtf16::from(&frame.url()).to_string();
                 self.shared.note_main_frame_load_start(url);
             }
+            super::pointer_lock::inject_shim_into_frame(frame);
         }
 
         fn on_load_end(
@@ -1285,10 +1354,14 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
-            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+            let Some(frame) = frame else {
+                return;
+            };
+            if frame.is_main() != 0 {
                 let url = CefStringUtf16::from(&frame.url()).to_string();
                 self.shared.note_main_frame_loaded(url, http_status_code);
             }
+            super::pointer_lock::inject_shim_into_frame(frame);
         }
 
         fn on_load_error(
@@ -1342,8 +1415,11 @@ wrap_request_handler! {
                 .note_render_process_terminated(crash_kind(status), summary);
         }
 
-        fn on_document_available_in_main_frame(&self, _browser: Option<&mut Browser>) {
+        fn on_document_available_in_main_frame(&self, browser: Option<&mut Browser>) {
             self.shared.note_document_available();
+            if let Some(browser) = browser {
+                super::pointer_lock::inject_shim_into_main_frame(browser);
+            }
         }
     }
 }

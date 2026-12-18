@@ -1060,6 +1060,46 @@ wrap_browser_process_handler! {
     }
 }
 
+/// What to do with a page's request to open a new window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopupAction {
+    /// No user gesture: refuse, as Chrome does.
+    Block,
+    /// Not a browsable address (`mailto:` and the like): hand to the app.
+    External,
+    /// Open as a tab.
+    Tab(crate::Disposition),
+}
+
+pub(crate) fn popup_action(url: &str, user_gesture: bool, background: bool) -> PopupAction {
+    if !user_gesture {
+        PopupAction::Block
+    } else if !crate::is_browser_url(url) {
+        PopupAction::External
+    } else if background {
+        PopupAction::Tab(crate::Disposition::BackgroundTab)
+    } else {
+        PopupAction::Tab(crate::Disposition::ForegroundTab)
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn popup_action_cases() {
+        let fg = PopupAction::Tab(crate::Disposition::ForegroundTab);
+        assert_eq!(popup_action("https://a.example/", false, false), PopupAction::Block);
+        assert_eq!(popup_action("mailto:a@b.c", true, false), PopupAction::External);
+        assert_eq!(popup_action("https://a.example/", true, false), fg);
+        assert_eq!(
+            popup_action("https://a.example/", true, true),
+            PopupAction::Tab(crate::Disposition::BackgroundTab)
+        );
+    }
+}
+
 wrap_life_span_handler! {
     pub(crate) struct GpuiCefWinLifeSpanHandler {
         shared: Rc<Shared>,
@@ -1072,6 +1112,56 @@ wrap_life_span_handler! {
             if self.shared.is_closing() {
                 pump::dispose_browser(self.shared.clone());
             }
+        }
+
+        /// `target=_blank` links and `window.open` must not spawn CEF's own
+        /// Win32-framed popup window. The popup is always cancelled and the
+        /// address is handed to the application as a tab (the same route the
+        /// macOS backend uses when it has no view to adopt a popup into).
+        ///
+        /// Limitation: because no popup browser is created, `window.opener`
+        /// is not preserved, so OAuth flows that rely on `postMessage` back
+        /// to the opener (scripted `window.open` with features) degrade to a
+        /// plain tab. Only the already-registered life-span handler is used.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let url = target_url.map(|url| url.to_string()).unwrap_or_default();
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            match popup_action(&url, user_gesture != 0, background) {
+                PopupAction::Block => {
+                    self.shared.push_event(crate::WebviewEvent::PopupBlocked(url));
+                }
+                PopupAction::External => {
+                    self.shared.push_event(crate::WebviewEvent::ExternalUrl {
+                        url,
+                        frame_url: frame
+                            .as_deref()
+                            .map(|f| super::context_menu::cef_text(&f.url()))
+                            .unwrap_or_default(),
+                        user_gesture: true,
+                        main_frame: frame.is_some_and(|frame| frame.is_main() != 0),
+                    });
+                }
+                PopupAction::Tab(disposition) => {
+                    self.shared
+                        .push_event(crate::WebviewEvent::OpenUrl { url, disposition });
+                }
+            }
+            1
         }
 
         /// The GPUI window owns the top-level HWND; closing a browser closes

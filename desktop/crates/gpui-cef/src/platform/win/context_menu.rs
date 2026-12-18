@@ -978,7 +978,7 @@ pub(crate) mod logic {
     }
 }
 
-fn cef_text(value: &CefStringUserfree) -> String {
+pub(super) fn cef_text(value: &CefStringUserfree) -> String {
     CefStringUtf16::from(value).to_string()
 }
 

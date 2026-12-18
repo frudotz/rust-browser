@@ -37,7 +37,7 @@ pub(crate) fn parse_pointer_lock_marker(line: &str) -> Option<bool> {
 pub(crate) const POINTER_LOCK_SHIM: &str = r#"(function(){
 if(window.__gpuiCefPL)return;window.__gpuiCefPL=1;
 var el=null,sty=null,P='__gpui_cef_pointer_lock__:';
-function say(v){try{console.debug(P+v);}catch(e){}}
+function say(v){try{console.log(P+v);}catch(e){}}
 function fire(t){try{document.dispatchEvent(new Event(t));}catch(e){}}
 function lock(t){
  if(el===t)return;el=t;

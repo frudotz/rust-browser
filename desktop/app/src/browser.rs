@@ -53,6 +53,7 @@ mod links;
 mod little;
 mod meeting;
 mod move_offer;
+mod print_panel;
 mod notice;
 mod notifications;
 mod onboarding;
@@ -790,6 +791,8 @@ pub struct BrowserWindow {
     usage_question: bool,
     /// The offer to move the app to Applications, where it can update.
     move_offer: Option<move_offer::MoveOffer>,
+    /// The print preview and its card, while there is one.
+    print_panel: Option<print_panel::PrintPanel>,
     /// Where the cards over the page were laid out.
     notices: notice::Notices,
     /// Pages that want to go somewhere, or take up more room.
@@ -896,6 +899,7 @@ impl BrowserWindow {
             crash_notice: None,
             usage_question: false,
             move_offer: None,
+            print_panel: None,
             notices: notice::Notices::default(),
             links: Default::default(),
             reader: None,
@@ -4913,6 +4917,7 @@ impl BrowserWindow {
             self.render_crash_notice(cx),
             self.render_usage_question(cx),
             self.render_move_offer(cx),
+            self.render_print_panel(cx),
             self.render_extension_offer(cx),
             self.render_permission_prompt(cx),
             self.render_password_prompt(cx),

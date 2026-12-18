@@ -211,6 +211,26 @@ pub enum WebviewEvent {
     StatusText(String),
     /// `Webview::print_to_pdf` has finished with this file.
     PdfSaved { path: std::path::PathBuf, ok: bool },
+    /// The page's own menu asked to print. The application shows its print
+    /// panel for it rather than the system dialog, which has no preview.
+    PrintRequested,
+}
+
+/// How much margin a printed PDF keeps around the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PdfMargins {
+    #[default]
+    Default,
+    None,
+    /// A narrow margin, 0.4 in.
+    Minimum,
+}
+
+/// What `Webview::print_to_pdf` makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PdfOptions {
+    pub landscape: bool,
+    pub margins: PdfMargins,
 }
 
 /// What a console line starts with when it is a message for the application.

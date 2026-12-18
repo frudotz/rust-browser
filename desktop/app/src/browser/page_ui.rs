@@ -334,11 +334,11 @@ fn file_name_for(url: &str) -> String {
 }
 
 /// What to call a PDF of a page with this title.
-fn pdf_file_name(title: &str) -> String {
+pub(super) fn pdf_file_name(title: &str) -> String {
     format!("{}.pdf", clean_file_name(title, "Page"))
 }
 
-fn downloads_dir() -> PathBuf {
+pub(super) fn downloads_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Downloads"))
         .unwrap_or_else(std::env::temp_dir)
@@ -514,7 +514,10 @@ impl BrowserWindow {
         let chosen = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(path))) = chosen.await {
-                page.update(cx, |page, _| page.print_to_pdf(&path)).ok();
+                page.update(cx, |page, _| {
+                    page.print_to_pdf(&path, gpui_cef::PdfOptions::default())
+                })
+                .ok();
             }
         })
         .detach();
@@ -543,7 +546,7 @@ impl BrowserWindow {
     /// What the menus do to the page, and to the window it is in.
     pub(super) fn on_chrome_actions(root: Div, cx: &mut Context<Self>) -> Div {
         root.on_action(
-            cx.listener(|this, _: &Print, _, cx| this.with_page(cx, |page| page.print())),
+            cx.listener(|this, _: &Print, window, cx| this.start_print(None, window, cx)),
         )
         .on_action(cx.listener(|this, _: &SaveAsPdf, _, cx| this.save_as_pdf(cx)))
         .on_action(

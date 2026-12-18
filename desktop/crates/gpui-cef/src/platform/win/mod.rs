@@ -1009,7 +1009,17 @@ impl Webview {
         }
     }
 
-    pub fn print_to_pdf(&self, _path: &std::path::Path) {}
+    pub fn print_to_pdf(&self, path: &std::path::Path, options: crate::PdfOptions) {
+        if let Some(host) = self.shared.host() {
+            let path = path.to_string_lossy();
+            let mut callback = handlers::GpuiCefPdfCallback::new(self.shared.clone());
+            host.print_to_pdf(
+                Some(&CefString::from(path.as_ref())),
+                Some(&handlers::pdf_settings(options)),
+                Some(&mut callback),
+            );
+        }
+    }
 
     pub fn download(&self, url: &str) {
         if let Some(host) = self.shared.host() {

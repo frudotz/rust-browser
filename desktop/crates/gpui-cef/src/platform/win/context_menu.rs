@@ -1244,9 +1244,9 @@ wrap_context_menu_handler! {
                 }
 
                 logic::MenuCommand::Print => {
-                    if let Some(host) = browser.and_then(|b| b.host()) {
-                        host.print();
-                    }
+                    // The app's print panel, with a preview, in place of the
+                    // system dialog.
+                    self.shared.push_event(crate::WebviewEvent::PrintRequested);
                     1
                 }
 

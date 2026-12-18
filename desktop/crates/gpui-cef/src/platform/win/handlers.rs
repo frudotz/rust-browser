@@ -973,6 +973,46 @@ impl Shared {
     }
 }
 
+/// CEF's settings for a PDF of the page made as `options` say.
+pub(crate) fn pdf_settings(options: crate::PdfOptions) -> PdfPrintSettings {
+    let mut settings = PdfPrintSettings {
+        landscape: options.landscape as _,
+        print_background: 1,
+        ..Default::default()
+    };
+    match options.margins {
+        crate::PdfMargins::Default => {}
+        crate::PdfMargins::None => settings.margin_type = PdfPrintMarginType::NONE,
+        crate::PdfMargins::Minimum => {
+            settings.margin_type = PdfPrintMarginType::CUSTOM;
+            settings.margin_top = 0.4;
+            settings.margin_right = 0.4;
+            settings.margin_bottom = 0.4;
+            settings.margin_left = 0.4;
+        }
+    }
+    settings
+}
+
+wrap_pdf_print_callback! {
+    pub(crate) struct GpuiCefPdfCallback {
+        shared: Rc<Shared>,
+    }
+
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(
+            &self,
+            path: Option<&CefString>,
+            ok: ::std::os::raw::c_int,
+        ) {
+            self.shared.push_event(crate::WebviewEvent::PdfSaved {
+                path: path.map(ToString::to_string).unwrap_or_default().into(),
+                ok: ok != 0,
+            });
+        }
+    }
+}
+
 wrap_app! {
     pub(crate) struct GpuiCefWinApp {
         config: AppConfig,

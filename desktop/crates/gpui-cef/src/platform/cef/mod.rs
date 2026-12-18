@@ -1374,13 +1374,13 @@ impl Webview {
 
     /// Writes the page to `path` as a PDF, and reports back with
     /// [`crate::WebviewEvent::PdfSaved`].
-    pub fn print_to_pdf(&self, path: &std::path::Path) {
+    pub fn print_to_pdf(&self, path: &std::path::Path, options: crate::PdfOptions) {
         if let Some(host) = self.host() {
             let path = path.to_string_lossy();
             let mut callback = page::GpuiCefPdfCallback::new(self.shared.clone());
             host.print_to_pdf(
                 Some(&path.as_ref().into()),
-                Some(&cef::PdfPrintSettings::default()),
+                Some(&page::pdf_settings(options)),
                 Some(&mut callback),
             );
         }

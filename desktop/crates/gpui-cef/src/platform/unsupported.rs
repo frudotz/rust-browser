@@ -300,7 +300,7 @@ impl Webview {
     pub fn print(&self) {}
 
     /// Not supported on this backend.
-    pub fn print_to_pdf(&self, _path: &std::path::Path) {}
+    pub fn print_to_pdf(&self, _path: &std::path::Path, _options: crate::PdfOptions) {}
 
     /// Not supported on this backend.
     pub fn download(&self, _url: &str) {}

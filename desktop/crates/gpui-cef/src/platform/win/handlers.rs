@@ -14,12 +14,12 @@ use std::{
 use cef::{rc::Rc as _, *};
 use gpui::{AnyWindowHandle, Keystroke};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
     UI::{
         Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus},
         WindowsAndMessaging::{
-            GetWindowLongPtrW, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
+            ClipCursor, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
             SetWindowPos, ShowWindow, GWL_STYLE, HWND_TOP, SC_CLOSE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_SYSCOMMAND, WS_CLIPCHILDREN,
@@ -169,6 +169,8 @@ pub(crate) struct Shared {
     wants_focus: Cell<bool>,
     focus_dirty: Cell<bool>,
     page_got_focus: Cell<bool>,
+    pointer_locked: Cell<bool>,
+    pointer_lock_dirty: Cell<bool>,
     bounds: Cell<Option<PhysicalRect>>,
     corner_radius: Cell<f32>,
     scale_factor: Cell<f32>,
@@ -253,6 +255,8 @@ impl Shared {
             wants_focus: Cell::new(false),
             focus_dirty: Cell::new(false),
             page_got_focus: Cell::new(false),
+            pointer_locked: Cell::new(false),
+            pointer_lock_dirty: Cell::new(false),
             bounds: Cell::new(None),
             corner_radius: Cell::new(corner_radius.max(0.)),
             scale_factor: Cell::new(if scale_factor.is_finite() && scale_factor > 0. {
@@ -295,6 +299,7 @@ impl Shared {
         self.wants_focus.set(false);
         self.focus_dirty.set(true);
         self.visibility_dirty.set(true);
+        self.pointer_lock_dirty.set(true);
     }
 
     pub(crate) fn close_gracefully(&self) {
@@ -588,6 +593,9 @@ impl Shared {
         if self.focus_dirty.replace(false) {
             self.apply_focus();
         }
+        if self.pointer_lock_dirty.replace(false) {
+            self.apply_pointer_lock();
+        }
         if !self.closing.get() {
             if let Some(request) = self.pending_devtools.borrow_mut().take() {
                 if let Some(host) = self.host() {
@@ -601,12 +609,40 @@ impl Shared {
         }
     }
 
+    /// Confines the OS cursor to the view while the page holds an emulated
+    /// pointer lock; releases it whenever the view loses focus, hides or closes.
+    fn apply_pointer_lock(&self) {
+        let child = self.child_hwnd.get();
+        let active = self.pointer_locked.get()
+            && child != 0
+            && self.wants_focus.get()
+            && !self.hidden.get()
+            && !self.closing.get();
+        // SAFETY: UI-thread Win32 calls on the live CEF child HWND.
+        unsafe {
+            if active {
+                let mut rect = RECT::default();
+                if GetWindowRect(HWND(child as *mut c_void), &mut rect).is_ok() {
+                    let _ = ClipCursor(Some(&rect as *const RECT));
+                }
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+        if !active {
+            self.pointer_locked.set(false);
+        }
+    }
+
     fn apply_focus(&self) {
         let child = self.child_hwnd.get();
         if child == 0 {
             return;
         }
         let parent = self.parent_hwnd.get();
+        if self.pointer_locked.get() && !self.wants_focus.get() {
+            self.pointer_lock_dirty.set(true);
+        }
         if self.closing.get() || self.hidden.get() || !self.wants_focus.get() {
             if let Some(host) = self.host() {
                 host.set_focus(0);
@@ -739,6 +775,7 @@ impl Shared {
         }
         let hidden = self.hidden.get();
         if hidden {
+            self.pointer_lock_dirty.set(true);
             reclaim_focus_to_parent(child, self.parent_hwnd.get());
         }
         let cmd = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
@@ -940,6 +977,12 @@ impl Shared {
     pub(crate) fn push_message(&self, line: &str, source: &str) -> bool {
         self.console_messages
             .set(self.console_messages.get().saturating_add(1));
+        if let Some(locked) = super::input::parse_pointer_lock_marker(line) {
+            self.pointer_locked.set(locked);
+            self.pointer_lock_dirty.set(true);
+            pump::schedule(0);
+            return true;
+        }
         let page_url = self.url();
         let Some(payload) =
             crate::trusted_payload(line, source, &page_url, self.message_source.as_deref())
@@ -970,6 +1013,46 @@ impl Shared {
 
     pub(crate) fn take_dirty(&self) -> bool {
         self.dirty.replace(false)
+    }
+}
+
+/// CEF's settings for a PDF of the page made as `options` say.
+pub(crate) fn pdf_settings(options: crate::PdfOptions) -> PdfPrintSettings {
+    let mut settings = PdfPrintSettings {
+        landscape: options.landscape as _,
+        print_background: 1,
+        ..Default::default()
+    };
+    match options.margins {
+        crate::PdfMargins::Default => {}
+        crate::PdfMargins::None => settings.margin_type = PdfPrintMarginType::NONE,
+        crate::PdfMargins::Minimum => {
+            settings.margin_type = PdfPrintMarginType::CUSTOM;
+            settings.margin_top = 0.4;
+            settings.margin_right = 0.4;
+            settings.margin_bottom = 0.4;
+            settings.margin_left = 0.4;
+        }
+    }
+    settings
+}
+
+wrap_pdf_print_callback! {
+    pub(crate) struct GpuiCefPdfCallback {
+        shared: Rc<Shared>,
+    }
+
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(
+            &self,
+            path: Option<&CefString>,
+            ok: ::std::os::raw::c_int,
+        ) {
+            self.shared.push_event(crate::WebviewEvent::PdfSaved {
+                path: path.map(ToString::to_string).unwrap_or_default().into(),
+                ok: ok != 0,
+            });
+        }
     }
 }
 
@@ -1060,6 +1143,46 @@ wrap_browser_process_handler! {
     }
 }
 
+/// What to do with a page's request to open a new window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopupAction {
+    /// No user gesture: refuse, as Chrome does.
+    Block,
+    /// Not a browsable address (`mailto:` and the like): hand to the app.
+    External,
+    /// Open as a tab.
+    Tab(crate::Disposition),
+}
+
+pub(crate) fn popup_action(url: &str, user_gesture: bool, background: bool) -> PopupAction {
+    if !user_gesture {
+        PopupAction::Block
+    } else if !crate::is_browser_url(url) {
+        PopupAction::External
+    } else if background {
+        PopupAction::Tab(crate::Disposition::BackgroundTab)
+    } else {
+        PopupAction::Tab(crate::Disposition::ForegroundTab)
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn popup_action_cases() {
+        let fg = PopupAction::Tab(crate::Disposition::ForegroundTab);
+        assert_eq!(popup_action("https://a.example/", false, false), PopupAction::Block);
+        assert_eq!(popup_action("mailto:a@b.c", true, false), PopupAction::External);
+        assert_eq!(popup_action("https://a.example/", true, false), fg);
+        assert_eq!(
+            popup_action("https://a.example/", true, true),
+            PopupAction::Tab(crate::Disposition::BackgroundTab)
+        );
+    }
+}
+
 wrap_life_span_handler! {
     pub(crate) struct GpuiCefWinLifeSpanHandler {
         shared: Rc<Shared>,
@@ -1072,6 +1195,56 @@ wrap_life_span_handler! {
             if self.shared.is_closing() {
                 pump::dispose_browser(self.shared.clone());
             }
+        }
+
+        /// `target=_blank` links and `window.open` must not spawn CEF's own
+        /// Win32-framed popup window. The popup is always cancelled and the
+        /// address is handed to the application as a tab (the same route the
+        /// macOS backend uses when it has no view to adopt a popup into).
+        ///
+        /// Limitation: because no popup browser is created, `window.opener`
+        /// is not preserved, so OAuth flows that rely on `postMessage` back
+        /// to the opener (scripted `window.open` with features) degrade to a
+        /// plain tab. Only the already-registered life-span handler is used.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let url = target_url.map(|url| url.to_string()).unwrap_or_default();
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            match popup_action(&url, user_gesture != 0, background) {
+                PopupAction::Block => {
+                    self.shared.push_event(crate::WebviewEvent::PopupBlocked(url));
+                }
+                PopupAction::External => {
+                    self.shared.push_event(crate::WebviewEvent::ExternalUrl {
+                        url,
+                        frame_url: frame
+                            .as_deref()
+                            .map(|f| super::context_menu::cef_text(&f.url()))
+                            .unwrap_or_default(),
+                        user_gesture: true,
+                        main_frame: frame.is_some_and(|frame| frame.is_main() != 0),
+                    });
+                }
+                PopupAction::Tab(disposition) => {
+                    self.shared
+                        .push_event(crate::WebviewEvent::OpenUrl { url, disposition });
+                }
+            }
+            1
         }
 
         /// The GPUI window owns the top-level HWND; closing a browser closes
@@ -1273,9 +1446,13 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
-                let url = CefStringUtf16::from(&frame.url()).to_string();
-                self.shared.note_main_frame_load_start(url);
+            if let Some(frame) = frame {
+                let code = CefString::from(super::input::POINTER_LOCK_SHIM);
+                frame.execute_java_script(Some(&code), None, 0);
+                if frame.is_main() != 0 {
+                    let url = CefStringUtf16::from(&frame.url()).to_string();
+                    self.shared.note_main_frame_load_start(url);
+                }
             }
         }
 

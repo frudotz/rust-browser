@@ -137,7 +137,12 @@ impl BrowserWindow {
                 self.on_page_close_requested(tab_id, window, cx)
             }
             WebviewEvent::StatusText(text) => self.on_status_text(tab_id, text, cx),
-            WebviewEvent::PdfSaved { ok, .. } => self.on_pdf_saved(*ok, cx),
+            WebviewEvent::PdfSaved { path, ok } => {
+                if !self.on_print_pdf(path, *ok, window, cx) {
+                    self.on_pdf_saved(*ok, cx)
+                }
+            }
+            WebviewEvent::PrintRequested => self.start_print(Some(tab_id), window, cx),
         }
     }
 }

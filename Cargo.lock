@@ -936,6 +936,7 @@ dependencies = [
  "rb-core",
  "rb-governor",
  "rb-mcp-server",
+ "rb-net-proxy",
  "rb-parser-worker",
  "serde",
  "serde_json",

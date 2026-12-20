@@ -127,6 +127,11 @@ impl AuthContext {
         self.token.as_str()
     }
 
+    /// Whether `cap` was granted to this daemon context (least-privilege checks for composite RPCs).
+    pub fn has_capability(&self, cap: Capability) -> bool {
+        self.granted.contains(&cap)
+    }
+
     pub fn verify(&self, envelope: &IpcEnvelope) -> Result<(), IpcError> {
         if !self.token.verify_hex(&envelope.token) {
             return Err(IpcError::InvalidToken);

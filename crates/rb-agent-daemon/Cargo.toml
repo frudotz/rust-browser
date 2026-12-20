@@ -7,9 +7,11 @@ description = "Authenticated capability-scoped Agent Daemon supervising sandboxe
 
 [dependencies]
 parking_lot.workspace = true
+rb-cdp.workspace = true
 rb-core.workspace = true
 rb-governor.workspace = true
 rb-mcp-server.workspace = true
+rb-net-proxy.workspace = true
 rb-parser-worker.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,7 +19,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-rb-cdp.workspace = true
 sha1.workspace = true
 tempfile.workspace = true
 

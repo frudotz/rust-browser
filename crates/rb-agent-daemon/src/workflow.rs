@@ -1,0 +1,857 @@
+//! Stage L2 — end-to-end Ephemeral Agent Workflow orchestrator.
+//!
+//! Coordinates, for a single isolated agent browsing session:
+//!
+//! 1. `ProfileKind::Ephemeral` session creation (strictly refusing `Human`/`Agent`) with an RAII
+//!    guard that destroys the profile directory on explicit close, on error, and on drop.
+//! 2. An authenticated loopback `rb-net-proxy` with per-session CSPRNG credentials, strict
+//!    SSRF/private-IP/IMDS policy and an adblock filter, live self-checked (credentials are never
+//!    returned, logged, or placed in any error string).
+//! 3. `NetworkPolicy` URL + `ExternalAuthPolicy` action validation (fail closed).
+//! 4. Mandatory OS-sandboxed `rb-parser-worker` dual extraction (Tier 0 semantic parse + B4 offline
+//!    reader sanitize) — NEVER an in-process fallback — returning bounded output, canonical
+//!    SHA-256 digests and the live-verified `policy_proof.os_sandbox`.
+//! 5. A thin `rb-cdp` coordinator ([`AgentWorkflowOrchestrator::live_browse`]) for real Chromium
+//!    Ephemeral browsing over the private FD 3/4 pipe (zero TCP debugging port) that finishes with
+//!    the dual-layer `TabLiveProbe` eviction-safety probe.
+//! 6. An enum-only, bounded [`WorkflowAuditLog`] of every workflow step.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rb_cdp::{CdpError, CdpLaunchConfig, CdpPipeClient};
+use rb_core::crypto::{SecretToken, sha256_hex, zeroize_bytes};
+use rb_core::net_policy::{NetPolicyError, NetworkPolicy, canonical_host};
+use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
+use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
+use rb_governor::{ResourceGovernor, TabLiveProbe};
+use rb_net_proxy::filter::ContentFilter;
+use rb_net_proxy::{LocalEnforcementProxy, ProxyConfig, ProxyStats};
+use rb_parser_worker::reader::{ReaderPolicyProof, ReaderSanitizeRequest};
+use rb_parser_worker::sandbox::{run_sandboxed_parse, run_sandboxed_reader_sanitize};
+use rb_parser_worker::{InteractiveRef, ParseRequest, ParseStats};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_WORKFLOW_AUDIT_ENTRIES: usize = 1024;
+pub const MAX_WORKFLOW_MARKDOWN_BYTES: usize = 64 * 1024;
+pub const MAX_WORKFLOW_SANITIZED_HTML_BYTES: usize = 256 * 1024;
+pub const MAX_WORKFLOW_REFS: usize = 128;
+pub const MAX_WORKFLOW_LINKS: usize = 64;
+pub const MAX_WORKFLOW_FIELD_BYTES: usize = 512;
+const PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Built-in strict adblock / tracker rules applied to every agent session proxy.
+pub const DEFAULT_AGENT_ADBLOCK_RULES: &[&str] = &[
+    "||doubleclick.net^",
+    "||googlesyndication.com^",
+    "||google-analytics.com^",
+    "||googletagmanager.com^",
+    "||adservice.google.com^",
+    "||connect.facebook.net^",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkflowStep {
+    ProfileGate,
+    UrlPolicy,
+    ActionPolicy,
+    SandboxGate,
+    SessionCreate,
+    ProxyStart,
+    ProxySelfCheck,
+    ParseSemantic,
+    ReaderSanitize,
+    LiveBrowse,
+    SessionClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkflowReason {
+    Ok,
+    HumanProfileForbidden,
+    PolicyRejected,
+    SandboxUnavailable,
+    InvalidRequest,
+    ExecutionError,
+}
+
+/// Enum-only audit entry: never carries URLs, tokens, credentials, or error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowAuditEntry {
+    pub run: u64,
+    pub seq: u64,
+    pub step: WorkflowStep,
+    pub ok: bool,
+    pub reason: WorkflowReason,
+}
+
+/// Bounded ring buffer of [`WorkflowAuditEntry`] (`MAX_WORKFLOW_AUDIT_ENTRIES`).
+#[derive(Default)]
+pub struct WorkflowAuditLog {
+    entries: Mutex<VecDeque<WorkflowAuditEntry>>,
+    seq: AtomicU64,
+    runs: AtomicU64,
+}
+
+impl WorkflowAuditLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next_run(&self) -> u64 {
+        self.runs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn total_runs(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
+    }
+
+    pub fn record(
+        &self,
+        run: u64,
+        step: WorkflowStep,
+        ok: bool,
+        reason: WorkflowReason,
+    ) -> WorkflowAuditEntry {
+        let mut log = self.entries.lock();
+        if log.len() >= MAX_WORKFLOW_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        let entry = WorkflowAuditEntry {
+            run,
+            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+            step,
+            ok,
+            reason,
+        };
+        log.push_back(entry);
+        entry
+    }
+
+    pub fn snapshot(&self) -> Vec<WorkflowAuditEntry> {
+        self.entries.lock().iter().copied().collect()
+    }
+
+    pub fn recent(&self, n: usize) -> Vec<WorkflowAuditEntry> {
+        let log = self.entries.lock();
+        let skip = log.len().saturating_sub(n);
+        log.iter().skip(skip).copied().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowError {
+    pub reason: WorkflowReason,
+    pub message: String,
+}
+
+impl WorkflowError {
+    fn new(reason: WorkflowReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for WorkflowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkflowError {}
+
+impl From<NetPolicyError> for WorkflowError {
+    fn from(e: NetPolicyError) -> Self {
+        Self::new(WorkflowReason::PolicyRejected, e.to_string())
+    }
+}
+
+impl From<CdpError> for WorkflowError {
+    fn from(e: CdpError) -> Self {
+        let reason = match e {
+            CdpError::HumanProfileForbidden => WorkflowReason::HumanProfileForbidden,
+            CdpError::LoopbackPortDenied(_)
+            | CdpError::NetPolicy(_)
+            | CdpError::PolicyDenied(_) => WorkflowReason::PolicyRejected,
+            _ => WorkflowReason::ExecutionError,
+        };
+        Self::new(reason, e.to_string())
+    }
+}
+
+/// Per-run step recorder (global bounded log + local copy returned in the report).
+struct Trace<'l> {
+    run: u64,
+    log: &'l WorkflowAuditLog,
+    steps: Vec<WorkflowAuditEntry>,
+}
+
+impl Trace<'_> {
+    fn step<T>(
+        &mut self,
+        step: WorkflowStep,
+        f: impl FnOnce() -> Result<T, WorkflowError>,
+    ) -> Result<T, WorkflowError> {
+        match f() {
+            Ok(v) => {
+                self.steps
+                    .push(self.log.record(self.run, step, true, WorkflowReason::Ok));
+                Ok(v)
+            }
+            Err(e) => {
+                self.steps
+                    .push(self.log.record(self.run, step, false, e.reason));
+                Err(e)
+            }
+        }
+    }
+}
+
+/// RAII Ephemeral session: destroys the profile directory and shuts the proxy down on
+/// [`WorkflowSession::close`], on error paths, and on `Drop`.
+///
+/// `owned == false` (adopted daemon-managed session) never destroys the directory — its creator
+/// remains responsible (`session.close` / `DaemonState::drop`).
+pub struct WorkflowSession<'a> {
+    profiles: &'a ProfileManager,
+    handle: ProfileHandle,
+    session_id: String,
+    owned: bool,
+    destroyed: bool,
+    proxy: Option<LocalEnforcementProxy>,
+}
+
+impl<'a> WorkflowSession<'a> {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn handle(&self) -> &ProfileHandle {
+        &self.handle
+    }
+
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    fn destroy_inner(&mut self) -> bool {
+        self.proxy.take();
+        if !self.owned {
+            return false;
+        }
+        if self.destroyed {
+            return true;
+        }
+        let _ = self.profiles.destroy_ephemeral(&self.handle);
+        self.destroyed = !self.handle.data_dir().exists();
+        self.destroyed
+    }
+
+    /// Explicitly close the session; returns `true` only if an owned directory is verifiably gone.
+    pub fn close(mut self) -> bool {
+        self.destroy_inner()
+    }
+}
+
+impl Drop for WorkflowSession<'_> {
+    fn drop(&mut self) {
+        let _ = self.destroy_inner();
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyStatsSnapshot {
+    pub allowed_http: usize,
+    pub allowed_connect: usize,
+    pub blocked_auth: usize,
+    pub blocked_policy: usize,
+    pub blocked_redirect: usize,
+    pub blocked_adblock: usize,
+    pub blocked_malformed: usize,
+    pub rejected_capacity: usize,
+}
+
+impl ProxyStatsSnapshot {
+    pub fn from_stats(s: &ProxyStats) -> Self {
+        let l = |a: &std::sync::atomic::AtomicUsize| a.load(Ordering::Relaxed);
+        Self {
+            allowed_http: l(&s.allowed_http),
+            allowed_connect: l(&s.allowed_connect),
+            blocked_auth: l(&s.blocked_auth),
+            blocked_policy: l(&s.blocked_policy),
+            blocked_redirect: l(&s.blocked_redirect),
+            blocked_adblock: l(&s.blocked_adblock),
+            blocked_malformed: l(&s.blocked_malformed),
+            rejected_capacity: l(&s.rejected_capacity),
+        }
+    }
+}
+
+/// Live proof the per-session proxy enforces auth + SSRF policy. Contains NO credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyProof {
+    pub loopback_only: bool,
+    pub auth_required: bool,
+    pub unauthenticated_rejected: bool,
+    pub ssrf_targets_blocked: bool,
+    pub adblock_rule_count: usize,
+    pub stats: ProxyStatsSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticSummary {
+    pub title: String,
+    pub content_sha256: String,
+    pub unchanged: bool,
+    pub markdown: String,
+    pub markdown_truncated: bool,
+    pub refs: Vec<InteractiveRef>,
+    pub refs_total: usize,
+    pub stats: ParseStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReaderSummary {
+    pub source_url: String,
+    pub title: String,
+    pub content_sha256: String,
+    pub sanitized_html: Option<String>,
+    pub sanitized_html_omitted: bool,
+    pub plain_text_preview: String,
+    pub links: Vec<String>,
+    pub links_total: usize,
+    pub policy_proof: ReaderPolicyProof,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectReport {
+    pub workflow: &'static str,
+    pub session_id: String,
+    pub session_kind: ProfileKind,
+    pub session_owned: bool,
+    pub session_destroyed: bool,
+    pub url_sanitized: String,
+    pub host: String,
+    pub action: String,
+    pub proxy: ProxyProof,
+    pub semantic: SemanticSummary,
+    pub reader: ReaderSummary,
+    pub os_sandbox: String,
+    pub workflow_sha256: String,
+    pub steps: Vec<WorkflowAuditEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectRequest {
+    pub url: String,
+    pub html: String,
+    pub previous_hash: Option<String>,
+    /// `ReadSemanticPage` (default), `NavigateAgentTab`, `SubmitForm`, `DownloadFile`, ...
+    pub action: String,
+    /// Requested profile kind; anything but `Ephemeral` is refused.
+    pub kind: ProfileKind,
+    /// Optional daemon-managed Ephemeral session to run inside (not destroyed by the workflow).
+    pub adopt: Option<(String, ProfileHandle)>,
+}
+
+impl InspectRequest {
+    pub fn new(url: impl Into<String>, html: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            html: html.into(),
+            previous_hash: None,
+            action: "ReadSemanticPage".into(),
+            kind: ProfileKind::Ephemeral,
+            adopt: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveBrowseRequest {
+    pub chrome_binary: PathBuf,
+    pub url: String,
+    pub headless: bool,
+    /// Honored only if the orchestrator's `NetworkPolicy.allow_loopback_for_tests` is set.
+    pub allowed_loopback_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveBrowseReport {
+    pub session_id: String,
+    pub session_kind: ProfileKind,
+    pub url_sanitized: String,
+    pub private_pipe_cdp: bool,
+    pub tcp_debugging_port: bool,
+    pub navigated: bool,
+    pub document_complete: bool,
+    pub cdp_blocked_requests: usize,
+    pub attached_oopif_count: usize,
+    pub probe: TabLiveProbe,
+    pub eviction_safe: bool,
+    pub protection_reason: Option<&'static str>,
+    pub proxy_stats: ProxyStatsSnapshot,
+    pub steps: Vec<WorkflowAuditEntry>,
+}
+
+pub struct AgentWorkflowOrchestrator<'a> {
+    profiles: &'a ProfileManager,
+    net_policy: &'a NetworkPolicy,
+    auth_policy: &'a ExternalAuthPolicy,
+    governor: &'a ResourceGovernor,
+    worker_bin: Option<&'a Path>,
+    audit: &'a WorkflowAuditLog,
+    adblock_rules: Vec<String>,
+}
+
+fn truncate_utf8(s: &str, max: usize) -> (String, bool) {
+    if s.len() <= max {
+        return (s.to_string(), false);
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+fn cap_field(s: &str) -> String {
+    truncate_utf8(s, MAX_WORKFLOW_FIELD_BYTES).0
+}
+
+fn raw_status(addr: SocketAddr, request: &[u8]) -> Option<u16> {
+    let mut stream = TcpStream::connect_timeout(&addr, PROXY_PROBE_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(PROXY_PROBE_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(PROXY_PROBE_TIMEOUT)).ok()?;
+    stream.write_all(request).ok()?;
+    let mut buf = [0u8; 64];
+    let mut got = 0usize;
+    while got < 12 {
+        let n = stream.read(&mut buf[got..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let head = std::str::from_utf8(&buf[..got]).ok()?;
+    let rest = head.strip_prefix("HTTP/1.1 ")?;
+    rest.get(..3)?.parse().ok()
+}
+
+impl<'a> AgentWorkflowOrchestrator<'a> {
+    pub fn new(
+        profiles: &'a ProfileManager,
+        net_policy: &'a NetworkPolicy,
+        auth_policy: &'a ExternalAuthPolicy,
+        governor: &'a ResourceGovernor,
+        worker_bin: Option<&'a Path>,
+        audit: &'a WorkflowAuditLog,
+    ) -> Self {
+        Self {
+            profiles,
+            net_policy,
+            auth_policy,
+            governor,
+            worker_bin,
+            audit,
+            adblock_rules: DEFAULT_AGENT_ADBLOCK_RULES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+
+    pub fn with_adblock_rules(mut self, rules: Vec<String>) -> Self {
+        self.adblock_rules = rules;
+        self
+    }
+
+    fn trace(&self) -> Trace<'a> {
+        Trace {
+            run: self.audit.next_run(),
+            log: self.audit,
+            steps: Vec::new(),
+        }
+    }
+
+    fn require_ephemeral(kind: ProfileKind) -> Result<(), WorkflowError> {
+        match kind {
+            ProfileKind::Ephemeral => Ok(()),
+            ProfileKind::Human => Err(WorkflowError::new(
+                WorkflowReason::HumanProfileForbidden,
+                "agent workflow cannot open Human profiles",
+            )),
+            ProfileKind::Agent => Err(WorkflowError::new(
+                WorkflowReason::PolicyRejected,
+                "agent workflow requires an Ephemeral profile",
+            )),
+        }
+    }
+
+    /// Create a fresh owned Ephemeral session (opaque CSPRNG id, RAII cleanup).
+    pub fn begin_session(&self, kind: ProfileKind) -> Result<WorkflowSession<'a>, WorkflowError> {
+        Self::require_ephemeral(kind)?;
+        let tok = SecretToken::generate()
+            .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
+        let session_id = format!("sess-{}", &tok.as_str()[..24]);
+        let handle = self
+            .profiles
+            .open_or_create(ProfileKind::Ephemeral, &session_id)
+            .map_err(|e| WorkflowError::new(WorkflowReason::PolicyRejected, e.to_string()))?;
+        Ok(WorkflowSession {
+            profiles: self.profiles,
+            handle,
+            session_id,
+            owned: true,
+            destroyed: false,
+            proxy: None,
+        })
+    }
+
+    /// Run inside an existing daemon-managed Ephemeral session (never destroyed by the workflow).
+    pub fn adopt_session(
+        &self,
+        session_id: String,
+        handle: ProfileHandle,
+    ) -> Result<WorkflowSession<'a>, WorkflowError> {
+        Self::require_ephemeral(handle.kind())?;
+        handle
+            .verify_directory_identity()
+            .map_err(|e| WorkflowError::new(WorkflowReason::PolicyRejected, e.to_string()))?;
+        Ok(WorkflowSession {
+            profiles: self.profiles,
+            handle,
+            session_id,
+            owned: false,
+            destroyed: false,
+            proxy: None,
+        })
+    }
+
+    fn parse_action(name: &str, host: &str) -> Result<AgentAction, WorkflowError> {
+        Ok(match name {
+            "" | "ReadSemanticPage" => AgentAction::ReadSemanticPage { host: host.into() },
+            "NavigateAgentTab" => AgentAction::NavigateAgentTab {
+                host: host.into(),
+                profile_kind: ProfileKind::Ephemeral,
+            },
+            "SubmitForm" => AgentAction::SubmitForm { host: host.into() },
+            "DownloadFile" => AgentAction::DownloadFile { host: host.into() },
+            "ClipboardWrite" => AgentAction::ClipboardWrite,
+            "AccessHumanProfile" => AgentAction::AccessHumanProfile,
+            _ => {
+                return Err(WorkflowError::new(
+                    WorkflowReason::InvalidRequest,
+                    "unknown workflow action",
+                ));
+            }
+        })
+    }
+
+    /// URL syntax/SSRF validation + external action policy. Returns `(sanitized_url, host)`.
+    fn gate(
+        &self,
+        trace: &mut Trace<'_>,
+        url: &str,
+        action: &str,
+    ) -> Result<(String, String), WorkflowError> {
+        let host = trace.step(WorkflowStep::UrlPolicy, || {
+            let parsed = self.net_policy.validate_url_syntax(url)?;
+            Ok(canonical_host(parsed.host_str().unwrap_or("")))
+        })?;
+        trace.step(WorkflowStep::ActionPolicy, || {
+            let baseline = AgentAction::ReadSemanticPage { host: host.clone() };
+            let requested = Self::parse_action(action, &host)?;
+            for a in [baseline, requested] {
+                match self.auth_policy.evaluate(&a) {
+                    PolicyVerdict::Allow => {}
+                    PolicyVerdict::Deny { reason }
+                    | PolicyVerdict::RequireExplicitHumanApproval { reason } => {
+                        return Err(WorkflowError::new(WorkflowReason::PolicyRejected, reason));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((self.net_policy.sanitize_url_for_log(url), host))
+    }
+
+    fn start_proxy(
+        &self,
+        session: &mut WorkflowSession<'a>,
+        trace: &mut Trace<'_>,
+    ) -> Result<ProxyProof, WorkflowError> {
+        let cfg = ProxyConfig {
+            net_policy: self.net_policy.clone(),
+            ..Default::default()
+        };
+        let rule_count = self.adblock_rules.len();
+        let filter = ContentFilter::from_rules(&self.adblock_rules);
+        let proxy = trace.step(WorkflowStep::ProxyStart, || {
+            LocalEnforcementProxy::start(cfg, filter)
+                .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))
+        })?;
+        let addr = proxy.addr();
+        let proof = trace.step(WorkflowStep::ProxySelfCheck, || {
+            let loopback_only = addr.ip().is_loopback();
+            let unauth = raw_status(
+                addr,
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            );
+            let mut auth = proxy.credentials().basic_header_value().as_bytes().to_vec();
+            let mut ssrf_blocked = true;
+            for target in [
+                "169.254.169.254:443",
+                "10.0.0.1:443",
+                "127.0.0.1:443",
+                "[::1]:443",
+            ] {
+                let mut req =
+                    format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: ")
+                        .into_bytes();
+                req.extend_from_slice(&auth);
+                req.extend_from_slice(b"\r\n\r\n");
+                let status = raw_status(addr, &req);
+                zeroize_bytes(&mut req);
+                ssrf_blocked &= status == Some(403);
+            }
+            zeroize_bytes(&mut auth);
+            let proof = ProxyProof {
+                loopback_only,
+                auth_required: true,
+                unauthenticated_rejected: unauth == Some(407),
+                ssrf_targets_blocked: ssrf_blocked,
+                adblock_rule_count: rule_count,
+                stats: ProxyStatsSnapshot::from_stats(proxy.stats()),
+            };
+            if proof.loopback_only && proof.unauthenticated_rejected && proof.ssrf_targets_blocked {
+                Ok(proof)
+            } else {
+                Err(WorkflowError::new(
+                    WorkflowReason::ExecutionError,
+                    "proxy enforcement self-check failed (fail-closed)",
+                ))
+            }
+        })?;
+        session.proxy = Some(proxy);
+        Ok(proof)
+    }
+
+    /// Full Ephemeral inspect workflow: gate -> sandbox gate -> session -> proxy -> dual extraction
+    /// -> close. The session guard destroys an owned profile on every exit path.
+    pub fn inspect_page(&self, req: &InspectRequest) -> Result<InspectReport, WorkflowError> {
+        let mut trace = self.trace();
+        trace.step(WorkflowStep::ProfileGate, || {
+            Self::require_ephemeral(req.kind)
+        })?;
+        let (url_sanitized, host) = self.gate(&mut trace, &req.url, &req.action)?;
+        let bin = trace.step(WorkflowStep::SandboxGate, || {
+            self.worker_bin.ok_or_else(|| {
+                WorkflowError::new(
+                    WorkflowReason::SandboxUnavailable,
+                    "sandboxed parser worker unavailable (fail-closed)",
+                )
+            })
+        })?;
+
+        let mut session = trace.step(WorkflowStep::SessionCreate, || match &req.adopt {
+            Some((sid, handle)) => self.adopt_session(sid.clone(), handle.clone()),
+            None => self.begin_session(req.kind),
+        })?;
+        let proxy = self.start_proxy(&mut session, &mut trace)?;
+
+        let semantic = trace.step(WorkflowStep::ParseSemantic, || {
+            let doc = run_sandboxed_parse(
+                bin,
+                &ParseRequest {
+                    url: url_sanitized.clone(),
+                    html: req.html.clone(),
+                    previous_hash: req.previous_hash.clone(),
+                },
+            )
+            .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
+            let (markdown, markdown_truncated) =
+                truncate_utf8(&doc.markdown, MAX_WORKFLOW_MARKDOWN_BYTES);
+            let refs_total = doc.refs.len();
+            let refs = doc
+                .refs
+                .into_iter()
+                .take(MAX_WORKFLOW_REFS)
+                .map(|r| InteractiveRef {
+                    id: cap_field(&r.id),
+                    role: cap_field(&r.role),
+                    label: cap_field(&r.label),
+                    href: r.href.as_deref().map(cap_field),
+                })
+                .collect();
+            Ok(SemanticSummary {
+                title: cap_field(&doc.title),
+                content_sha256: doc.content_sha256,
+                unchanged: doc.unchanged,
+                markdown,
+                markdown_truncated,
+                refs,
+                refs_total,
+                stats: doc.stats,
+            })
+        })?;
+
+        let reader = trace.step(WorkflowStep::ReaderSanitize, || {
+            let doc = run_sandboxed_reader_sanitize(
+                bin,
+                &ReaderSanitizeRequest {
+                    url: url_sanitized.clone(),
+                    html: req.html.clone(),
+                },
+            )
+            .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
+            if doc
+                .policy_proof
+                .os_sandbox
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(WorkflowError::new(
+                    WorkflowReason::SandboxUnavailable,
+                    "worker did not verify active OS kernel sandbox enforcement",
+                ));
+            }
+            let omit = doc.sanitized_html.len() > MAX_WORKFLOW_SANITIZED_HTML_BYTES;
+            let links_total = doc.links.len();
+            Ok(ReaderSummary {
+                source_url: doc.source_url,
+                title: cap_field(&doc.title),
+                content_sha256: doc.content_sha256,
+                sanitized_html: if omit { None } else { Some(doc.sanitized_html) },
+                sanitized_html_omitted: omit,
+                plain_text_preview: doc.plain_text_preview,
+                links: doc.links.into_iter().take(MAX_WORKFLOW_LINKS).collect(),
+                links_total,
+                policy_proof: doc.policy_proof,
+            })
+        })?;
+
+        let os_sandbox = reader.policy_proof.os_sandbox.clone().unwrap_or_default();
+        let workflow_sha256 = sha256_hex(
+            format!(
+                "rb-workflow-v1\n{}\n{}\n{}",
+                reader.source_url, semantic.content_sha256, reader.content_sha256
+            )
+            .as_bytes(),
+        );
+
+        let session_id = session.session_id().to_string();
+        let session_owned = session.is_owned();
+        let session_kind = session.handle().kind();
+        let session_destroyed = trace.step(WorkflowStep::SessionClose, || Ok(session.close()))?;
+
+        Ok(InspectReport {
+            workflow: "agent.ephemeral.inspect_page",
+            session_id,
+            session_kind,
+            session_owned,
+            session_destroyed,
+            url_sanitized,
+            host,
+            action: if req.action.is_empty() {
+                "ReadSemanticPage".into()
+            } else {
+                req.action.clone()
+            },
+            proxy,
+            semantic,
+            reader,
+            os_sandbox,
+            workflow_sha256,
+            steps: trace.steps,
+        })
+    }
+
+    /// Live Chromium Ephemeral browsing over the private FD 3/4 CDP pipe (zero TCP debugging
+    /// port) with mandatory proxy lockdown, ending in the dual-layer `TabLiveProbe` check.
+    pub fn live_browse(
+        &self,
+        session: &mut WorkflowSession<'a>,
+        req: &LiveBrowseRequest,
+    ) -> Result<LiveBrowseReport, WorkflowError> {
+        let mut trace = self.trace();
+        trace.step(WorkflowStep::ProfileGate, || {
+            Self::require_ephemeral(session.handle().kind())
+        })?;
+        let (url_sanitized, _host) = self.gate(&mut trace, &req.url, "NavigateAgentTab")?;
+        // CDP launches its own policy-identical proxy; release the pre-flight one first.
+        session.proxy.take();
+
+        let cfg = CdpLaunchConfig {
+            chrome_binary: req.chrome_binary.clone(),
+            headless: req.headless,
+            net_policy: self.net_policy.clone(),
+            auth_policy: self.auth_policy.clone(),
+            allowed_loopback_ports: req.allowed_loopback_ports.clone(),
+            adblock_rules: self.adblock_rules.clone(),
+        };
+        let handle = session.handle().clone();
+        let url = req.url.clone();
+        let (probe, document_complete, blocked, oopifs, stats) =
+            trace.step(WorkflowStep::LiveBrowse, || {
+                let mut cdp = CdpPipeClient::launch(handle, cfg)?;
+                let sid = cdp.attach_initial_page()?;
+                cdp.safe_navigate(&sid, &url)?;
+                let complete = cdp.wait_document_complete(&sid, 150);
+                cdp.pump_events(&sid, 5);
+                let probe = cdp.probe_live_tab_state(&sid, true, false);
+                let blocked = cdp.cdp_blocked_requests();
+                let oopifs = cdp.attached_oopif_count();
+                let stats = ProxyStatsSnapshot::from_stats(cdp.proxy_stats());
+                cdp.close();
+                Ok((probe, complete, blocked, oopifs, stats))
+            })?;
+        let protection_reason = probe.protection_reason();
+        Ok(LiveBrowseReport {
+            session_id: session.session_id().to_string(),
+            session_kind: session.handle().kind(),
+            url_sanitized,
+            private_pipe_cdp: true,
+            tcp_debugging_port: self
+                .governor
+                .config()
+                .invariants
+                .remote_debugging_tcp_port_enabled,
+            navigated: true,
+            document_complete,
+            cdp_blocked_requests: blocked,
+            attached_oopif_count: oopifs,
+            eviction_safe: !probe.is_protected()
+                && !self
+                    .governor
+                    .config()
+                    .invariants
+                    .remote_debugging_tcp_port_enabled,
+            protection_reason,
+            probe,
+            proxy_stats: stats,
+            steps: trace.steps,
+        })
+    }
+}

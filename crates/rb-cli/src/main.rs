@@ -202,6 +202,156 @@ fn parse_crx3_cli_policy(args: &[String]) -> Result<Crx3VerifyPolicy, String> {
     Ok(policy)
 }
 
+/// Stage L2 `agent-workflow`: authenticated Ephemeral workflow over the daemon IPC
+/// (session.create -> workflow.inspect_page [parse.semantic + reader.sanitize] -> governor.evaluate
+/// -> session.close). The bearer token is read from a verified private file (never argv) and the
+/// Ephemeral session is always closed, even when an earlier stage fails.
+#[cfg(any(unix, windows))]
+fn run_agent_workflow(args: &[String]) -> i32 {
+    const USAGE: &str = "Usage: rb-cli agent-workflow <socket_or_pipe> <token_file> <file.html> <url> [--action <Action>] [--kind <Ephemeral|Agent|Human>]";
+    const MAX_HTML_BYTES: u64 = 768 * 1024; // keeps the IPC request frame under 1 MiB
+    let (Some(endpoint), Some(tok_file), Some(html_file), Some(url)) =
+        (args.get(2), args.get(3), args.get(4), args.get(5))
+    else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let mut action = "ReadSemanticPage".to_string();
+    let mut kind = "Ephemeral".to_string();
+    let mut i = 6;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("--action", Some(v)) => action = v.clone(),
+            ("--kind", Some(v)) => kind = v.clone(),
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let html_bytes = match read_bounded_regular_file(html_file, MAX_HTML_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read HTML input: {e}");
+            return 2;
+        }
+    };
+    let Ok(html) = String::from_utf8(html_bytes) else {
+        eprintln!("HTML input is not valid UTF-8");
+        return 2;
+    };
+    let token = match read_verified_private_token(tok_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("failed to read verified token file: {e}");
+            return 2;
+        }
+    };
+    #[cfg(unix)]
+    let client_res = DaemonClient::connect(&PathBuf::from(endpoint), token.as_str());
+    #[cfg(windows)]
+    let client_res = DaemonClient::connect_named_pipe(endpoint, token.as_str());
+    drop(token);
+    let mut client = match client_res {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("connect failed: {e}");
+            return 1;
+        }
+    };
+
+    let fail = |stage: &str, error: String| {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": false, "stage": stage, "error": error })
+        );
+    };
+
+    // 1. Ephemeral session (daemon refuses Human).
+    let created = match client.call(
+        Capability::SessionManage,
+        "session.create",
+        serde_json::json!({ "kind": kind }),
+    ) {
+        Ok(r) if r.ok => r.result.unwrap_or_default(),
+        Ok(r) => {
+            fail("session.create", r.error.unwrap_or_default());
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("IPC error: {e}");
+            return 1;
+        }
+    };
+    let Some(session_id) = created
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        fail("session.create", "daemon returned no session_id".into());
+        return 1;
+    };
+
+    // 2. Dual sandboxed extraction + 3. governor evaluate, 4. always close.
+    let mut exit = 0;
+    let mut workflow = serde_json::Value::Null;
+    let mut governor = serde_json::Value::Null;
+    let mut stage_error: Option<(String, String)> = None;
+    match client.call(
+        Capability::ParseSemantic,
+        "workflow.inspect_page",
+        serde_json::json!({ "session_id": session_id, "url": url, "html": html, "action": action }),
+    ) {
+        Ok(r) if r.ok => workflow = r.result.unwrap_or_default(),
+        Ok(r) => stage_error = Some(("workflow.inspect_page".into(), r.error.unwrap_or_default())),
+        Err(e) => stage_error = Some(("workflow.inspect_page".into(), format!("IPC error: {e}"))),
+    }
+    if stage_error.is_none() {
+        match client.call(
+            Capability::GovernorRead,
+            "governor.evaluate",
+            serde_json::json!({ "pressure": "Normal", "tabs": [] }),
+        ) {
+            Ok(r) if r.ok => governor = r.result.unwrap_or_default(),
+            Ok(r) => stage_error = Some(("governor.evaluate".into(), r.error.unwrap_or_default())),
+            Err(e) => stage_error = Some(("governor.evaluate".into(), format!("IPC error: {e}"))),
+        }
+    }
+    let closed = match client.call(
+        Capability::SessionManage,
+        "session.close",
+        serde_json::json!({ "session_id": session_id }),
+    ) {
+        Ok(r) if r.ok => r.result.unwrap_or_default(),
+        _ => {
+            exit = 1;
+            serde_json::json!({ "closed": false, "ephemeral_destroyed": false })
+        }
+    };
+    if let Some((stage, err)) = stage_error {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false, "stage": stage, "error": err, "session_closed": closed
+            })
+        );
+        return 1;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": exit == 0,
+            "session": { "session_id": session_id, "kind": created.get("kind") },
+            "workflow": workflow,
+            "governor": governor,
+            "session_closed": closed,
+        }))
+        .unwrap()
+    );
+    exit
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -1204,6 +1354,10 @@ fn main() {
                 }
             }
         }
+        #[cfg(any(unix, windows))]
+        Some("agent-workflow") => {
+            std::process::exit(run_agent_workflow(&args));
+        }
         Some("mcp") => {
             let server = McpServer {
                 worker_bin: find_sibling_worker(),
@@ -1263,6 +1417,9 @@ fn main() {
             );
             eprintln!(
                 "  daemon-invariants <socket_or_pipe> <token_file> Query authenticated daemon invariants"
+            );
+            eprintln!(
+                "  agent-workflow <socket_or_pipe> <token_file> <html> <url> Authenticated Ephemeral session -> sandboxed parse+reader -> governor -> close"
             );
             eprintln!(
                 "  mcp                                       Serve MCP JSON-RPC 2.0 on stdio"

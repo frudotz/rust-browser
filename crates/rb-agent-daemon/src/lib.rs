@@ -39,9 +39,16 @@ use rb_core::profile::{ProfileHandle, ProfileKind, ProfileManager};
 use rb_core::win_ipc::{BoundPrivateNamedPipe, WindowsNamedPipeStream, bind_private_named_pipe};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_parser_worker::ParseRequest;
-use rb_parser_worker::sandbox::run_sandboxed_parse;
+use rb_parser_worker::reader::ReaderSanitizeRequest;
+use rb_parser_worker::sandbox::{
+    active_os_sandbox_name, run_sandboxed_parse, run_sandboxed_reader_sanitize,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub mod workflow;
+
+use workflow::{AgentWorkflowOrchestrator, InspectRequest, WorkflowAuditLog, WorkflowReason};
 
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -53,6 +60,9 @@ pub enum AuditMethod {
     GovernorEvaluate,
     GovernorApplyBackpressure,
     ParseSemantic,
+    ReaderSanitize,
+    WorkflowInspectPage,
+    WorkflowStatus,
     SessionCreate,
     SessionClose,
     Unknown,
@@ -98,6 +108,8 @@ pub struct DaemonState {
     pub admission_backpressure: AtomicBool,
     pub active_sessions: Mutex<BTreeMap<String, ProfileHandle>>,
     pub audit_log: Mutex<VecDeque<AuditEntry>>,
+    /// Enum-only bounded audit of every Stage L2 workflow step.
+    pub workflow_audit: WorkflowAuditLog,
     audit_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -128,6 +140,7 @@ impl DaemonState {
             admission_backpressure: AtomicBool::new(false),
             active_sessions: Mutex::new(BTreeMap::new()),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
+            workflow_audit: WorkflowAuditLog::new(),
             audit_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -147,6 +160,12 @@ impl DaemonState {
                 Some(Capability::GovernorEvict),
             ),
             "parse.semantic" => (AuditMethod::ParseSemantic, Some(Capability::ParseSemantic)),
+            "reader.sanitize" => (AuditMethod::ReaderSanitize, Some(Capability::ParseSemantic)),
+            "workflow.inspect_page" => (
+                AuditMethod::WorkflowInspectPage,
+                Some(Capability::ParseSemantic),
+            ),
+            "workflow.status" => (AuditMethod::WorkflowStatus, Some(Capability::GovernorRead)),
             "session.create" => (AuditMethod::SessionCreate, Some(Capability::SessionManage)),
             "session.close" => (AuditMethod::SessionClose, Some(Capability::SessionManage)),
             _ => (AuditMethod::Unknown, None),
@@ -298,6 +317,49 @@ impl DaemonState {
                         .map_err(|e| (AuditReason::ExecutionError, e.to_string()))?;
                     Ok(serde_json::to_value(doc).unwrap())
                 }
+                AuditMethod::ReaderSanitize => {
+                    // B4 fail-closed: NEVER fall back to unsandboxed in-process sanitization!
+                    let Some(ref bin) = self.worker_bin else {
+                        return Err((
+                            AuditReason::SandboxUnavailable,
+                            "sandboxed reader worker unavailable (fail-closed)".into(),
+                        ));
+                    };
+                    let url_s = env
+                        .params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (AuditReason::InvalidRequest, "missing `url`".into()))?;
+                    let html = env
+                        .params
+                        .get("html")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (AuditReason::InvalidRequest, "missing `html`".into()))?;
+                    self.net_policy
+                        .validate_url_syntax(url_s)
+                        .map_err(|e| (AuditReason::PolicyRejected, e.to_string()))?;
+                    let req = ReaderSanitizeRequest {
+                        url: self.net_policy.sanitize_url_for_log(url_s),
+                        html: html.to_string(),
+                    };
+                    let doc = run_sandboxed_reader_sanitize(bin, &req)
+                        .map_err(|e| (AuditReason::ExecutionError, e.to_string()))?;
+                    bounded_ipc_value(serde_json::to_value(doc).unwrap())
+                }
+                AuditMethod::WorkflowInspectPage => self.handle_workflow_inspect(env),
+                AuditMethod::WorkflowStatus => Ok(json!({
+                    "workflow": "agent.ephemeral.inspect_page",
+                    "steps": [
+                        "ProfileGate", "UrlPolicy", "ActionPolicy", "SandboxGate", "SessionCreate",
+                        "ProxyStart", "ProxySelfCheck", "ParseSemantic", "ReaderSanitize", "SessionClose"
+                    ],
+                    "worker_available": self.worker_bin.is_some(),
+                    "os_sandbox": active_os_sandbox_name(),
+                    "human_profile_allowed": false,
+                    "active_sessions": self.active_sessions.lock().len(),
+                    "workflow_runs": self.workflow_audit.total_runs(),
+                    "recent_steps": self.workflow_audit.recent(32),
+                })),
                 AuditMethod::SessionCreate => {
                     if self.admission_backpressure.load(Ordering::Relaxed) {
                         return Err((
@@ -397,6 +459,84 @@ impl DaemonState {
                 )
             }
         }
+    }
+}
+
+/// Reject any response that would exceed the IPC frame bound instead of tearing the connection down.
+fn bounded_ipc_value(v: Value) -> Result<Value, (AuditReason, String)> {
+    let len = serde_json::to_vec(&v)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if len > rb_core::ipc::MAX_FRAME_BYTES - 4096 {
+        return Err((
+            AuditReason::ExecutionError,
+            "response exceeds IPC frame bound".into(),
+        ));
+    }
+    Ok(v)
+}
+
+fn workflow_reason_to_audit(r: WorkflowReason) -> AuditReason {
+    match r {
+        WorkflowReason::Ok => AuditReason::Ok,
+        WorkflowReason::HumanProfileForbidden => AuditReason::HumanProfileForbidden,
+        WorkflowReason::PolicyRejected => AuditReason::PolicyRejected,
+        WorkflowReason::SandboxUnavailable => AuditReason::SandboxUnavailable,
+        WorkflowReason::InvalidRequest => AuditReason::InvalidRequest,
+        WorkflowReason::ExecutionError => AuditReason::ExecutionError,
+    }
+}
+
+impl DaemonState {
+    /// `workflow.inspect_page`: composite Ephemeral workflow (needs `ParseSemantic` + `SessionManage`).
+    fn handle_workflow_inspect(&self, env: &IpcEnvelope) -> Result<Value, (AuditReason, String)> {
+        if !self.auth.has_capability(Capability::SessionManage) {
+            return Err((
+                AuditReason::CapabilityMismatch,
+                "workflow.inspect_page also requires SessionManage".into(),
+            ));
+        }
+        let p = &env.params;
+        let get_str = |k: &str| p.get(k).and_then(Value::as_str);
+        let url =
+            get_str("url").ok_or_else(|| (AuditReason::InvalidRequest, "missing `url`".into()))?;
+        let html = get_str("html")
+            .ok_or_else(|| (AuditReason::InvalidRequest, "missing `html`".into()))?;
+        let kind = match get_str("kind") {
+            None | Some("Ephemeral") => ProfileKind::Ephemeral,
+            Some("Human") => ProfileKind::Human,
+            Some("Agent") => ProfileKind::Agent,
+            Some(_) => {
+                return Err((AuditReason::InvalidRequest, "unknown profile kind".into()));
+            }
+        };
+        let mut req = InspectRequest::new(url, html);
+        req.kind = kind;
+        req.previous_hash = get_str("previous_hash").map(str::to_string);
+        if let Some(a) = get_str("action") {
+            req.action = a.to_string();
+        }
+        if let Some(sid) = get_str("session_id") {
+            let handle = self
+                .active_sessions
+                .lock()
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| (AuditReason::InvalidRequest, "unknown `session_id`".into()))?;
+            req.adopt = Some((sid.to_string(), handle));
+        }
+        let orch = AgentWorkflowOrchestrator::new(
+            &self.profiles,
+            &self.net_policy,
+            &self.auth_policy,
+            &self.governor,
+            self.worker_bin.as_deref(),
+            &self.workflow_audit,
+        );
+        let report = orch
+            .inspect_page(&req)
+            .map_err(|e| (workflow_reason_to_audit(e.reason), e.message))?;
+        bounded_ipc_value(serde_json::to_value(report).unwrap())
     }
 }
 

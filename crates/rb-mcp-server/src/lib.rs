@@ -14,7 +14,9 @@ use rb_core::policy::{AgentAction, ExternalAuthPolicy, PolicyVerdict};
 use rb_governor::{GovernorConfig, MemoryPressure, ResourceGovernor, TrackedTab};
 use rb_parser_worker::ParseRequest;
 use rb_parser_worker::reader::ReaderSanitizeRequest;
-use rb_parser_worker::sandbox::{run_sandboxed_parse, run_sandboxed_reader_sanitize};
+use rb_parser_worker::sandbox::{
+    active_os_sandbox_name, run_sandboxed_parse, run_sandboxed_reader_sanitize,
+};
 use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -88,6 +90,11 @@ impl McpServer {
                 }
             },
             {
+                "name": "rb_agent_workflow_status",
+                "description": "Describe the Stage L2 Ephemeral agent workflow (session -> authenticated SSRF-blocking proxy -> sandboxed Tier 0 parse + B4 reader sanitize -> governor -> close) and whether its mandatory OS-sandboxed worker is available. Read-only; spawns nothing.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
                 "name": "rb_security_invariants",
                 "description": "Return active hard-coded security invariants (K2=OFF, E3=OFF, Alloy shim=OFF, network Blitz=OFF, TCP CDP=OFF).",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -153,6 +160,23 @@ impl McpServer {
             "rb_security_invariants" => (
                 false,
                 serde_json::to_value(SecurityInvariants::default()).unwrap(),
+            ),
+            "rb_agent_workflow_status" => (
+                false,
+                json!({
+                    "workflow": "agent.ephemeral.inspect_page",
+                    "profile_kind": "Ephemeral",
+                    "human_profile_allowed": false,
+                    "steps": [
+                        "ProfileGate", "UrlPolicy", "ActionPolicy", "SandboxGate", "SessionCreate",
+                        "ProxyStart", "ProxySelfCheck", "ParseSemantic", "ReaderSanitize", "SessionClose"
+                    ],
+                    "worker_available": self.worker_bin.is_some(),
+                    "os_sandbox": active_os_sandbox_name(),
+                    "in_process_fallback": false,
+                    "daemon_rpc": ["session.create", "workflow.inspect_page", "reader.sanitize", "parse.semantic", "governor.evaluate", "session.close", "workflow.status"],
+                    "invariants": SecurityInvariants::default(),
+                }),
             ),
             "rb_validate_url_syntax" => {
                 let Some(url_s) = args.get("url").and_then(Value::as_str) else {
@@ -353,5 +377,18 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(no_reader_worker["result"]["isError"], true);
+
+        let status = srv
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"rb_agent_workflow_status","arguments":{}}
+            }))
+            .unwrap();
+        assert_eq!(status["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["worker_available"], false);
+        assert_eq!(body["human_profile_allowed"], false);
+        assert_eq!(body["in_process_fallback"], false);
     }
 }

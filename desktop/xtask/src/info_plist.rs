@@ -345,8 +345,8 @@ mod tests {
             .iter()
             .map(|name| helper_identifier(name).unwrap())
             .collect();
-        assert_eq!(identifiers[0], "com.browsewithorbit.app.helper");
-        assert_eq!(identifiers[1], "com.browsewithorbit.app.helper.gpu");
+        assert_eq!(identifiers[0], "org.rustbrowser.shell.helper");
+        assert_eq!(identifiers[1], "org.rustbrowser.shell.helper.gpu");
         identifiers.sort();
         identifiers.dedup();
         assert_eq!(identifiers.len(), names.len());
@@ -364,7 +364,7 @@ mod tests {
 
         assert_eq!(
             read(&helper.join("Contents/Info.plist"))["CFBundleIdentifier"].as_string(),
-            Some("com.browsewithorbit.app.helper.gpu")
+            Some("org.rustbrowser.shell.helper.gpu")
         );
     }
 }

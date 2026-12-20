@@ -241,7 +241,7 @@ fn root() -> Option<PathBuf> {
 
 /// What the pages' `{{…}}` placeholders stand for: the browser's name, so it
 /// is spelled out only in `brand.rs`, and what the About page shows.
-fn placeholders() -> [(&'static str, String); 9] {
+fn placeholders() -> [(&'static str, String); 10] {
     let (cef, chromium) = gpui_cef::engine_version().unwrap_or(("unknown", "unknown"));
     [
         ("{{name}}", crate::brand::NAME.into()),
@@ -257,6 +257,7 @@ fn placeholders() -> [(&'static str, String); 9] {
         ),
         ("{{website_url}}", crate::brand::WEBSITE_URL.into()),
         ("{{scheme}}", crate::brand::SCHEME.into()),
+        ("{{credit}}", crate::brand::CREDIT.into()),
     ]
 }
 

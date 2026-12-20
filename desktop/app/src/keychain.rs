@@ -23,8 +23,9 @@ use std::path::Path;
 
 /// Orbit's own item. Changing either name signs everyone out: the key stays
 /// behind under the old one.
-const SERVICE: &str = "Orbit Browser Safe Storage";
-const ACCOUNT: &str = "Orbit Browser";
+/// Named after `brand::PROFILE_NAME`, which stays through the rebrand.
+const SERVICE: &str = concat!(crate::brand::profile_name!(), " Safe Storage");
+const ACCOUNT: &str = crate::brand::PROFILE_NAME;
 
 /// The item Chromium uses when it is not told, and Orbit did up to 0.1.0.
 const OLD_SERVICE: &str = "Chromium Safe Storage";

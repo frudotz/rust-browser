@@ -702,6 +702,6 @@ mod tests {
 
     #[test]
     fn the_profile_folder_is_where_orbit_agent_looks() {
-        assert_eq!(protocol::PROFILE_FOLDER, crate::brand::NAME);
+        assert_eq!(protocol::PROFILE_FOLDER, crate::brand::PROFILE_NAME);
     }
 }

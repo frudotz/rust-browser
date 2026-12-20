@@ -1,4 +1,8 @@
-# Orbit Browser
+# Rust Browser (desktop shell, based on Orbit)
+
+> Temporary brand: the name lives in `app/src/brand.rs`. This shell is based on
+> Orbit (GPL-3.0), see `UPSTREAM.md`. The profile folder keeps the name
+> `Orbit Browser` so existing profiles keep working.
 
 A macOS browser, free to [download](https://browsewithorbit.com), with a Rust + [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 shell over Chromium, embedded through CEF 158. Each page is Chromium's own native
@@ -248,7 +252,7 @@ The last checks kill the app, quit it and start it again, to see tabs come back.
 
 ```sh
 python3 scripts/smoke_test.py                       # the dev bundle
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
+python3 scripts/smoke_test.py --bundle "target/release-bundle/Rust Browser.app"
 python3 scripts/smoke_test.py --list
 python3 scripts/smoke_test.py --skip mailto         # mailto opens your Mail
 ```
@@ -267,7 +271,7 @@ Chromium can treat a covered window as hidden, so on a Mac in use keep it in vie
 ## Releasing
 
 ```sh
-just release            # target/release-bundle/Orbit Browser.app, ad-hoc signed
+just release            # target/release-bundle/Rust Browser.app, ad-hoc signed
 just install            # copies it to /Applications
 ```
 

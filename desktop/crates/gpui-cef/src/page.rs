@@ -391,8 +391,8 @@ mod tests {
     #[test]
     fn a_quarantine_value_reads_like_a_browser_s() {
         assert_eq!(
-            quarantine_value(0x6740_0000, "Orbit Browser"),
-            "0081;67400000;Orbit Browser;"
+            quarantine_value(0x6740_0000, "Rust Browser"),
+            "0081;67400000;Rust Browser;"
         );
         assert_eq!(quarantine_value(1, "a;b"), "0081;00000001;ab;");
     }

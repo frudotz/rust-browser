@@ -321,7 +321,7 @@ mod tests {
         );
         assert_eq!(
             Profile::Release.app_path(target),
-            Path::new("/t/release-bundle/Orbit Browser.app")
+            Path::new("/t/release-bundle/Rust Browser.app")
         );
         assert_eq!(Profile::Dev.binaries(target), Path::new("/t/debug"));
         assert_eq!(Profile::Release.binaries(target), Path::new("/t/release"));

@@ -885,8 +885,8 @@ mod tests {
     #[test]
     fn a_window_goes_by_its_page() {
         assert_eq!(window_title(Some("News"), false), "News");
-        assert_eq!(window_title(Some("  "), false), "Orbit Browser");
-        assert_eq!(window_title(None, true), "Orbit Browser (Private)");
+        assert_eq!(window_title(Some("  "), false), crate::brand::NAME);
+        assert_eq!(window_title(None, true), concat!(crate::brand::name!(), " (Private)"));
         assert!(
             window_title(Some(&"x".repeat(500)), false).chars().count() <= MAX_WINDOW_TITLE + 1
         );

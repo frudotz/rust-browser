@@ -5,6 +5,17 @@
 //!
 //! The name is a macro as well as a constant so that `concat!` can build
 //! `&'static str` text from it.
+//!
+//! TEMPORARY BRAND: "Rust Browser" is a placeholder for the final name. To
+//! swap it, edit [`name!`]/[`short_name!`] here and the mirrored constants in
+//! `xtask/src/main.rs` (`APP_NAME`, `IDENTIFIER`) and `app/Cargo.toml`
+//! (`display-name`, `identifier`); tests in xtask and here check they agree.
+//! `scripts/package_windows.py` and the Windows workflows read the name from
+//! this file, so artifact names follow.
+//!
+//! The data folders deliberately do NOT follow the display name: see
+//! [`profile_name!`]. Credit to Orbit is kept in [`CREDIT`] and in
+//! `UPSTREAM.md`/`LICENSE`; do not remove it.
 
 use std::path::{Path, PathBuf};
 
@@ -13,14 +24,25 @@ use crate::logging::early;
 /// The full name: the app, its menu, its folders.
 macro_rules! name {
     () => {
-        "Orbit Browser"
+        "Rust Browser"
     };
 }
 
-/// The name in a sentence: "Orbit crashed last time."
+/// The name in a sentence: "Rust Browser crashed last time."
 macro_rules! short_name {
     () => {
-        "Orbit"
+        "Rust Browser"
+    };
+}
+
+/// The name the profile folder, the agent socket and the Keychain item were
+/// made under, kept as it is through the temporary rebrand so an existing
+/// profile (cookies, saved passwords, tabs) is found and still readable.
+/// Chromium's key is stored under this name in the Keychain; changing it
+/// signs everyone out. Decide with the final name.
+macro_rules! profile_name {
+    () => {
+        "Orbit Browser"
     };
 }
 
@@ -31,10 +53,15 @@ macro_rules! old_name {
     };
 }
 
-pub(crate) use {name, old_name, short_name};
+pub(crate) use {name, old_name, profile_name, short_name};
 
 pub const NAME: &str = name!();
 pub const SHORT_NAME: &str = short_name!();
+/// The folder name under Application Support / `%LOCALAPPDATA%`: see
+/// [`profile_name!`]. Logs follow [`NAME`] and move once from here.
+pub const PROFILE_NAME: &str = profile_name!();
+/// The upstream credit, shown on the About page. Must stay.
+pub const CREDIT: &str = "Based on Orbit (GPL-3.0)";
 
 /// The scheme of the browser's own pages: `orbit://settings`.
 pub const SCHEME: &str = "orbit";
@@ -60,12 +87,18 @@ fn library(home: &Path) -> PathBuf {
 /// The profile folder under `home`: Chromium's user data and the browser's
 /// own files.
 fn profile_dir_in(home: &Path) -> PathBuf {
-    library(home).join("Application Support").join(NAME)
+    library(home).join("Application Support").join(PROFILE_NAME)
 }
 
 /// Where crash logs go under `home`.
 fn logs_dir_in(home: &Path) -> PathBuf {
     library(home).join("Logs").join(NAME)
+}
+
+/// Where the logs were before the rebrand, under `home`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn legacy_logs_dir_in(home: &Path) -> PathBuf {
+    library(home).join("Logs").join(PROFILE_NAME)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -80,7 +113,7 @@ pub fn profile_dir() -> Option<PathBuf> {
     {
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|base| PathBuf::from(base).join(NAME).join("profile"))
+            .map(|base| PathBuf::from(base).join(PROFILE_NAME).join("profile"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -92,14 +125,35 @@ pub fn profile_dir() -> Option<PathBuf> {
 pub fn logs_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|base| PathBuf::from(base).join(NAME).join("logs"))
+        let base = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("USERPROFILE"))?,
+        );
+        let (new, old) = (
+            base.join(NAME).join("logs"),
+            base.join(PROFILE_NAME).join("logs"),
+        );
+        migrate_logs(&old, &new);
+        Some(new)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        home().map(|home| logs_dir_in(&home))
+        let home = home()?;
+        migrate_logs(&legacy_logs_dir_in(&home), &logs_dir_in(&home));
+        Some(logs_dir_in(&home))
     }
+}
+
+/// Moves the logs folder of the name before the rebrand to the new one, once
+/// (only while the new one does not exist). Failure is not worth reporting:
+/// the new folder is simply made empty.
+fn migrate_logs(old: &Path, new: &Path) {
+    if old == new {
+        return;
+    }
+    if let Some(parent) = new.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    move_once(old, new).ok();
 }
 
 /// Moves the folders an earlier name left behind to this name, once: only
@@ -285,7 +339,6 @@ fn old_and_new_folders(home: &Path) -> [(PathBuf, PathBuf); 3] {
 
 /// Renames `old` to `new` if `old` is a folder and nothing is at `new`. Says
 /// whether it moved anything.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn move_once(old: &Path, new: &Path) -> std::io::Result<bool> {
     // `symlink_metadata`: a dangling link at `new` still counts as something.
     if !old.is_dir() || new.symlink_metadata().is_ok() {
@@ -325,6 +378,26 @@ mod tests {
     }
 
     #[test]
+    fn the_credit_to_orbit_stays() {
+        assert_eq!(CREDIT, "Based on Orbit (GPL-3.0)");
+        assert_eq!(LICENSE, "GPL-3.0");
+    }
+
+    #[test]
+    fn legacy_logs_move_to_the_new_name_once() {
+        let home = scratch("logs");
+        let (old, new) = (legacy_logs_dir_in(&home), logs_dir_in(&home));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("a.log"), "x").unwrap();
+        migrate_logs(&old, &new);
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(new.join("a.log")).unwrap(), "x");
+        migrate_logs(&old, &new);
+        assert!(new.join("a.log").exists());
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
     fn the_folders_are_named_after_the_browser() {
         let home = Path::new("/Users/me");
         assert_eq!(
@@ -333,7 +406,7 @@ mod tests {
         );
         assert_eq!(
             logs_dir_in(home),
-            Path::new("/Users/me/Library/Logs/Orbit Browser")
+            Path::new("/Users/me/Library/Logs/Rust Browser")
         );
     }
 

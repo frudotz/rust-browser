@@ -12,3 +12,10 @@ starting point for the desktop UI. Everything here is GPL-3.0-only (see `LICENSE
   `a57ba17` (Chromium 158 media prompt crash).
 - Build: see `README.md` (`scripts/vendor-gpui.sh` recreates `vendor/zed`, not tracked).
 - Product name/branding is a placeholder and will be renamed before release.
+  Temporary brand **Rust Browser** is centralized in `app/src/brand.rs`
+  (plus mirrors in `xtask/src/main.rs` and `app/Cargo.toml`). The profile folder
+  (`Application Support/Orbit Browser`, `%LOCALAPPDATA%\Orbit Browser\profile`),
+  the agent socket path and the Keychain item `Orbit Browser Safe Storage` keep
+  the old name on purpose so existing profiles stay readable; logs moved to the
+  new name (one-time migration). Orbit attribution (`LICENSE`, this file, the
+  About page credit "Based on Orbit (GPL-3.0)") must stay.

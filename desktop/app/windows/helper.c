@@ -2,7 +2,7 @@
  *
  * Chromium launches renderer and utility subprocesses with Win32k lockdown
  * (PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON)
- * and AppContainer/Low integrity. Loading the full Orbit Browser.dll (which
+ * and AppContainer/Low integrity. Loading the full the main browser DLL (which
  * statically links GPUI, DirectX, User32, and GDI32) inside a Win32k-locked
  * subprocess fails in DllMain (STATUS_DLL_INIT_FAILED) before RunWinMain runs.
  *

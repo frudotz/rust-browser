@@ -36,8 +36,9 @@ pub const HELPER: &str = "orbit-browser_helper";
 /// `orbit`, which agents run to reach the browser (`crates/orbit-agent`). It
 /// sits beside the main executable, in `Contents/MacOS`.
 pub const AGENT_CLI: &str = "orbit";
-pub const APP_NAME: &str = "Orbit Browser";
-pub const IDENTIFIER: &str = "com.browsewithorbit.app";
+pub const APP_NAME: &str = "Rust Browser";
+/// Distinct from the old shell's `org.rustbrowser.desktop`.
+pub const IDENTIFIER: &str = "org.rustbrowser.shell";
 /// The workspace version, which the app shares.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

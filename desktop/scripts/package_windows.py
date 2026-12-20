@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the Windows x64 Orbit Browser cdylib with CEF's sandbox bootstrapper in a portable zip."""
+"""Stage the Windows x64 desktop shell cdylib with CEF's sandbox bootstrapper in a portable zip."""
 import argparse
 import hashlib
 import json

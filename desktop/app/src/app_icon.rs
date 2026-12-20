@@ -204,7 +204,7 @@ mod native {
     /// Finder keeps a custom icon in a file of this name inside the folder.
     const ICON_FILE: &str = "Icon\r";
     /// On that file: the id of the icon in it, when this app put it there.
-    const MARK: &CStr = c"com.browsewithorbit.app-icon";
+    const MARK: &CStr = c"org.rustbrowser.shell-icon";
 
     fn icon_file(bundle: &Path) -> Option<CString> {
         CString::new(bundle.join(ICON_FILE).as_os_str().as_bytes()).ok()

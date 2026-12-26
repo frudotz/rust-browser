@@ -40,6 +40,33 @@ pub const EXPERIMENTAL: &[&str] = &["agents"];
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
 
+/// How eagerly idle tabs are put to sleep to save memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MemorySaver {
+    /// Only the idle-time limit; none of the resource governor's protections
+    /// or pressure rules.
+    Off,
+    #[default]
+    Moderate,
+    Aggressive,
+}
+
+impl MemorySaver {
+    pub const ALL: [MemorySaver; 3] = [Self::Off, Self::Moderate, Self::Aggressive];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Moderate => "moderate",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// A built-in engine's id, or `custom`.
@@ -61,6 +88,8 @@ pub struct Settings {
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
     pub tab_sleep_minutes: Option<u64>,
+    /// Memory saver: how the resource governor treats idle tabs.
+    pub memory_saver: MemorySaver,
     /// Whether a video being watched floats when its tab is left.
     pub float_videos: bool,
     /// Whether agents outside Orbit may use it: Orbit then listens on its
@@ -98,6 +127,7 @@ impl Default for Settings {
             do_not_track: false,
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
+            memory_saver: MemorySaver::default(),
             float_videos: true,
             agents: false,
             link_routes: Vec::new(),
@@ -214,6 +244,9 @@ impl Settings {
                 settings.tab_sleep_minutes = minutes;
             }
         }
+        if let Some(level) = value["memory_saver"].as_str().and_then(MemorySaver::parse) {
+            settings.memory_saver = level;
+        }
         settings.float_videos = boolean("float_videos", settings.float_videos);
         settings.agents = boolean("agents", settings.agents);
         if let Some(routes) = routes_from(&value["link_routes"]) {
@@ -259,6 +292,7 @@ impl Settings {
             "do_not_track": self.do_not_track,
             "today_archive_hours": self.today_archive_hours,
             "tab_sleep_minutes": self.tab_sleep_minutes,
+            "memory_saver": self.memory_saver.as_str(),
             "float_videos": self.float_videos,
             "agents": self.agents,
             "link_routes": routes_json(&self.link_routes),
@@ -321,6 +355,12 @@ impl Settings {
                 next.tab_sleep_minutes =
                     choice_from(value, TAB_SLEEP_CHOICES).ok_or_else(invalid)?;
             }
+            "memory_saver" => {
+                next.memory_saver = value
+                    .as_str()
+                    .and_then(MemorySaver::parse)
+                    .ok_or_else(invalid)?;
+            }
             "float_videos" => next.float_videos = flag()?,
             "agents" => next.agents = flag()?,
             "usage_counts" => next.usage_counts = Some(flag()?),
@@ -378,6 +418,7 @@ pub fn choices() -> Value {
         "themes": crate::theme::choices(),
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
+        "memory_saver": MemorySaver::ALL.map(MemorySaver::as_str),
     })
 }
 
@@ -484,6 +525,7 @@ mod tests {
             do_not_track: true,
             today_archive_hours: None,
             tab_sleep_minutes: Some(60),
+            memory_saver: MemorySaver::Aggressive,
             float_videos: false,
             agents: true,
             link_routes: vec![LinkRoute {
@@ -584,6 +626,19 @@ mod tests {
         assert_eq!(settings.downloads_dir, None);
         assert_eq!(settings.link_routes, defaults.link_routes);
         assert_eq!(settings.app_icon, defaults.app_icon);
+    }
+
+    #[test]
+    fn the_memory_saver_defaults_to_moderate_and_takes_only_known_levels() {
+        assert_eq!(Settings::default().memory_saver, MemorySaver::Moderate);
+        let bad = Settings::from_json(&json!({ "memory_saver": "turbo" }));
+        assert_eq!(bad.memory_saver, MemorySaver::Moderate);
+        let set = Settings::default()
+            .with_change("memory_saver", &json!("aggressive"))
+            .unwrap();
+        assert_eq!(set.memory_saver, MemorySaver::Aggressive);
+        assert_eq!(set.to_json()["memory_saver"], "aggressive");
+        assert!(Settings::default().with_change("memory_saver", &json!(3)).is_err());
     }
 
     #[test]

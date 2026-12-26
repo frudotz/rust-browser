@@ -27,6 +27,10 @@ display-name = "Rust Browser"
 gpui-cef = { path = "../crates/gpui-cef" }
 # The agent socket's protocol and checks, shared with `orbit mcp`.
 orbit-agent = { path = "../crates/orbit-agent" }
+# The permissive core's tab and resource governors (desktop may depend on
+# core, never the reverse): the memory saver's protections and memory probe.
+rb-tab-governor = { path = "../../crates/rb-tab-governor" }
+rb-governor = { path = "../../crates/rb-governor" }
 gpui.workspace = true
 # runtime_shaders: hand the shader source to Metal at runtime instead of
 # compiling it with `xcrun metal` at build time, which removes the need for a

@@ -27,7 +27,7 @@ use cef::{
     ImplCookieManager, ImplFrame, MainArgs, RuntimeStyle, Settings, WindowInfo, ZoomCommand,
 };
 use gpui::{
-    div, prelude::FluentBuilder as _, px, relative, AnyElement, App, Bounds, Context, Element,
+    div, px, relative, AnyElement, App, Bounds, Context, Element,
     ElementId, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, ImageSource,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,

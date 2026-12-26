@@ -510,7 +510,12 @@ fn change_setting(request: &Value, cx: &mut App) {
             if changed.app_icon != settings::current().app_icon {
                 crate::app_icon::apply(&changed.app_icon);
             }
+            let theme = changed.theme();
             settings::set(changed);
+            if key == "theme" && crate::theme::set_current(theme) {
+                // Every window paints again in the new colors, no restart.
+                cx.refresh_windows();
+            }
             apply_privacy(cx);
             if key == "usage_counts" {
                 crate::telemetry::send_due(cx);

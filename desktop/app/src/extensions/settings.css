@@ -36,6 +36,11 @@ body { display: flex; flex-direction: column; }
 .icons button[aria-checked="true"] { background: var(--hover); border-color: var(--accent); color: var(--text); }
 .icons img { width: 64px; height: 64px; image-rendering: pixelated; }
 .icons + .note { margin-top: 10px; }
+/* The themes to pick from: four swatches of its colors over its name. */
+.themes { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+.themes button { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.swatch { display: flex; width: 96px; height: 36px; border-radius: 8px; overflow: hidden; border: 1px solid var(--stroke); }
+.swatch i { flex: 1; }
 
 /* A command or a piece of a config file to copy: as written, scrolling
    sideways before it wraps. */

@@ -32,13 +32,6 @@ const TITLE_HEIGHT: f32 = 0.;
 const SIZE: (f32, f32) = (760., 660.);
 const MIN_SIZE: (f32, f32) = (560., 420.);
 
-/// What the page is laid on, light and dark: `--page` in `page.css`, so the
-/// title strip and the page read as one surface. Plain, whatever the color
-/// of the space: on a color the small grey text of a setting's note is hard
-/// to read.
-const PAGE_LIGHT: u32 = 0xf6f6f6;
-const PAGE_DARK: u32 = 0x1c1c1e;
-
 /// The settings window, while there is one.
 #[derive(Default)]
 struct Open(Option<WindowHandle<SettingsWindow>>);
@@ -170,7 +163,7 @@ fn open_in_browser(url: String, cx: &mut App) {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let surface = if is_dark() { PAGE_DARK } else { PAGE_LIGHT };
+        let surface = colors().bg >> 8;
         #[cfg(target_os = "windows")]
         let title = div()
             .flex()

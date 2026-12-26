@@ -73,6 +73,8 @@ pub struct Settings {
     pub onboarded: bool,
     /// Which of [`crate::app_icon::ICONS`] the Dock shows.
     pub app_icon: String,
+    /// Which of [`crate::theme::Theme`] the UI wears, by id.
+    pub theme: String,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -101,6 +103,7 @@ impl Default for Settings {
             link_routes: Vec::new(),
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
+            theme: crate::theme::Theme::default().id().into(),
             usage_counts: None,
         }
     }
@@ -220,8 +223,16 @@ impl Settings {
         if let Some(icon) = value["app_icon"].as_str().and_then(crate::app_icon::find) {
             settings.app_icon = icon.id.to_string();
         }
+        if let Some(theme) = value["theme"].as_str().and_then(crate::theme::Theme::find) {
+            settings.theme = theme.id().to_string();
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
+    }
+
+    /// The theme chosen, System if the file named one that is gone.
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::Theme::find(&self.theme).unwrap_or_default()
     }
 
     pub fn to_json(&self) -> Value {
@@ -253,6 +264,7 @@ impl Settings {
             "link_routes": routes_json(&self.link_routes),
             "onboarded": self.onboarded,
             "app_icon": self.app_icon,
+            "theme": self.theme,
             "usage_counts": self.usage_counts,
         })
     }
@@ -316,6 +328,10 @@ impl Settings {
                 let icon = value.as_str().and_then(crate::app_icon::find);
                 next.app_icon = icon.ok_or_else(invalid)?.id.to_string();
             }
+            "theme" => {
+                let theme = value.as_str().and_then(crate::theme::Theme::find);
+                next.theme = theme.ok_or_else(invalid)?.id().to_string();
+            }
             "link_routes" => {
                 next.link_routes = routes_from(value)
                     .ok_or("A site is an address like github.com or github.com/acme")?;
@@ -359,6 +375,7 @@ pub fn choices() -> Value {
     json!({
         "engines": engines,
         "app_icons": icons,
+        "themes": crate::theme::choices(),
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
     })
@@ -475,11 +492,24 @@ mod tests {
             }],
             onboarded: true,
             app_icon: "cyber".into(),
+            theme: "neon".into(),
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
         assert_eq!(read_from(&path), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_theme_is_chosen_stored_and_defaults_to_system() {
+        assert_eq!(Settings::default().theme(), crate::theme::Theme::System);
+        let neon = Settings::default().with_change("theme", &json!("neon")).unwrap();
+        assert_eq!(neon.theme(), crate::theme::Theme::Neon);
+        assert_eq!(Settings::from_json(&neon.to_json()), neon);
+        // A theme from the future falls back to the default.
+        let unknown = Settings::from_json(&json!({ "theme": "sepia" }));
+        assert_eq!(unknown.theme(), crate::theme::Theme::System);
+        assert_eq!(choices()["themes"].as_array().unwrap().len(), 5);
     }
 
     #[test]
@@ -613,6 +643,8 @@ mod tests {
         assert!(refused("agents", json!("on")));
         assert!(refused("app_icon", json!("rainbow")));
         assert!(refused("app_icon", json!(3)));
+        assert!(refused("theme", json!("sepia")));
+        assert!(refused("theme", json!(1)));
         assert!(refused("search_engine", json!("altavista")));
         assert!(refused("search_engine", json!("custom")));
         assert!(refused("today_archive_hours", json!(13)));

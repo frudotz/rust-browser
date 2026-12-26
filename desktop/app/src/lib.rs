@@ -45,6 +45,7 @@ mod sync;
 mod system;
 mod telemetry;
 mod text_input;
+mod theme;
 mod updates;
 mod url;
 mod window_chrome;
@@ -497,6 +498,7 @@ fn finish_launch(
     cx.set_menus(actions::menus(&[]));
     cx.set_dock_menu(actions::dock_menu());
     app_icon::apply(&settings::current().app_icon);
+    theme::set_current(settings::current().theme());
     pip_window::watch();
     // Not while a first run has the browser to itself.
     // With none open, the window that was closed last comes back.

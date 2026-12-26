@@ -1,7 +1,9 @@
 //! The glass look: palette, surfaces, and icons.
 //!
-//! There are two palettes, light and dark, and the window follows the
-//! system's appearance between them. Each is built mostly from white or black
+//! A palette is the set of semantic color tokens the UI draws with. The
+//! built-in themes (see [`crate::theme`]) each have one: Dark and Light here,
+//! the rest there. By default the window follows the system's appearance
+//! between Dark and Light. Each is built mostly from white or black
 //! at some opacity, so the blurred desktop and the space's color behind the
 //! window tint the whole UI.
 
@@ -12,8 +14,20 @@ use gpui::{
     WindowAppearance,
 };
 
-/// Every color the UI draws with, as RGBA.
+/// Every color the UI draws with, as RGBA. These are the theme's semantic
+/// tokens: `bg` is the solid ground of pages and the settings window;
+/// `glass` the surface, `glass_hover` its hover, `glass_active` the active tab
+/// and sidebar row; `stroke` the border; `text`, `text_dim` and `text_faint`
+/// the text and its muted forms; `menu` a menu's ground; `accent`, `on_accent`
+/// and `danger` as named.
 pub struct Palette {
+    /// The theme's name, as the picker shows it.
+    pub name: &'static str,
+    /// Whether the palette is a dark one: what lightness the space tints,
+    /// shadows and web pages take their cue from.
+    pub dark: bool,
+    /// The solid ground that text has to read on: the page behind the glass.
+    pub bg: u32,
     /// The opacity of the window's tint at its top and bottom: dense enough
     /// that text stays readable over any desktop, with just enough
     /// translucency that the blur still shows color from behind.
@@ -48,6 +62,9 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
+    name: "Dark",
+    dark: true,
+    bg: 0x1c1c1eff,
     tint_top_alpha: 0xd9,
     tint_bottom_alpha: 0xeb,
     glass: 0xffffff0f,
@@ -72,6 +89,9 @@ pub const DARK: Palette = Palette {
 /// Arc's light look: the active tab is a bright white pill on the tinted
 /// glass, and text is near black.
 pub const LIGHT: Palette = Palette {
+    name: "Light",
+    dark: false,
+    bg: 0xf6f6f6ff,
     tint_top_alpha: 0xc2,
     tint_bottom_alpha: 0xd6,
     glass: 0xffffff73,
@@ -93,6 +113,7 @@ pub const LIGHT: Palette = Palette {
     danger: 0xd43c3cff,
 };
 
+/// Whether the system is in dark appearance. What the System theme follows.
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 
 /// Follows the system's appearance. Returns whether it changed.
@@ -125,17 +146,21 @@ pub fn onboarding_ground() -> u32 {
     }
 }
 
-pub fn is_dark() -> bool {
+/// Whether the system is in dark appearance, whatever theme is chosen.
+pub fn system_is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
-/// The palette for the system's current appearance.
+/// Whether the palette in use is a dark one: the system's appearance for the
+/// System theme, else the chosen theme's own.
+pub fn is_dark() -> bool {
+    colors().dark
+}
+
+/// The palette in use: the chosen theme's, or for System, Dark or Light as
+/// the system looks now.
 pub fn colors() -> &'static Palette {
-    if is_dark() {
-        &DARK
-    } else {
-        &LIGHT
-    }
+    crate::theme::current().palette(system_is_dark())
 }
 
 /// A space's colors, as Arc has them: one to three colors picked on a pad

@@ -46,7 +46,7 @@ impl BrowserWindow {
     ) {
         // A sidebar that is only out for the pointer stays out for as long
         // as a tab is in hand, wherever it is taken: see `peek_on_mouse_move`.
-        let sidebar_out = self.show_sidebar || self.peeking;
+        let sidebar_out = self.sidebar_visible();
         let over_sidebar =
             sidebar_out && !leaves_sidebar(at, self.visible_sidebar_width, window.viewport_size());
         self.note_drag_origin(dragged);
@@ -112,11 +112,14 @@ impl BrowserWindow {
             self.open_window_with_tab(tab, carried, bounds, display, cx);
             return;
         }
-        let sidebar = match self.show_sidebar {
+        let sidebar = match self.show_sidebar && !self.topbar_layout() {
             true => self.visible_sidebar_width,
             false => 0.,
         };
-        let page = size(here.size.width - px(sidebar), here.size.height);
+        let page = size(
+            here.size.width - px(sidebar),
+            here.size.height - px(self.topbar_height()),
+        );
         self.open_torn(tab, carried, Bounds::new(origin, page), display, window, cx);
     }
 
@@ -139,7 +142,7 @@ impl BrowserWindow {
                 opened.detach();
             });
         }
-        let width = match self.show_sidebar && !self.is_page_fullscreen() {
+        let width = match self.show_sidebar && !self.topbar_layout() && !self.is_page_fullscreen() {
             true => self.visible_sidebar_width,
             false => 0.,
         };

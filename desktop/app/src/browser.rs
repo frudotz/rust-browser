@@ -48,6 +48,7 @@ mod external;
 mod folders;
 mod fullscreen;
 mod idle;
+mod sleep_policy;
 mod import;
 mod links;
 mod little;
@@ -73,6 +74,7 @@ mod site_info;
 mod space_dialog;
 mod split;
 mod tabdrag;
+mod topbar;
 mod unread;
 
 pub(crate) use agent::{Go, Grant, GLIDE};
@@ -723,6 +725,13 @@ pub struct BrowserWindow {
     swipe_release: Option<SidebarSlide>,
 
     show_sidebar: bool,
+    /// The top bar layout's own state: how its tab strip is scrolled.
+    topbar: topbar::StripState,
+    /// The window's width as last drawn, for what hangs in the top bar.
+    topbar_width: f32,
+    /// Which layout the traffic lights were last put in place for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    lights_layout: crate::layout::Layout,
     /// The sidebar is hidden but floating over the page for now, because the
     /// pointer went to the window's left edge.
     peeking: bool,
@@ -868,6 +877,9 @@ impl BrowserWindow {
             swipe: None,
             swipe_release: None,
             show_sidebar: true,
+            topbar: topbar::StripState::default(),
+            topbar_width: 0.,
+            lights_layout: crate::layout::Layout::Sidebar,
             peeking: false,
             peek_task: None,
             sidebar_width: crate::prefs::sidebar_width()
@@ -1220,7 +1232,9 @@ impl BrowserWindow {
     // The sidebar
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.has_no_sidebar() {
+        // The top bar layout has no sidebar to toggle: its shortcut is kept
+        // for when the window is in the other layout again.
+        if self.has_no_sidebar() || self.topbar_layout() {
             return;
         }
         // Toggling while peeking keeps the sidebar out for good.
@@ -1240,7 +1254,7 @@ impl BrowserWindow {
 
     /// Whether the sidebar is out: kept open, or peeking.
     fn sidebar_visible(&self) -> bool {
-        self.show_sidebar || self.peeking
+        (self.show_sidebar || self.peeking) && !self.topbar_layout()
     }
 
     /// A window that has no sidebar at all, shown or to bring out: a first
@@ -1275,7 +1289,7 @@ impl BrowserWindow {
     /// a moment, so brushing past the edge does nothing and the sidebar does
     /// not flicker.
     fn peek_on_mouse_move(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_no_sidebar() {
+        if self.has_no_sidebar() || self.topbar_layout() {
             return;
         }
         if self.show_sidebar
@@ -1336,7 +1350,7 @@ impl BrowserWindow {
     /// How far the sidebar is out, from 0 (hidden) to 1 (shown), and whether
     /// it is still moving.
     fn sidebar_progress(&self) -> (f32, bool) {
-        if self.is_page_fullscreen() || self.has_no_sidebar() {
+        if self.is_page_fullscreen() || self.has_no_sidebar() || self.topbar_layout() {
             return (0., false);
         }
         // Peeking in or out, with the page staying put: no Cmd-S slide of
@@ -1361,7 +1375,7 @@ impl BrowserWindow {
     /// the window, and a peeking sidebar floats over it) to 1 (kept open
     /// beside it), and whether that is still changing.
     fn dock_progress(&self) -> (f32, bool) {
-        if self.is_page_fullscreen() || self.has_no_sidebar() {
+        if self.is_page_fullscreen() || self.has_no_sidebar() || self.topbar_layout() {
             return (0., false);
         }
         Self::slide_progress(
@@ -3883,9 +3897,15 @@ impl BrowserWindow {
         let split = self.links.splits.partner(id).is_some();
         let can_split = !favorite && !split && self.active.is_some_and(|active| active != id);
         let in_folder = tab.folder.is_some();
+        // Kept inside the sidebar, or the window in the top bar layout.
+        let right_edge = if self.topbar_layout() {
+            self.topbar_width
+        } else {
+            self.visible_sidebar_width
+        };
         let left = position
             .x
-            .min(px(self.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
+            .min(px(right_edge - TAB_MENU_WIDTH - 6.))
             .max(px(6.));
         let action = |run: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
@@ -4789,8 +4809,18 @@ impl BrowserWindow {
         // Kept open, the page moves aside for it; peeking, it floats over the
         // page like a sheet.
         let fullscreen = window.is_fullscreen();
+        // In the top bar layout the tab strip is the caption bar, so there
+        // is no other.
+        let topbar = self.topbar_layout();
+        // A sidebar left peeking would pop out again in the other layout.
+        if topbar && (self.peeking || self.peek_task.is_some()) {
+            self.peeking = false;
+            self.peek_task = None;
+        }
+        let chrome_top = self.topbar_height();
+        self.topbar_width = f32::from(window.viewport_size().width);
         #[cfg(target_os = "windows")]
-        let win_caption_height = if !fullscreen && !self.is_page_fullscreen() {
+        let win_caption_height = if !fullscreen && !self.is_page_fullscreen() && !topbar {
             crate::window_chrome::WINDOWS_TITLEBAR_HEIGHT
         } else {
             0.
@@ -4883,7 +4913,8 @@ impl BrowserWindow {
         // out with it, fading as it does, so the page never has to move down
         // to make room for them.
         // An agent's window has no sidebar, and keeps them in its strip.
-        let hide_traffic_lights = shown <= 0.001 && !self.is_agent();
+        // In the top bar layout they stay at the strip's left.
+        let hide_traffic_lights = shown <= 0.001 && !self.is_agent() && !topbar;
         if hide_traffic_lights != self.traffic_lights_hidden {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
@@ -4893,16 +4924,42 @@ impl BrowserWindow {
             if !hide_traffic_lights {
                 let (x, y) = TRAFFIC_LIGHTS_ORIGIN;
                 window.set_traffic_light_position(point(px(x), px(y)));
+                self.lights_layout = crate::layout::Layout::Sidebar;
             }
         }
-        let lights = (
-            f32::from(card.origin.x) - inset,
-            if floating {
-                (shown * 3.).min(1.)
+        // The lights are centered in the sidebar's strip, or the tab strip:
+        // move them when the layout changes.
+        #[cfg(target_os = "macos")]
+        {
+            let wanted = if topbar {
+                crate::layout::Layout::Topbar
             } else {
-                shown
-            },
-        );
+                crate::layout::Layout::Sidebar
+            };
+            if wanted != self.lights_layout && !hide_traffic_lights {
+                let (x, y) = if topbar {
+                    (TRAFFIC_LIGHTS_ORIGIN.0, (topbar::STRIP_HEIGHT - 14.) / 2.)
+                } else {
+                    TRAFFIC_LIGHTS_ORIGIN
+                };
+                window.set_traffic_light_position(point(px(x), px(y)));
+                self.lights_layout = wanted;
+                // Drawn where AppKit keeps them, until told otherwise.
+                self.traffic_lights_at = (f32::NAN, 1.);
+            }
+        }
+        let lights = if topbar {
+            (0., 1.)
+        } else {
+            (
+                f32::from(card.origin.x) - inset,
+                if floating {
+                    (shown * 3.).min(1.)
+                } else {
+                    shown
+                },
+            )
+        };
         if !hide_traffic_lights && self.traffic_lights_at != lights {
             self.traffic_lights_at = lights;
             crate::window_chrome::place_traffic_lights(window, lights.0, lights.1);
@@ -4973,6 +5030,8 @@ impl BrowserWindow {
         spots.extend(in_hand);
         spots.extend(sidebar_hole);
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
+        // And one under a tab's right-click menu where it hangs over the page.
+        spots.extend(self.topbar_menu_spot());
         let page = match (self.render_crash_card(cx), self.active_webview()) {
             // The agent may be working out of sight behind a crashed tab.
             (Some(card), _) => self.render_agent_behind(card, page_radius),
@@ -5289,6 +5348,8 @@ impl BrowserWindow {
                     // Next to the sidebar the gap to it is narrower than the
                     // margin the page keeps from the window's edge.
                     .pl(px(page_left))
+                    // Under the tab strip and the toolbar.
+                    .when(chrome_top > 0., |area| area.pt(px(chrome_top)))
                     // An agent's window: the margin all round, with its
                     // strip in place of the one above.
                     .when(self.is_agent(), |area| area.p(px(PAGE_MARGIN)).pt_0())
@@ -5379,6 +5440,7 @@ impl BrowserWindow {
                     .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
             }))
             .children((docked >= 1.).then(|| self.render_sidebar_resize_handle(win_caption_height, cx)))
+            .children((chrome_top > 0.).then(|| self.render_topbar(window, cx)))
             .children(win_titlebar)
     }
 }

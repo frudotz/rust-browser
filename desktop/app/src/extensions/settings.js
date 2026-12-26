@@ -6,6 +6,7 @@ const CHOICE_LABELS = {
   today_archive_hours: (hours) => (hours < 48 ? `${hours} hours` : `${hours / 24} days`),
   tab_sleep_minutes: (minutes) => (minutes < 120 ? `${minutes} minutes` : `${minutes / 60} hours`),
 };
+const TEXT_CHOICE_LABELS = { off: 'Off', moderate: 'Moderate', aggressive: 'Aggressive' };
 let current;
 
 const set = (key, value) => orbit.send('set', { key, value });
@@ -68,6 +69,14 @@ const showChoices = (settings, choices) => {
   }
 };
 
+const showTextChoices = (settings, choices) => {
+  for (const select of document.querySelectorAll('[data-text-choice]')) {
+    const key = select.dataset.textChoice;
+    select.replaceChildren(...choices[key].map((value) => option(value, TEXT_CHOICE_LABELS[value] ?? value)));
+    select.value = settings[key];
+  }
+};
+
 // The app's icon: one button for each, the chosen one marked.
 const showIcons = ({ app_icon: chosen }, icons) => {
   element('app-icons').replaceChildren(...icons.map(({ id, name, file }) => {
@@ -79,6 +88,47 @@ const showIcons = ({ app_icon: chosen }, icons) => {
     picture.alt = '';
     button.append(picture, orbit.node('span', '', name));
     button.onclick = () => set('app_icon', id);
+    return button;
+  }));
+};
+
+// The theme: one button for each, with swatches of its colors. The page
+// wears the chosen one at once; System leaves it to the system's own look.
+const THEME_VARS = ['color-scheme', '--page', '--card', '--text', '--dim', '--stroke', '--hover', '--accent', '--on-accent', '--danger'];
+const showThemes = ({ theme: chosen }, themes) => {
+  const root = document.documentElement;
+  const wearing = themes.find(({ id }) => id === chosen);
+  for (const name of THEME_VARS) {
+    if (wearing?.vars) root.style.setProperty(name, wearing.vars[name]);
+    else root.style.removeProperty(name);
+  }
+  element('themes').replaceChildren(...themes.map(({ id, name, swatch }) => {
+    const button = orbit.node('button');
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(id === chosen));
+    const colors = orbit.node('span', 'swatch');
+    for (const color of swatch) {
+      const part = orbit.node('i');
+      part.style.background = color;
+      colors.append(part);
+    }
+    button.append(colors, orbit.node('span', '', name));
+    button.onclick = () => set('theme', id);
+    return button;
+  }));
+};
+
+// The layout: one button each, with a little drawing of where the tabs go.
+// Applied at once, in every window.
+const showLayouts = ({ layout: chosen }, layouts) => {
+  element('layouts').replaceChildren(...layouts.map(({ id, name }) => {
+    const button = orbit.node('button');
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(id === chosen));
+    const drawing = orbit.node('span', `swatch layout-${id}`);
+    drawing.append(orbit.node('i', 'tabs'), orbit.node('i', 'page'));
+    button.append(drawing, orbit.node('span', '', name));
+    button.onclick = () => set('layout', id);
     return button;
   }));
 };
@@ -161,6 +211,9 @@ orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, 
   showKeywords(settings);
   showRoutes(settings, spaces ?? []);
   showChoices(settings, choices);
+  showThemes(settings, choices.themes);
+  showTextChoices(settings, choices);
+  showLayouts(settings, choices.layouts ?? []);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
   showAgents(settings, agentSpaces ?? [], tool);
@@ -185,6 +238,9 @@ for (const toggle of document.querySelectorAll('[data-setting]')) {
 }
 for (const select of document.querySelectorAll('[data-choice]')) {
   select.onchange = () => set(select.dataset.choice, select.value ? Number(select.value) : null);
+}
+for (const select of document.querySelectorAll('[data-text-choice]')) {
+  select.onchange = () => set(select.dataset.textChoice, select.value);
 }
 element('engine').onchange = () => set('search_engine', element('engine').value);
 element('custom-save').onclick = () => set('custom_engine', {

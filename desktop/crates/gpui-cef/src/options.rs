@@ -78,7 +78,10 @@ impl Default for RuntimeOptions {
 /// second launch hands to the copy already running. Anything that starts with
 /// a dash is left out, even after a `--`, since the running copy parses the
 /// list again and would take it for a switch.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) fn plain_arguments(argv: &[String]) -> Vec<String> {
     argv.iter()
         .skip(1)

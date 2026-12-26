@@ -80,3 +80,8 @@ objc2-user-notifications = "0.3"
 # The screen share picker: listing windows and drawing their thumbnails.
 core-foundation = "0.10"
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# gpui_linux panics at start-up unless at least one windowing backend is on.
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+cef.workspace = true

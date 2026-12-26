@@ -43,7 +43,7 @@
 
 // Only the CEF backend has a DevTools pipe to route; elsewhere it is here for
 // its types and its tests.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 mod blocking;
 mod devtools_router;
 mod options;
@@ -71,6 +71,10 @@ pub use platform::{
     capture_windows_client_rgba, execute_windows_subprocess, is_windows_descendant,
     post_windows_key_to_webview, set_windows_bootstrap, windows_open_browsers,
     WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
+};
+#[cfg(target_os = "linux")]
+pub use platform::{
+    execute_linux_subprocess, linux_open_browsers, LinuxFrameCapture, LinuxSmokeState,
 };
 
 /// Controls Chromium's extension system. Needs

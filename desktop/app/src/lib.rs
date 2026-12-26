@@ -386,10 +386,11 @@ fn launch(cef: &Runtime, arrivals: &Arrivals, cx: &mut App) {
     // front, for test runs while someone is using the Mac.
     let in_front = crate::dev::var("ORBIT_DEV_BACKGROUND").is_err();
     // `open_ahead` is a macOS-only glass cover (`window_chrome::set_ground` +
-    // `CATransaction::flush`). On Windows start CEF first so normal launch
-    // follows the exact same window-open path as smoke mode.
-    if cfg!(target_os = "windows")
+    // `CATransaction::flush`). On Windows and Linux start CEF first so normal
+    // launch follows the exact same window-open path as smoke mode.
+    if cfg!(any(target_os = "windows", target_os = "linux"))
         || windows_smoke_enabled()
+        || linux_smoke_enabled()
         || !in_front
         || another_copy_is_running()
     {
@@ -543,9 +544,10 @@ fn finish_launch(
     // Closing the last window does not quit on macOS, as on any Mac app that
     // can have several: the browser stays in the Dock, downloads go on, and the
     // window comes back as it was (`browser::open_or_bring_back`).
-    // On Windows there is no Dock, so closing the last window quits the app
-    // cleanly (saving the session via `on_app_quit`).
-    #[cfg(target_os = "windows")]
+    // On Windows and Linux there is no macOS Dock keeping windowless apps
+    // alive, so closing the last window quits the app cleanly (saving the
+    // session via `on_app_quit`).
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -553,8 +555,6 @@ fn finish_launch(
             }
         })
         .detach();
-        // Fallback so F11 toggles borderless fullscreen even when no GPUI
-        // element inside the active window holds focus (e.g. CEF child HWND).
         cx.on_action(|_: &ToggleFullscreen, cx| {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
@@ -566,6 +566,14 @@ fn finish_launch(
     #[cfg(target_os = "windows")]
     if windows_smoke::enabled() {
         windows_smoke::start(cx);
+        if activate {
+            cx.activate(true);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if linux_smoke::enabled() {
+        linux_smoke::start(cx);
         if activate {
             cx.activate(true);
         }
@@ -662,6 +670,900 @@ fn windows_smoke_cef_log_path() -> Option<std::path::PathBuf> {
     #[cfg(not(target_os = "windows"))]
     {
         None
+    }
+}
+
+fn linux_smoke_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_smoke::enabled()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn linux_smoke_exit_code() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        linux_smoke::exit_code()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn linux_smoke_cef_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_smoke::cef_log_path()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Bounded CI smoke mode for Linux (Strategy B1 CPU OSR under Xvfb): opens one
+/// GPUI X11/Wayland window with one tab on `ORBIT_DEV_LINUX_SMOKE_URL`,
+/// verifies GPUI painted a frame (`window.on_next_frame`), CEF loaded the page
+/// in a sandboxed renderer subprocess (`no_sandbox = 0`), JS executed with the
+/// expected title and non-zero viewport, and `RenderHandler::on_paint` produced
+/// a `gpui::RenderImage` containing the solid magenta (`#ff00ff`) beacon pixels
+/// (saved as PNG); then exercises GPUI -> `EntityInputHandler` -> CEF keyboard
+/// and text forwarding (`"orbt"` + `ArrowLeft` + `"i"` -> `"orbit"`) and tab
+/// open/close survival before logging `LINUX_SMOKE_OK` and quitting cleanly.
+#[cfg(target_os = "linux")]
+mod linux_smoke {
+    use std::{
+        io::Write as _,
+        path::PathBuf,
+        process::Command,
+        sync::{
+            atomic::{AtomicBool, AtomicI32, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    use gpui::{App, AppContext, Focusable as _, KeyUpEvent, Keystroke, PlatformInput};
+
+    use crate::browser::WindowStart;
+
+    const DEFAULT_TIMEOUT_SECS: u64 = 60;
+    const SMOKE_PREFIX: &str = "linux-smoke:";
+    const SMOKE_TYPED_PREFIX: &str = "linux-smoke-typed:";
+    const SMOKE_TITLE: &str = "orbit-linux-smoke";
+    const FALLBACK_SMOKE_URL: &str = "data:text/html;charset=utf-8,<title>orbit-linux-smoke</title><style>html,body{margin:0;width:100%;height:100%;background:%23ff00ff}</style><body><input id=smoke-input autofocus style='position:fixed;top:4px;left:4px;background:%23ff00ff;border:0;outline:0'></body>";
+    const CEF_LOG_TAIL_LINES: usize = 120;
+    const BEACON_INSET_PX: u32 = 16;
+    const MIN_BEACON_PIXELS: usize = 1000;
+    const SMOKE_KEYS: &[&str] = &["o", "r", "b", "t", "left", "i"];
+
+    static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+    pub fn enabled() -> bool {
+        if !crate::dev::hooks_allowed() {
+            return false;
+        }
+        let env_set = crate::dev::var("ORBIT_DEV_LINUX_SMOKE")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        env_set || std::env::args().any(|arg| arg == "--linux-smoke")
+    }
+
+    pub fn exit_code() -> i32 {
+        EXIT_CODE.load(Ordering::Acquire)
+    }
+
+    pub fn cef_log_path() -> Option<PathBuf> {
+        if !enabled() {
+            return None;
+        }
+        crate::dev::var_os("GPUI_CEF_LOG")
+            .map(PathBuf::from)
+            .or_else(|| crate::brand::logs_dir().map(|dir| dir.join("cef-smoke.log")))
+    }
+
+    fn smoke_url() -> String {
+        crate::dev::var("ORBIT_DEV_LINUX_SMOKE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| FALLBACK_SMOKE_URL.to_string())
+    }
+
+    fn screenshot_path() -> Option<PathBuf> {
+        crate::dev::var_os("ORBIT_DEV_LINUX_SMOKE_SCREENSHOT")
+            .map(PathBuf::from)
+            .or_else(|| crate::brand::logs_dir().map(|dir| dir.join("linux-smoke.png")))
+    }
+
+    fn timeout() -> Duration {
+        let secs = crate::dev::var("ORBIT_DEV_LINUX_SMOKE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0 && s <= 300)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        Duration::from_secs(secs)
+    }
+
+    fn url_matches_target(loaded_url: &str, target_url: &str) -> bool {
+        if target_url.starts_with("data:") {
+            loaded_url.starts_with("data:text/html")
+        } else {
+            let expected = target_url.trim_end_matches('/');
+            loaded_url.trim_end_matches('/') == expected || loaded_url.starts_with(target_url)
+        }
+    }
+
+    fn count_beacon_pixels(rgba: &[u8], width: u32, height: u32) -> (usize, usize) {
+        if width == 0 || height == 0 {
+            return (0, 0);
+        }
+        let inset_x = if width > BEACON_INSET_PX * 4 {
+            BEACON_INSET_PX
+        } else {
+            0
+        };
+        let inset_y = if height > BEACON_INSET_PX * 4 {
+            BEACON_INSET_PX
+        } else {
+            0
+        };
+        let x0 = inset_x as usize;
+        let y0 = inset_y as usize;
+        let x1 = (width - inset_x) as usize;
+        let y1 = (height - inset_y) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return (0, 0);
+        }
+        let stride = width as usize;
+        let mut matched = 0usize;
+        let mut total = 0usize;
+        for y in y0..y1 {
+            let row = y * stride;
+            for x in x0..x1 {
+                let idx = (row + x) * 4;
+                if idx + 3 >= rgba.len() {
+                    continue;
+                }
+                let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                total += 1;
+                if r >= 220 && g <= 35 && b >= 220 {
+                    matched += 1;
+                }
+            }
+        }
+        (matched, total)
+    }
+
+    fn save_capture_png(capture: &gpui_cef::LinuxFrameCapture) -> Result<PathBuf, String> {
+        let Some(path) = screenshot_path() else {
+            return Err("no screenshot path configured".into());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create_dir_all({}) failed: {err}", parent.display()))?;
+        }
+        let image = image::RgbaImage::from_raw(capture.width, capture.height, capture.rgba.clone())
+            .ok_or_else(|| {
+                format!(
+                    "RGBA buffer size mismatch for {}x{} capture",
+                    capture.width, capture.height
+                )
+            })?;
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .map_err(|err| format!("saving PNG {} failed: {err}", path.display()))?;
+        Ok(path)
+    }
+
+    fn parse_js_viewport(payload: &str) -> Option<(u32, u32)> {
+        let rest = payload.strip_prefix(SMOKE_PREFIX)?;
+        let (state, rest) = rest.split_once(':')?;
+        if state != "complete" {
+            return None;
+        }
+        let (title, dims) = rest.split_once(':')?;
+        if title != SMOKE_TITLE {
+            return None;
+        }
+        let (w, h) = dims.split_once('x')?;
+        let width = w.parse::<u32>().ok()?;
+        let height = h.parse::<u32>().ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    fn parse_typed_ack(payload: &str) -> Option<(String, bool, String)> {
+        let rest = payload.strip_prefix(SMOKE_TYPED_PREFIX)?;
+        let mut parts = rest.splitn(3, ':');
+        let value = parts.next()?.to_string();
+        let arrow_left = parts.next()? == "true";
+        let post_status = parts.next()?.to_string();
+        Some((value, arrow_left, post_status))
+    }
+
+    fn probe_script() -> String {
+        gpui_cef::post_message_script(
+            r#"'linux-smoke:' + document.readyState + ':' + document.title + ':' + window.innerWidth + 'x' + window.innerHeight"#,
+        )
+    }
+
+    fn dump_process_snapshot() {
+        let output = Command::new("ps").args(["-ef"]).output();
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let matching: Vec<&str> = text
+                    .lines()
+                    .filter(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower.contains("orbit") || lower.contains("chrome-sandbox")
+                    })
+                    .collect();
+                eprintln!(
+                    "=== Linux smoke process snapshot ({} matching) ===",
+                    matching.len()
+                );
+                for line in matching {
+                    eprintln!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("Linux smoke ps snapshot failed: {err}");
+            }
+        }
+    }
+
+    fn dump_cef_log_tail() {
+        let Some(path) = cef_log_path() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(CEF_LOG_TAIL_LINES);
+                eprintln!(
+                    "=== CEF log tail ({}, showing {}/{} lines) ===",
+                    path.display(),
+                    lines.len() - start,
+                    lines.len()
+                );
+                for line in &lines[start..] {
+                    eprintln!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("could not read CEF smoke log {}: {err}", path.display());
+            }
+        }
+    }
+
+    struct BeaconSummary {
+        viewport: (u32, u32),
+        view_size_dip: (i32, i32),
+        frame_size: (u32, u32),
+        paint_count: u64,
+        pump_ticks: u64,
+        subprocess: Option<String>,
+        matched: usize,
+        total: usize,
+        pct: f64,
+        screenshot: String,
+    }
+
+    enum SmokeStage {
+        WaitBeacon,
+        WaitFocusFrame {
+            beacon: BeaconSummary,
+            focused_painted: Arc<AtomicBool>,
+            requested_at: Instant,
+        },
+        SendKeys {
+            beacon: BeaconSummary,
+            next_key: usize,
+        },
+        WaitTypedAck {
+            beacon: BeaconSummary,
+        },
+        WaitSecondTabReady {
+            beacon: BeaconSummary,
+            tab1_id: u64,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+        },
+        WaitSecondTabClosed {
+            beacon: BeaconSummary,
+            tab1_id: u64,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            settled_since: Option<Instant>,
+        },
+        WaitLastTabClosed {
+            beacon: BeaconSummary,
+            typed_value: String,
+            arrow_left: bool,
+            post_status: String,
+            settled_since: Option<Instant>,
+        },
+    }
+
+    impl SmokeStage {
+        fn name(&self) -> &'static str {
+            match self {
+                Self::WaitBeacon => "wait-beacon",
+                Self::WaitFocusFrame { .. } => "wait-focus-frame",
+                Self::SendKeys { .. } => "send-keys",
+                Self::WaitTypedAck { .. } => "wait-typed-ack",
+                Self::WaitSecondTabReady { .. } => "wait-second-tab-ready",
+                Self::WaitSecondTabClosed { .. } => "wait-second-tab-closed",
+                Self::WaitLastTabClosed { .. } => "wait-last-tab-closed",
+            }
+        }
+    }
+
+    fn dump_timeout_diagnostics(
+        reason: &str,
+        stage: &str,
+        state: &gpui_cef::LinuxSmokeState,
+        frame_ok: bool,
+        viewport: Option<(u32, u32)>,
+        typed_ack: Option<&(String, bool, String)>,
+        tab_count: usize,
+        active_tab: Option<u64>,
+        capture_note: &str,
+    ) {
+        let line = format!(
+            "{reason} stage={stage} gpui_frame={frame_ok} view_size_dip={:?} scale_factor={} \
+             paint_count={} last_paint_size={:?} loaded_url={:?} load_started_url={:?} \
+             main_frame_url={:?} current_url={:?} is_loading={} browser_is_loading={:?} \
+             document_available={} loading_state_changes={} address_changes={} console_messages={} \
+             last_load_error={:?} render_process_terminated={:?} \
+             pump_ticks={} schedule_calls={} open_browsers={} \
+             has_browser={} subprocess={:?} viewport={:?} typed_ack={typed_ack:?} \
+             tab_count={tab_count} active_tab={active_tab:?} capture=({capture_note})",
+            state.view_size_dip,
+            state.scale_factor,
+            state.paint_count,
+            state.last_paint_size,
+            state.loaded_url,
+            state.load_started_url,
+            state.main_frame_url,
+            state.current_url,
+            state.is_loading,
+            state.browser_is_loading,
+            state.document_available,
+            state.loading_state_changes,
+            state.address_changes,
+            state.console_messages,
+            state.last_load_error,
+            state.render_process_terminated,
+            state.pump_ticks,
+            state.schedule_calls,
+            gpui_cef::linux_open_browsers(),
+            state.has_browser,
+            state.browser_subprocess_path,
+            viewport,
+        );
+        log::error!("{line}");
+        eprintln!("{line}");
+        dump_process_snapshot();
+        dump_cef_log_tail();
+        let _ = std::io::stderr().flush();
+    }
+
+    pub fn start(cx: &mut App) {
+        EXIT_CODE.store(2, Ordering::Release);
+        let target_url = smoke_url();
+        log::info!("linux_smoke: starting target_url={target_url:?}");
+        let Some(window_handle) =
+            crate::open_window(WindowStart::urls(vec![target_url.clone()]), cx)
+        else {
+            log::error!("LINUX_SMOKE_FAIL could not open GPUI window");
+            eprintln!("LINUX_SMOKE_FAIL could not open GPUI window");
+            dump_cef_log_tail();
+            let _ = std::io::stderr().flush();
+            cx.quit();
+            return;
+        };
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let gpui_frame = Arc::new(AtomicBool::new(false));
+        let js_viewport = Arc::new(Mutex::new(None::<(u32, u32)>));
+        let typed_ack = Arc::new(Mutex::new(None::<(String, bool, String)>));
+
+        let gpui_frame_cb = gpui_frame.clone();
+        let js_viewport_cb = js_viewport.clone();
+        let typed_ack_cb = typed_ack.clone();
+        let webview_weak = window_handle
+            .update(cx, |this, window, cx| {
+                window.on_next_frame(move |_, _| {
+                    gpui_frame_cb.store(true, Ordering::Release);
+                });
+                let webview = this.active_webview_for_smoke();
+                if let Some(ref view) = webview {
+                    let viewport_slot = js_viewport_cb.clone();
+                    let typed_slot = typed_ack_cb.clone();
+                    cx.subscribe(view, move |_, _, event: &gpui_cef::WebviewEvent, _| {
+                        if let gpui_cef::WebviewEvent::Message(payload) = event {
+                            if let Some(dims) = parse_js_viewport(payload) {
+                                if let Ok(mut guard) = viewport_slot.lock() {
+                                    *guard = Some(dims);
+                                }
+                            } else if let Some(ack) = parse_typed_ack(payload) {
+                                if let Ok(mut guard) = typed_slot.lock() {
+                                    *guard = Some(ack);
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                webview.map(|view| view.downgrade())
+            })
+            .ok()
+            .flatten();
+
+        let Some(webview_weak) = webview_weak else {
+            log::error!("LINUX_SMOKE_FAIL active tab has no webview");
+            eprintln!("LINUX_SMOKE_FAIL active tab has no webview");
+            dump_cef_log_tail();
+            let _ = std::io::stderr().flush();
+            cx.quit();
+            return;
+        };
+
+        let deadline = Instant::now() + timeout();
+        let script = probe_script();
+        cx.spawn(async move |cx| {
+            let mut stage = SmokeStage::WaitBeacon;
+            let mut last_probe: Option<Instant> = None;
+            let mut last_capture_try: Option<Instant> = None;
+            let mut last_capture_note = String::from("not-attempted");
+            let mut render_died_at: Option<Instant> = None;
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if finished.load(Ordering::Acquire) {
+                    return;
+                }
+                let done = cx.update(|cx| {
+                    let frame_ok = gpui_frame.load(Ordering::Acquire);
+                    let window_state = window_handle.read(cx).ok().map(|this| {
+                        (
+                            this.tab_count_for_smoke(),
+                            this.active_tab_id_for_smoke(),
+                            this.active_webview_for_smoke(),
+                        )
+                    });
+                    let Some((tab_count, active_tab, active_webview)) = window_state else {
+                        let line = format!(
+                            "LINUX_SMOKE_FAIL window closed unexpectedly during stage={} open_browsers={}",
+                            stage.name(),
+                            gpui_cef::linux_open_browsers()
+                        );
+                        log::error!("{line}");
+                        eprintln!("{line}");
+                        dump_cef_log_tail();
+                        let _ = std::io::stderr().flush();
+                        EXIT_CODE.store(2, Ordering::Release);
+                        finished.store(true, Ordering::Release);
+                        cx.quit();
+                        return true;
+                    };
+
+                    let fallback_webview = active_webview
+                        .clone()
+                        .or_else(|| webview_weak.upgrade());
+                    let state = fallback_webview
+                        .as_ref()
+                        .map(|view| view.read(cx).linux_smoke_state())
+                        .unwrap_or_default();
+
+                    match &mut stage {
+                        SmokeStage::WaitBeacon => {
+                            let loaded_ok = state
+                                .loaded_url
+                                .as_deref()
+                                .is_some_and(|url| url_matches_target(url, &target_url))
+                                && !state.is_loading;
+                            if frame_ok && state.has_browser && state.paint_count > 0 && loaded_ok {
+                                let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                                if let Some((vw, vh)) = viewport {
+                                    if last_capture_try.is_none_or(|at| {
+                                        at.elapsed() >= Duration::from_millis(200)
+                                    }) {
+                                        last_capture_try = Some(Instant::now());
+                                        let capture_res = fallback_webview
+                                            .as_ref()
+                                            .ok_or_else(|| "missing webview".to_string())
+                                            .and_then(|view| {
+                                                view.read(cx).capture_linux_frame_rgba()
+                                            });
+                                        match capture_res {
+                                            Ok(capture) => {
+                                                let (matched, total) = count_beacon_pixels(
+                                                    &capture.rgba,
+                                                    capture.width,
+                                                    capture.height,
+                                                );
+                                                let pct = if total > 0 {
+                                                    (matched as f64 * 100.0) / (total as f64)
+                                                } else {
+                                                    0.0
+                                                };
+                                                last_capture_note = format!(
+                                                    "osr_on_paint size={}x{} beacon={}/{} ({:.1}%)",
+                                                    capture.width,
+                                                    capture.height,
+                                                    matched,
+                                                    total,
+                                                    pct
+                                                );
+                                                if matched >= MIN_BEACON_PIXELS
+                                                    && matched * 4 >= total
+                                                {
+                                                    match save_capture_png(&capture) {
+                                                        Ok(path) => {
+                                                            let focused_painted =
+                                                                Arc::new(AtomicBool::new(false));
+                                                            if let Some(view) =
+                                                                webview_weak.upgrade()
+                                                            {
+                                                                let flag = focused_painted.clone();
+                                                                let _ = AppContext::update_window(
+                                                                    cx,
+                                                                    window_handle.into(),
+                                                                    |_, window, cx| {
+                                                                        let focus =
+                                                                            view.focus_handle(cx);
+                                                                        window.focus(&focus, cx);
+                                                                        window.on_next_frame(
+                                                                            move |_, _| {
+                                                                                flag.store(
+                                                                                    true,
+                                                                                    Ordering::Release,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        window.refresh();
+                                                                    },
+                                                                );
+                                                                view.read(cx).eval(
+                                                                    "document.getElementById('smoke-input')?.focus()",
+                                                                );
+                                                            }
+                                                            stage = SmokeStage::WaitFocusFrame {
+                                                                beacon: BeaconSummary {
+                                                                    viewport: (vw, vh),
+                                                                    view_size_dip: state
+                                                                        .view_size_dip,
+                                                                    frame_size: (
+                                                                        capture.width,
+                                                                        capture.height,
+                                                                    ),
+                                                                    paint_count: state.paint_count,
+                                                                    pump_ticks: state.pump_ticks,
+                                                                    subprocess: state
+                                                                        .browser_subprocess_path
+                                                                        .clone(),
+                                                                    matched,
+                                                                    total,
+                                                                    pct,
+                                                                    screenshot: path
+                                                                        .display()
+                                                                        .to_string(),
+                                                                },
+                                                                focused_painted,
+                                                                requested_at: Instant::now(),
+                                                            };
+                                                        }
+                                                        Err(err) => {
+                                                            let line = format!(
+                                                                "LINUX_SMOKE_FAIL save_capture_png: {err}"
+                                                            );
+                                                            log::error!("{line}");
+                                                            eprintln!("{line}");
+                                                            let _ = std::io::stderr().flush();
+                                                            EXIT_CODE.store(2, Ordering::Release);
+                                                            finished.store(true, Ordering::Release);
+                                                            cx.quit();
+                                                            return true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                last_capture_note = format!("capture-error:{err}");
+                                            }
+                                        }
+                                    }
+                                } else if last_probe
+                                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(400))
+                                {
+                                    if let Some(view) = webview_weak.upgrade() {
+                                        view.read(cx).eval(&script);
+                                    }
+                                    last_probe = Some(Instant::now());
+                                }
+                            }
+                        }
+                        SmokeStage::WaitFocusFrame {
+                            focused_painted,
+                            requested_at,
+                            ..
+                        } => {
+                            if focused_painted.load(Ordering::Acquire)
+                                || requested_at.elapsed() >= Duration::from_secs(2)
+                            {
+                                if let Some(view) = webview_weak.upgrade() {
+                                    view.read(cx)
+                                        .eval("document.getElementById('smoke-input')?.focus()");
+                                }
+                                let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                if let SmokeStage::WaitFocusFrame { beacon, .. } = prev {
+                                    stage = SmokeStage::SendKeys {
+                                        beacon,
+                                        next_key: 0,
+                                    };
+                                }
+                            }
+                        }
+                        SmokeStage::SendKeys { next_key, .. } => {
+                            if let Some(&key_spec) = SMOKE_KEYS.get(*next_key) {
+                                if let Ok(keystroke) = Keystroke::parse(key_spec) {
+                                    // Not `WindowHandle::update`: that leases the root
+                                    // `BrowserWindow`, and synchronous key dispatch runs its
+                                    // listeners, which update it again (double-lease panic).
+                                    let _ = AppContext::update_window(cx, window_handle.into(), |_, window, cx| {
+                                        if let Some(view) = webview_weak.upgrade() {
+                                            let focus = view.focus_handle(cx);
+                                            if !focus.is_focused(window) {
+                                                window.focus(&focus, cx);
+                                            }
+                                        }
+                                        window.dispatch_keystroke(keystroke.clone(), cx);
+                                        // Queue KeyUp behind `ime.rs`'s `cx.defer_in` so CEF
+                                        // always receives RAWKEYDOWN -> CHAR -> KEYUP in order.
+                                        window.defer(cx, move |window, cx| {
+                                            window.dispatch_event(
+                                                PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                }
+                                *next_key += 1;
+                                if *next_key >= SMOKE_KEYS.len() {
+                                    let prev =
+                                        std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::SendKeys { beacon, .. } = prev {
+                                        stage = SmokeStage::WaitTypedAck { beacon };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitTypedAck { .. } => {
+                            let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                            if let Some((value, arrow_left, post_status)) = ack {
+                                if value == "orbit"
+                                    && arrow_left
+                                    && (post_status == "200" || post_status == "local")
+                                {
+                                    let Some(tab1_id) = active_tab else {
+                                        let line = "LINUX_SMOKE_FAIL missing active tab id";
+                                        log::error!("{line}");
+                                        eprintln!("{line}");
+                                        let _ = std::io::stderr().flush();
+                                        EXIT_CODE.store(2, Ordering::Release);
+                                        finished.store(true, Ordering::Release);
+                                        cx.quit();
+                                        return true;
+                                    };
+                                    let _ = window_handle.update(cx, |this, window, cx| {
+                                        this.open_tab_for_smoke(target_url.clone(), window, cx);
+                                    });
+                                    let prev =
+                                        std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::WaitTypedAck { beacon } = prev {
+                                        stage = SmokeStage::WaitSecondTabReady {
+                                            beacon,
+                                            tab1_id,
+                                            typed_value: value,
+                                            arrow_left,
+                                            post_status,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitSecondTabReady { tab1_id, .. } => {
+                            let tab1 = *tab1_id;
+                            let second_ready = tab_count == 2
+                                && active_tab.is_some_and(|id| id != tab1)
+                                && state.has_browser
+                                && gpui_cef::linux_open_browsers() >= 2;
+                            if second_ready {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    window
+                                        .dispatch_action(Box::new(crate::actions::CloseTab), cx);
+                                });
+                                let prev = std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                if let SmokeStage::WaitSecondTabReady {
+                                    beacon,
+                                    tab1_id,
+                                    typed_value,
+                                    arrow_left,
+                                    post_status,
+                                } = prev
+                                {
+                                    stage = SmokeStage::WaitSecondTabClosed {
+                                        beacon,
+                                        tab1_id,
+                                        typed_value,
+                                        arrow_left,
+                                        post_status,
+                                        settled_since: None,
+                                    };
+                                }
+                            }
+                        }
+                        SmokeStage::WaitSecondTabClosed {
+                            tab1_id,
+                            settled_since,
+                            ..
+                        } => {
+                            let closed_ok = tab_count == 1
+                                && active_tab == Some(*tab1_id)
+                                && gpui_cef::linux_open_browsers() == 1;
+                            if closed_ok {
+                                let since = *settled_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(400) {
+                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::actions::CloseTab),
+                                            cx,
+                                        );
+                                    });
+                                    let prev =
+                                        std::mem::replace(&mut stage, SmokeStage::WaitBeacon);
+                                    if let SmokeStage::WaitSecondTabClosed {
+                                        beacon,
+                                        typed_value,
+                                        arrow_left,
+                                        post_status,
+                                        ..
+                                    } = prev
+                                    {
+                                        stage = SmokeStage::WaitLastTabClosed {
+                                            beacon,
+                                            typed_value,
+                                            arrow_left,
+                                            post_status,
+                                            settled_since: None,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        SmokeStage::WaitLastTabClosed {
+                            beacon,
+                            typed_value,
+                            arrow_left,
+                            post_status,
+                            settled_since,
+                        } => {
+                            let last_closed_ok = tab_count == 0
+                                && active_tab.is_none()
+                                && gpui_cef::linux_open_browsers() == 0;
+                            if last_closed_ok {
+                                let since = *settled_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(400) {
+                                    let (vw, vh) = beacon.viewport;
+                                    let (dw, dh) = beacon.view_size_dip;
+                                    let (fw, fh) = beacon.frame_size;
+                                    let line = format!(
+                                        "LINUX_SMOKE_OK title={SMOKE_TITLE} url={target_url} \
+                                         viewport={vw}x{vh} view_dip={dw}x{dh} osr_frame={fw}x{fh} \
+                                         paint_count={} pump_ticks={} \
+                                         typed={typed_value:?} arrow_left={arrow_left} post_status={post_status} \
+                                         tab_close_survived=true last_tab_close_survived=true \
+                                         open_browsers={} subprocess={:?} \
+                                         beacon_pixels={}/{} ({:.1}%) screenshot={:?}",
+                                        beacon.paint_count,
+                                        beacon.pump_ticks,
+                                        gpui_cef::linux_open_browsers(),
+                                        beacon.subprocess,
+                                        beacon.matched,
+                                        beacon.total,
+                                        beacon.pct,
+                                        beacon.screenshot,
+                                    );
+                                    log::info!("{line}");
+                                    println!("{line}");
+                                    eprintln!("{line}");
+                                    let _ = std::io::stdout().flush();
+                                    let _ = std::io::stderr().flush();
+                                    EXIT_CODE.store(0, Ordering::Release);
+                                    finished.store(true, Ordering::Release);
+                                    cx.quit();
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    if state.render_process_terminated.is_some() {
+                        let died = *render_died_at.get_or_insert_with(Instant::now);
+                        if died.elapsed() >= Duration::from_secs(1) {
+                            let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                            let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                            dump_timeout_diagnostics(
+                                "LINUX_SMOKE_RENDERER_TERMINATED",
+                                stage.name(),
+                                &state,
+                                frame_ok,
+                                viewport,
+                                ack.as_ref(),
+                                tab_count,
+                                active_tab,
+                                &last_capture_note,
+                            );
+                            EXIT_CODE.store(2, Ordering::Release);
+                            finished.store(true, Ordering::Release);
+                            cx.quit();
+                            return true;
+                        }
+                    }
+
+                    if Instant::now() >= deadline {
+                        if let Some(ref view) = fallback_webview {
+                            if let Ok(capture) = view.read(cx).capture_linux_frame_rgba() {
+                                let saved = save_capture_png(&capture);
+                                let (matched, total) =
+                                    count_beacon_pixels(&capture.rgba, capture.width, capture.height);
+                                last_capture_note = format!(
+                                    "osr_on_paint size={}x{} beacon={}/{} saved={:?}",
+                                    capture.width,
+                                    capture.height,
+                                    matched,
+                                    total,
+                                    saved.as_ref().map(|p| p.display().to_string())
+                                );
+                            }
+                        }
+                        let viewport = js_viewport.lock().ok().and_then(|guard| *guard);
+                        let ack = typed_ack.lock().ok().and_then(|guard| guard.clone());
+                        dump_timeout_diagnostics(
+                            "LINUX_SMOKE_TIMEOUT",
+                            stage.name(),
+                            &state,
+                            frame_ok,
+                            viewport,
+                            ack.as_ref(),
+                            tab_count,
+                            active_tab,
+                            &last_capture_note,
+                        );
+                        EXIT_CODE.store(2, Ordering::Release);
+                        finished.store(true, Ordering::Release);
+                        cx.quit();
+                        return true;
+                    }
+                    false
+                });
+                if done {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -1814,6 +2716,13 @@ pub unsafe extern "C" fn RunWinMain(
 }
 
 pub fn run() -> i32 {
+    // Run sandboxed CEF child processes immediately when using self-reexec
+    // fallback on Linux, before any browser-process disk or logging I/O runs.
+    #[cfg(target_os = "linux")]
+    if let Some(exit_code) = gpui_cef::execute_linux_subprocess() {
+        return exit_code;
+    }
+
     crash::install();
 
     // Before the log opens: opening it makes the new name's logs folder, and
@@ -1857,7 +2766,8 @@ pub fn run() -> i32 {
     //    happens inside run().
     let cef_log_file = dev::var_os("GPUI_CEF_LOG")
         .map(std::path::PathBuf::from)
-        .or_else(windows_smoke_cef_log_path);
+        .or_else(windows_smoke_cef_log_path)
+        .or_else(linux_smoke_cef_log_path);
     if let Some(parent) = cef_log_file.as_ref().and_then(|path| path.parent()) {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1917,5 +2827,9 @@ pub fn run() -> i32 {
 
     // 3. run() returned, so the message loop is done: shut CEF down.
     runtime.shutdown();
-    windows_smoke_exit_code()
+    if cfg!(target_os = "linux") {
+        linux_smoke_exit_code()
+    } else {
+        windows_smoke_exit_code()
+    }
 }

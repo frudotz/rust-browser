@@ -8,7 +8,11 @@ mod imp;
 #[path = "win/mod.rs"]
 mod imp;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[path = "unsupported.rs"]
 mod imp;
 
@@ -24,6 +28,8 @@ pub use imp::{
     post_windows_key_to_webview, set_bootstrap_context as set_windows_bootstrap,
     windows_open_browsers, WindowsContextAction, WindowsSmokeState, WindowsWindowCapture,
 };
+#[cfg(target_os = "linux")]
+pub use imp::{execute_linux_subprocess, linux_open_browsers, LinuxFrameCapture, LinuxSmokeState};
 
 /// Whether Chromium extension listing and DevTools-pipe controls are wired on
 /// this platform.
@@ -56,18 +62,21 @@ pub fn floats_videos() -> bool {
 /// for, which the framework in the bundle has to match to load at all. `None`
 /// where the backend is not Chromium.
 pub fn engine_version() -> Option<(&'static str, &'static str)> {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     return std::ffi::CStr::from_bytes_until_nul(cef::sys::CEF_VERSION)
         .ok()
         .and_then(|version| version.to_str().ok())
         .and_then(split_cef_version);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     None
 }
 
 /// `156.0.31+ge603d97+chromium-156.0.8078.100`, CEF's way of writing both, as
 /// `("156.0.31+ge603d97", "156.0.8078.100")`.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux")),
+    allow(dead_code)
+)]
 fn split_cef_version(version: &str) -> Option<(&str, &str)> {
     let (cef, chromium) = version.split_once("+chromium-")?;
     (!cef.is_empty() && !chromium.is_empty()).then_some((cef, chromium))

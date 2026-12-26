@@ -259,7 +259,7 @@ fn should_block<F: FrameLike>(
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod cef_glue {
     use super::*;
     use cef::{rc::Rc as _, *};
@@ -319,7 +319,7 @@ mod cef_glue {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) use cef_glue::resource_request_handler;
 
 #[cfg(test)]

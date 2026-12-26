@@ -114,7 +114,7 @@ impl AudioState {
         changed
     }
 
-    fn is_playing(&self, tab: u64) -> bool {
+    pub(super) fn is_playing(&self, tab: u64) -> bool {
         self.tabs.get(&tab).is_some_and(TabAudio::is_playing)
     }
 

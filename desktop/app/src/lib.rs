@@ -27,6 +27,7 @@ mod keychain;
 mod link_drop;
 mod logging;
 mod login_item;
+mod memory;
 mod move_to_applications;
 mod notifications;
 mod page_channel;

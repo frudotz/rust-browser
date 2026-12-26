@@ -4715,6 +4715,8 @@ dependencies = [
  "orbit-agent",
  "rand 0.8.8",
  "raw-window-handle",
+ "rb-governor",
+ "rb-tab-governor",
  "ring",
  "rsa",
  "rusqlite",
@@ -5492,6 +5494,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rb-governor"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "libc",
+ "rb-core",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "rb-net-proxy"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -5504,6 +5516,10 @@ dependencies = [
  "url",
  "zeroize",
 ]
+
+[[package]]
+name = "rb-tab-governor"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "read-fonts"

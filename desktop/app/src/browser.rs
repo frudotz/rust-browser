@@ -48,6 +48,7 @@ mod external;
 mod folders;
 mod fullscreen;
 mod idle;
+mod sleep_policy;
 mod import;
 mod links;
 mod little;

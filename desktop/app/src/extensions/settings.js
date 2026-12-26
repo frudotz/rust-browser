@@ -6,6 +6,7 @@ const CHOICE_LABELS = {
   today_archive_hours: (hours) => (hours < 48 ? `${hours} hours` : `${hours / 24} days`),
   tab_sleep_minutes: (minutes) => (minutes < 120 ? `${minutes} minutes` : `${minutes / 60} hours`),
 };
+const TEXT_CHOICE_LABELS = { off: 'Off', moderate: 'Moderate', aggressive: 'Aggressive' };
 let current;
 
 const set = (key, value) => orbit.send('set', { key, value });
@@ -65,6 +66,14 @@ const showChoices = (settings, choices) => {
     for (const value of choices[key]) list.push(option(value, CHOICE_LABELS[key](value)));
     select.replaceChildren(...list);
     select.value = settings[key] ?? '';
+  }
+};
+
+const showTextChoices = (settings, choices) => {
+  for (const select of document.querySelectorAll('[data-text-choice]')) {
+    const key = select.dataset.textChoice;
+    select.replaceChildren(...choices[key].map((value) => option(value, TEXT_CHOICE_LABELS[value] ?? value)));
+    select.value = settings[key];
   }
 };
 
@@ -161,6 +170,7 @@ orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, 
   showKeywords(settings);
   showRoutes(settings, spaces ?? []);
   showChoices(settings, choices);
+  showTextChoices(settings, choices);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
   showAgents(settings, agentSpaces ?? [], tool);
@@ -185,6 +195,9 @@ for (const toggle of document.querySelectorAll('[data-setting]')) {
 }
 for (const select of document.querySelectorAll('[data-choice]')) {
   select.onchange = () => set(select.dataset.choice, select.value ? Number(select.value) : null);
+}
+for (const select of document.querySelectorAll('[data-text-choice]')) {
+  select.onchange = () => set(select.dataset.textChoice, select.value);
 }
 element('engine').onchange = () => set('search_engine', element('engine').value);
 element('custom-save').onclick = () => set('custom_engine', {

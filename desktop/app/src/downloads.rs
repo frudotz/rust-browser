@@ -220,6 +220,14 @@ impl List {
         self.items.iter().filter(|item| item.is_active()).count()
     }
 
+    /// The addresses of downloads still going, paused ones included.
+    pub fn active_urls(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .filter(|item| item.is_active())
+            .map(|item| item.url.as_str())
+    }
+
     pub fn item(&self, key: u64) -> Option<&Item> {
         self.items.iter().find(|item| item.key == key)
     }

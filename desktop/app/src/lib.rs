@@ -1212,8 +1212,9 @@ mod linux_smoke {
                                                                 webview_weak.upgrade()
                                                             {
                                                                 let flag = focused_painted.clone();
-                                                                let _ = window_handle.update(
+                                                                let _ = AppContext::update_window(
                                                                     cx,
+                                                                    window_handle.into(),
                                                                     |_, window, cx| {
                                                                         let focus =
                                                                             view.focus_handle(cx);

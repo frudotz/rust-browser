@@ -1808,6 +1808,10 @@ impl BrowserWindow {
     /// Takes a tab out of the sidebar for good, pinned or not. Cmd-Shift-T
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing the preview tab drops the panel, which deletes its PDFs.
+        if self.print_panel.as_ref().is_some_and(|panel| panel.is_preview(id)) {
+            self.print_panel = None;
+        }
         let (tab, space, favorite, index) = if let Some((space, index)) = self.find_favorite(id) {
             (
                 self.spaces[space].favorites.remove(index),

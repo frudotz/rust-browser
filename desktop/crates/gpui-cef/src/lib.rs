@@ -64,6 +64,8 @@ pub use platform::{
     engine_version, floats_videos, init, profile_ready, saves_passwords, supports_extensions,
     EphemeralStore, Runtime, Webview,
 };
+#[cfg(any(target_os = "windows", test))]
+mod pointer_lock;
 #[cfg(target_os = "windows")]
 pub use platform::{
     capture_windows_client_rgba, execute_windows_subprocess, is_windows_descendant,

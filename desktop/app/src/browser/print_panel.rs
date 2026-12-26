@@ -7,8 +7,8 @@
 //! the preview is the engine's own PDF viewer showing that file.
 
 use std::{
+    fs::OpenOptions,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 use gpui::{div, prelude::*, AnyElement, Context, Window};
@@ -36,7 +36,17 @@ pub(super) struct PrintPanel {
     name: String,
 }
 
+impl Drop for PrintPanel {
+    fn drop(&mut self) {
+        self.discard_files();
+    }
+}
+
 impl PrintPanel {
+    pub(super) fn is_preview(&self, tab: u64) -> bool {
+        self.preview == Some(tab)
+    }
+
     fn discard_files(&mut self) {
         for path in std::iter::once(&self.pdf).chain(self.old_pdf.as_ref()) {
             let _ = std::fs::remove_file(path);
@@ -44,14 +54,100 @@ impl PrintPanel {
     }
 }
 
-/// Where the next preview goes: a name not used before in this run.
-fn temp_pdf() -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    std::env::temp_dir().join(format!(
-        "orbit-print-{}-{}.pdf",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ))
+/// The private per-user directory the previews live in: `<temp>/orbit-print-<user>`,
+/// mode 0700 on unix. Refused if it is a symlink or not ours.
+fn private_dir() -> std::io::Result<PathBuf> {
+    private_dir_in(&std::env::temp_dir())
+}
+
+fn private_dir_in(base: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    let user = {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }.to_string()
+    };
+    #[cfg(not(unix))]
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let user: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let dir = base.join(format!("orbit-print-{user}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        // symlink_metadata does not follow a symlink planted at `dir`.
+        let meta = std::fs::symlink_metadata(&dir)?;
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string());
+        if !meta.is_dir() {
+            return Err(bad("print directory is a symlink or not a directory"));
+        }
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(bad("print directory is not owned by the current user"));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Under %TEMP%, which is already per-user and ACL-protected.
+        std::fs::create_dir_all(&dir)?;
+        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "print directory is a symlink",
+            ));
+        }
+    }
+    Ok(dir)
+}
+
+/// 128-bit random hex name.
+fn random_name() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Creates (exclusively, never following a symlink) an empty placeholder under
+/// `dir` with an unguessable name, and returns its path. The engine then writes
+/// the PDF over it inside the private directory.
+fn create_pdf_in(dir: &Path) -> std::io::Result<PathBuf> {
+    for _ in 0..8 {
+        let path = dir.join(format!("{}.pdf", random_name()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free preview name"))
+}
+
+/// Where the next preview goes. `None` when no safe place exists, in which
+/// case no preview is made.
+fn temp_pdf() -> Option<PathBuf> {
+    match private_dir().and_then(|dir| create_pdf_in(&dir)) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            log::warn!("print preview: no safe temp location: {e}");
+            None
+        }
+    }
 }
 
 /// A `file:` URL for `path`, with what a URL cannot hold escaped.
@@ -120,10 +216,14 @@ impl BrowserWindow {
             .map(|tab| pdf_file_name(&tab.title(cx)))
             .unwrap_or_else(|| pdf_file_name(""));
         self.close_print_panel(_window, cx);
+        let Some(pdf) = temp_pdf() else {
+            self.show_toast("Could not prepare the print preview", cx);
+            return;
+        };
         let panel = PrintPanel {
             source,
             preview: None,
-            pdf: temp_pdf(),
+            pdf,
             old_pdf: None,
             ready: false,
             options: PdfOptions::default(),
@@ -150,8 +250,11 @@ impl BrowserWindow {
         let Some(panel) = self.print_panel.as_mut() else {
             return;
         };
+        let Some(next) = temp_pdf() else {
+            return;
+        };
         panel.ready = false;
-        if let Some(old) = panel.old_pdf.replace(std::mem::replace(&mut panel.pdf, temp_pdf())) {
+        if let Some(old) = panel.old_pdf.replace(std::mem::replace(&mut panel.pdf, next)) {
             let _ = std::fs::remove_file(old);
         }
         page.read(cx).print_to_pdf(&panel.pdf, panel.options);
@@ -317,6 +420,64 @@ mod tests {
             file_url(Path::new(r"C:\Users\x\print.pdf")),
             "file:///C:/Users/x/print.pdf"
         );
+    }
+
+    #[test]
+    fn names_are_random_128_bit_and_files_exclusive() {
+        let a = random_name();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, random_name());
+        let base = tempdir("excl");
+        let dir = private_dir_in(&base).unwrap();
+        let p = create_pdf_in(&dir).unwrap();
+        assert!(p.exists() && p.starts_with(&dir));
+        assert_ne!(create_pdf_in(&dir).unwrap(), p);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_0700_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempdir("perm");
+        let dir = private_dir_in(&base).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Loosened permissions are tightened again.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir_in(&base).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // A symlink planted in its place is refused.
+        std::fs::remove_dir(&dir).unwrap();
+        let target = base.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert!(private_dir_in(&base).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn dropping_the_panel_removes_its_files() {
+        let base = tempdir("drop");
+        let dir = private_dir_in(&base).unwrap();
+        let pdf = create_pdf_in(&dir).unwrap();
+        let panel = PrintPanel {
+            source: 1,
+            preview: None,
+            pdf: pdf.clone(),
+            old_pdf: None,
+            ready: false,
+            options: PdfOptions::default(),
+            name: String::new(),
+        };
+        drop(panel);
+        assert!(!pdf.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orbit-test-{tag}-{}", random_name()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

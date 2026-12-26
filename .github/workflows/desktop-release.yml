@@ -1,0 +1,173 @@
+name: Desktop release (draft prerelease)
+# Builds the Windows x64 zip and the macOS arm64 app, then attaches them, with
+# SHA256SUMS, to a DRAFT prerelease. Nothing is published: a human reviews the
+# draft and presses Publish. No signing secrets are used (unsigned / ad-hoc).
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to use for the draft (e.g. v0.1.0-preview.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Keep LF line endings (patches must apply)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+      - name: Test Windows packaging script
+        run: python scripts/test_package_windows.py
+      - name: Select product name
+        run: |
+          $name = python scripts/package_windows.py --print-product-name
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "PRODUCT_NAME=$name" >> $env:GITHUB_ENV
+      - name: Fetch and verify pinned CEF standard distribution
+        run: |
+          $cef = python scripts/package_windows.py --download "$env:RUNNER_TEMP/cef"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CEF_ROOT=$cef" >> $env:GITHUB_ENV
+      - name: Vendor patched gpui
+        shell: bash
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        run: bash scripts/vendor-gpui.sh
+      - name: Build Windows release cdylib and helper
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS_PATH=%%i"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
+          where ninja >nul 2>&1 || choco install -y --no-progress ninja
+          cargo build --locked --release -p orbit-browser --lib --target x86_64-pc-windows-msvc || exit /b 1
+          dumpbin /exports target\x86_64-pc-windows-msvc\release\orbit_browser.dll | findstr /C:"RunWinMain" || exit /b 1
+          cl /nologo /O2 /MT /LD /I"%CEF_ROOT%" app\windows\helper.c /Fo:target\x86_64-pc-windows-msvc\release\orbit_browser_helper.obj /Fe:target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll /link /OPT:REF /OPT:ICF "%CEF_ROOT%\Release\libcef.lib" || exit /b 1
+          dumpbin /exports target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll | findstr /C:"RunWinMain" || exit /b 1
+          dumpbin /imports target\x86_64-pc-windows-msvc\release\orbit_browser_helper.dll > target\x86_64-pc-windows-msvc\release\helper_imports.txt || exit /b 1
+          findstr /I /C:"USER32.dll" /C:"GDI32.dll" target\x86_64-pc-windows-msvc\release\helper_imports.txt >nul && (echo ERROR: helper DLL must not import USER32.dll or GDI32.dll & type target\x86_64-pc-windows-msvc\release\helper_imports.txt & exit /b 1)
+          exit /b 0
+      - name: Package Windows portable zip
+        run: |
+          python scripts/package_windows.py --dll target/x86_64-pc-windows-msvc/release/orbit_browser.dll --helper-dll target/x86_64-pc-windows-msvc/release/orbit_browser_helper.dll --cef-root "$env:CEF_ROOT" --out dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check the zip exists
+        run: |
+          $zips = Get-ChildItem dist -Filter *.zip
+          if (-not $zips) { Write-Error "no zip produced in desktop/dist"; exit 1 }
+          $zips | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows-x64
+          path: desktop/dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  macos:
+    runs-on: macos-latest   # Apple Silicon (arm64)
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+      - name: Tools
+        run: brew install cmake ninja
+      - name: Vendor patched gpui
+        run: bash scripts/vendor-gpui.sh
+      - name: Build release bundle (stock CEF, unsigned)
+        run: |
+          export CXXFLAGS="-nostdinc++ -isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"
+          # --allow-stock-cef: the preview ships stock CEF (no H.264/AAC); stated in the notes.
+          cargo run --locked -p xtask -- release --allow-stock-cef
+      - name: Ad-hoc sign
+        run: cargo run --locked -p xtask -- sign --ad-hoc
+      - name: Zip and disk image
+        run: |
+          set -euo pipefail
+          app=$(ls -d target/release-bundle/*.app | head -n 1)
+          test -d "$app" || { echo "no .app in target/release-bundle"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          mkdir -p dist
+          base=$(basename "$app" .app)
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${base}-macos-arm64.zip"
+          # Plain (non-notarized) dmg with an Applications link.
+          stage=$(mktemp -d)
+          ditto "$app" "$stage/$(basename "$app")"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "$base" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "dist/${base}-macos-arm64.dmg"
+          ls -l dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos-arm64
+          path: desktop/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  draft-release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # create the draft release; nothing is published
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Tag-pinned (not SHA-pinned) because the SHA could not be verified offline; pin it in review.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd assets
+          ls -l
+          [ "$(ls -1 | wc -l)" -ge 3 ] || { echo "expected Windows zip + macOS zip + dmg"; exit 1; }
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release notes
+        run: |
+          sed -e "s#@REPO@#${GITHUB_REPOSITORY}#" -e "s#@TAG@#${RELEASE_TAG}#" \
+            .github/release/preview-notes.md > notes.md
+      - name: Create draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite."; exit 1
+          fi
+          gh release create "$RELEASE_TAG" assets/* \
+            --draft --prerelease --target "$GITHUB_SHA" \
+            --title "Rust Browser $RELEASE_TAG (unsigned preview)" \
+            --generate-notes --notes-file notes.md
+          echo "Draft created: review and publish it on the Releases page." >> "$GITHUB_STEP_SUMMARY"

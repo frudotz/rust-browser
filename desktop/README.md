@@ -12,6 +12,44 @@ Chromium's, and the sidebar and everything around the page are gpui's.
 Started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
 Icons are [Tabler Icons](https://tabler.io/icons) v3.49.0 (MIT, see `app/assets/icons/LICENSE`).
 
+## Rust Browser preview
+
+First public preview (`v0.1.0-preview.1`) of the desktop shell: a Rust + gpui
+window around Chromium (CEF), with a sidebar of Spaces and tabs, a command bar
+and Manifest V3 extensions. See [CHANGELOG.md](../CHANGELOG.md).
+
+**Install.** Download from the GitHub Releases page and check `SHA256SUMS`.
+The builds are **unsigned**, so the OS warns once:
+
+- **Windows x64:** unzip `Rust Browser-windows-x64.zip` to a normal folder and
+  run the exe. SmartScreen: **More info**, **Run anyway**.
+- **macOS (Apple Silicon):** open the `.dmg` (or unzip), drag the app to
+  Applications, then right-click, **Open**. If blocked: System Settings,
+  Privacy & Security, **Open Anyway**, or
+  `xattr -dr com.apple.quarantine "/Applications/Rust Browser.app"`.
+
+**Known limitations.**
+
+- No Linux build yet.
+- Pointer lock is emulated and unverified in games.
+- No auto-update yet: install new previews by hand.
+- The goal of using about 50% of Chrome's RAM is unverified.
+- The name "Rust Browser" is temporary (`app/src/brand.rs`).
+- The macOS build uses stock CEF: no H.264/AAC (see [docs/codecs.md](docs/codecs.md)).
+
+**License.** The shell in `desktop/` is GPL-3.0 and based on
+[Orbit](https://github.com/emilnator/orbit) (see `UPSTREAM.md` and `LICENSE`).
+The browser core elsewhere in this repository is MIT OR Apache-2.0.
+
+**Logs and data.** Windows: `%LOCALAPPDATA%\Rust Browser\logs` (older builds used
+`%LOCALAPPDATA%\Orbit Browser\logs`; they are moved on first start). macOS:
+`~/Library/Logs/Rust Browser`. The profile folder deliberately keeps the legacy
+name `Orbit Browser` (`%LOCALAPPDATA%\Orbit Browser\profile`,
+`~/Library/Application Support/Orbit Browser`) so existing profiles keep working.
+
+**Reporting bugs.** Open a GitHub issue with the version, OS, steps to
+reproduce, and the newest files from the logs folder above.
+
 - [docs/release.md](docs/release.md): release builds, signing, notarizing, the
   Keychain switch, updates, bumping CEF, passkeys.
 - [docs/codecs.md](docs/codecs.md): building CEF with H.264, AAC and HEVC.

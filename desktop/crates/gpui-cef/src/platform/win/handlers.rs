@@ -9,6 +9,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
+    time::Instant,
 };
 
 use cef::{rc::Rc as _, *};
@@ -17,9 +18,9 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
     UI::{
-        Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus},
+        Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, GetFocus, SetFocus, VK_LBUTTON},
         WindowsAndMessaging::{
-            ClipCursor, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
+            ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW,
             SetWindowPos, ShowWindow, GWL_STYLE, HWND_TOP, SC_CLOSE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_SYSCOMMAND, WS_CLIPCHILDREN,
@@ -171,6 +172,9 @@ pub(crate) struct Shared {
     page_got_focus: Cell<bool>,
     pointer_locked: Cell<bool>,
     pointer_lock_dirty: Cell<bool>,
+    /// Per-tab secret authenticating pointer-lock console markers.
+    lock_nonce: String,
+    lock_policy: RefCell<crate::pointer_lock::LockPolicy>,
     bounds: Cell<Option<PhysicalRect>>,
     corner_radius: Cell<f32>,
     scale_factor: Cell<f32>,
@@ -257,6 +261,8 @@ impl Shared {
             page_got_focus: Cell::new(false),
             pointer_locked: Cell::new(false),
             pointer_lock_dirty: Cell::new(false),
+            lock_nonce: crate::pointer_lock::generate_nonce(),
+            lock_policy: RefCell::new(Default::default()),
             bounds: Cell::new(None),
             corner_radius: Cell::new(corner_radius.max(0.)),
             scale_factor: Cell::new(if scale_factor.is_finite() && scale_factor > 0. {
@@ -609,29 +615,103 @@ impl Shared {
         }
     }
 
-    /// Confines the OS cursor to the view while the page holds an emulated
-    /// pointer lock; releases it whenever the view loses focus, hides or closes.
-    fn apply_pointer_lock(&self) {
+    /// Whether this tab may hold a pointer lock right now: focused, visible,
+    /// open, and its window is the foreground window.
+    fn lock_eligible(&self) -> bool {
         let child = self.child_hwnd.get();
-        let active = self.pointer_locked.get()
-            && child != 0
+        let parent = self.parent_hwnd.get();
+        // SAFETY: read-only UI-thread query.
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        child != 0
             && self.wants_focus.get()
             && !self.hidden.get()
-            && !self.closing.get();
+            && !self.closing.get()
+            && parent != 0
+            && foreground == parent
+    }
+
+    /// Records user activation delivered to this browser (key down).
+    pub(crate) fn note_user_activation(&self) {
+        self.lock_policy.borrow_mut().note_activation(Instant::now());
+    }
+
+    /// Host-side release, independent of page state.
+    pub(crate) fn release_pointer_lock(&self) {
+        self.pointer_locked.set(false);
+        if self.lock_policy.borrow().is_locked() {
+            self.lock_policy.borrow_mut().release();
+            self.pointer_lock_dirty.set(true);
+            pump::schedule(0);
+        }
+    }
+
+    /// Whether the left button is down with the cursor over this view; mouse
+    /// input goes straight to the CEF child window, so it is sampled here.
+    fn mouse_activation_now(&self) -> bool {
+        let child = self.child_hwnd.get();
+        if child == 0 {
+            return false;
+        }
+        // SAFETY: UI-thread Win32 queries on the live CEF child HWND.
+        unsafe {
+            if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) == 0 {
+                return false;
+            }
+            let mut rect = RECT::default();
+            let mut pt = Default::default();
+            GetWindowRect(HWND(child as *mut c_void), &mut rect).is_ok()
+                && GetCursorPos(&mut pt).is_ok()
+                && pt.x >= rect.left
+                && pt.x < rect.right
+                && pt.y >= rect.top
+                && pt.y < rect.bottom
+        }
+    }
+
+    /// Confines the OS cursor to the view while the page holds an authenticated,
+    /// user-activated pointer lock. The host drops it on focus loss, hide, tab
+    /// switch, close, navigation or after the time cap, whatever the page says.
+    fn apply_pointer_lock(&self) {
+        let eligible = self.lock_eligible();
+        let was_locked = self.lock_policy.borrow().is_locked();
+        let expired = self
+            .lock_policy
+            .borrow_mut()
+            .must_release(Instant::now(), eligible);
+        let active = was_locked && !expired && self.pointer_locked.get();
         // SAFETY: UI-thread Win32 calls on the live CEF child HWND.
         unsafe {
             if active {
                 let mut rect = RECT::default();
-                if GetWindowRect(HWND(child as *mut c_void), &mut rect).is_ok() {
+                if GetWindowRect(HWND(self.child_hwnd.get() as *mut c_void), &mut rect).is_ok() {
                     let _ = ClipCursor(Some(&rect as *const RECT));
                 }
             } else {
                 let _ = ClipCursor(None);
             }
         }
-        if !active {
+        if active {
+            // Re-check the time cap even if nothing else wakes the pump.
+            pump::schedule(1000);
+        } else if was_locked {
+            self.lock_policy.borrow_mut().release();
             self.pointer_locked.set(false);
+            // Best effort: tell the page. Host release above does not depend on it.
+            if let Some(frame) = self
+                .browser
+                .borrow()
+                .as_ref()
+                .and_then(|browser| browser.main_frame())
+            {
+                let code = CefString::from("try{document.exitPointerLock()}catch(e){}");
+                frame.execute_java_script(Some(&code), None, 0);
+            }
         }
+    }
+
+    /// Shim source carrying this tab's secret nonce.
+    pub(crate) fn pointer_lock_shim(&self) -> String {
+        crate::pointer_lock::shim_source(super::input::POINTER_LOCK_SHIM, &self.lock_nonce)
     }
 
     fn apply_focus(&self) {
@@ -852,6 +932,7 @@ impl Shared {
             "gpui-cef (win): on_load_start child_hwnd=0x{:x} url={url:?}",
             self.child_hwnd.get()
         );
+        self.release_pointer_lock();
         *self.load_started_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
             self.set_url(url);
@@ -905,6 +986,7 @@ impl Shared {
             "gpui-cef (win): on_address_change child_hwnd=0x{:x} url={url:?}",
             self.child_hwnd.get()
         );
+        self.release_pointer_lock();
         self.address_changes
             .set(self.address_changes.get().saturating_add(1));
         self.set_url(url);
@@ -977,11 +1059,33 @@ impl Shared {
     pub(crate) fn push_message(&self, line: &str, source: &str) -> bool {
         self.console_messages
             .set(self.console_messages.get().saturating_add(1));
-        if let Some(locked) = super::input::parse_pointer_lock_marker(line) {
-            self.pointer_locked.set(locked);
-            self.pointer_lock_dirty.set(true);
-            pump::schedule(0);
-            return true;
+        match crate::pointer_lock::parse_marker(line, &self.lock_nonce) {
+            Ok(true) => {
+                if self.mouse_activation_now() {
+                    self.note_user_activation();
+                }
+                let granted = self
+                    .lock_policy
+                    .borrow_mut()
+                    .request_lock(Instant::now(), self.lock_eligible());
+                if granted {
+                    self.pointer_locked.set(true);
+                } else {
+                    log::warn!("gpui-cef (win): pointer-lock request denied (no recent user activation or tab not focused/visible)");
+                }
+                self.pointer_lock_dirty.set(true);
+                pump::schedule(0);
+                return true;
+            }
+            Ok(false) => {
+                self.release_pointer_lock();
+                return true;
+            }
+            Err(crate::pointer_lock::MarkerError::Rejected) => {
+                log::warn!("gpui-cef (win): rejected malformed or unauthenticated pointer-lock marker");
+                return true;
+            }
+            Err(crate::pointer_lock::MarkerError::NotMarker) => {}
         }
         let page_url = self.url();
         let Some(payload) =
@@ -1316,6 +1420,12 @@ wrap_keyboard_handler! {
             if event.type_ != KeyEventType::RAWKEYDOWN {
                 return 0;
             }
+            if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
+                // Host-side release: works even if the page ignores Esc.
+                self.shared.release_pointer_lock();
+            } else {
+                self.shared.note_user_activation();
+            }
             // Alloy pages have no browser chrome to exit fullscreen on Esc.
             if super::input::is_plain_escape(event.modifiers, event.windows_key_code) {
                 let host = browser.and_then(|browser| browser.host());
@@ -1447,7 +1557,7 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             if let Some(frame) = frame {
-                let code = CefString::from(super::input::POINTER_LOCK_SHIM);
+                let code = CefString::from(self.shared.pointer_lock_shim().as_str());
                 frame.execute_java_script(Some(&code), None, 0);
                 if frame.is_main() != 0 {
                     let url = CefStringUtf16::from(&frame.url()).to_string();

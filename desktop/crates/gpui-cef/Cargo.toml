@@ -41,6 +41,8 @@ url = "2"
 cef.workspace = true
 # Kept temporarily so Cargo.lock stays unchanged for --locked until WP-1 drops wry.
 wry = "0.56"
+# 128-bit per-tab nonce authenticating the pointer-lock console channel.
+getrandom = "0.3"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",

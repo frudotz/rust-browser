@@ -40,6 +40,33 @@ pub const EXPERIMENTAL: &[&str] = &["agents"];
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
 
+/// How eagerly idle tabs are put to sleep to save memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MemorySaver {
+    /// Only the idle-time limit; none of the resource governor's protections
+    /// or pressure rules.
+    Off,
+    #[default]
+    Moderate,
+    Aggressive,
+}
+
+impl MemorySaver {
+    pub const ALL: [MemorySaver; 3] = [Self::Off, Self::Moderate, Self::Aggressive];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Moderate => "moderate",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// A built-in engine's id, or `custom`.
@@ -61,6 +88,8 @@ pub struct Settings {
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
     pub tab_sleep_minutes: Option<u64>,
+    /// Memory saver: how the resource governor treats idle tabs.
+    pub memory_saver: MemorySaver,
     /// Whether a video being watched floats when its tab is left.
     pub float_videos: bool,
     /// Whether agents outside Orbit may use it: Orbit then listens on its
@@ -73,6 +102,11 @@ pub struct Settings {
     pub onboarded: bool,
     /// Which of [`crate::app_icon::ICONS`] the Dock shows.
     pub app_icon: String,
+    /// Which of [`crate::theme::Theme`] the UI wears, by id.
+    pub theme: String,
+    /// Which of [`crate::layout::Layout`] the browser window is arranged in,
+    /// by id.
+    pub layout: String,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -96,11 +130,14 @@ impl Default for Settings {
             do_not_track: false,
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
+            memory_saver: MemorySaver::default(),
             float_videos: true,
             agents: false,
             link_routes: Vec::new(),
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
+            theme: crate::theme::Theme::default().id().into(),
+            layout: crate::layout::Layout::default().id().into(),
             usage_counts: None,
         }
     }
@@ -211,6 +248,9 @@ impl Settings {
                 settings.tab_sleep_minutes = minutes;
             }
         }
+        if let Some(level) = value["memory_saver"].as_str().and_then(MemorySaver::parse) {
+            settings.memory_saver = level;
+        }
         settings.float_videos = boolean("float_videos", settings.float_videos);
         settings.agents = boolean("agents", settings.agents);
         if let Some(routes) = routes_from(&value["link_routes"]) {
@@ -220,8 +260,24 @@ impl Settings {
         if let Some(icon) = value["app_icon"].as_str().and_then(crate::app_icon::find) {
             settings.app_icon = icon.id.to_string();
         }
+        if let Some(theme) = value["theme"].as_str().and_then(crate::theme::Theme::find) {
+            settings.theme = theme.id().to_string();
+        }
+        if let Some(layout) = value["layout"].as_str().and_then(crate::layout::Layout::find) {
+            settings.layout = layout.id().to_string();
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
+    }
+
+    /// The theme chosen, System if the file named one that is gone.
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::Theme::find(&self.theme).unwrap_or_default()
+    }
+
+    /// The layout chosen, the sidebar if the file named one that is gone.
+    pub fn layout(&self) -> crate::layout::Layout {
+        crate::layout::Layout::find(&self.layout).unwrap_or_default()
     }
 
     pub fn to_json(&self) -> Value {
@@ -248,11 +304,14 @@ impl Settings {
             "do_not_track": self.do_not_track,
             "today_archive_hours": self.today_archive_hours,
             "tab_sleep_minutes": self.tab_sleep_minutes,
+            "memory_saver": self.memory_saver.as_str(),
             "float_videos": self.float_videos,
             "agents": self.agents,
             "link_routes": routes_json(&self.link_routes),
             "onboarded": self.onboarded,
             "app_icon": self.app_icon,
+            "theme": self.theme,
+            "layout": self.layout,
             "usage_counts": self.usage_counts,
         })
     }
@@ -309,12 +368,26 @@ impl Settings {
                 next.tab_sleep_minutes =
                     choice_from(value, TAB_SLEEP_CHOICES).ok_or_else(invalid)?;
             }
+            "memory_saver" => {
+                next.memory_saver = value
+                    .as_str()
+                    .and_then(MemorySaver::parse)
+                    .ok_or_else(invalid)?;
+            }
             "float_videos" => next.float_videos = flag()?,
             "agents" => next.agents = flag()?,
             "usage_counts" => next.usage_counts = Some(flag()?),
             "app_icon" => {
                 let icon = value.as_str().and_then(crate::app_icon::find);
                 next.app_icon = icon.ok_or_else(invalid)?.id.to_string();
+            }
+            "theme" => {
+                let theme = value.as_str().and_then(crate::theme::Theme::find);
+                next.theme = theme.ok_or_else(invalid)?.id().to_string();
+            }
+            "layout" => {
+                let layout = value.as_str().and_then(crate::layout::Layout::find);
+                next.layout = layout.ok_or_else(invalid)?.id().to_string();
             }
             "link_routes" => {
                 next.link_routes = routes_from(value)
@@ -359,8 +432,11 @@ pub fn choices() -> Value {
     json!({
         "engines": engines,
         "app_icons": icons,
+        "themes": crate::theme::choices(),
+        "layouts": crate::layout::choices(),
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
+        "memory_saver": MemorySaver::ALL.map(MemorySaver::as_str),
     })
 }
 
@@ -467,6 +543,7 @@ mod tests {
             do_not_track: true,
             today_archive_hours: None,
             tab_sleep_minutes: Some(60),
+            memory_saver: MemorySaver::Aggressive,
             float_videos: false,
             agents: true,
             link_routes: vec![LinkRoute {
@@ -475,11 +552,52 @@ mod tests {
             }],
             onboarded: true,
             app_icon: "cyber".into(),
+            theme: "neon".into(),
+            layout: "topbar".into(),
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
         assert_eq!(read_from(&path), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_layout_is_chosen_stored_and_defaults_to_the_sidebar() {
+        assert_eq!(Settings::default().layout(), crate::layout::Layout::Sidebar);
+        let top = Settings::default()
+            .with_change("layout", &json!("topbar"))
+            .unwrap();
+        assert_eq!(top.layout(), crate::layout::Layout::Topbar);
+        assert_eq!(top.to_json()["layout"], "topbar");
+        // It survives being written and read back.
+        assert_eq!(Settings::from_json(&top.to_json()).layout, "topbar");
+        // Back again.
+        let side = top.with_change("layout", &json!("sidebar")).unwrap();
+        assert_eq!(side.layout(), crate::layout::Layout::Sidebar);
+        // A layout from the future, or nonsense, falls back to the default
+        // and leaves the rest of the file alone.
+        let unknown = Settings::from_json(&json!({ "layout": "ribbon", "float_videos": false }));
+        assert_eq!(unknown.layout(), crate::layout::Layout::Sidebar);
+        assert!(!unknown.float_videos);
+        assert_eq!(
+            Settings::from_json(&json!({ "layout": 3 })).layout(),
+            crate::layout::Layout::Sidebar
+        );
+        // A file from before layouts existed has the default.
+        assert_eq!(Settings::from_json(&json!({})).layout, "sidebar");
+        assert_eq!(choices()["layouts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_theme_is_chosen_stored_and_defaults_to_system() {
+        assert_eq!(Settings::default().theme(), crate::theme::Theme::System);
+        let neon = Settings::default().with_change("theme", &json!("neon")).unwrap();
+        assert_eq!(neon.theme(), crate::theme::Theme::Neon);
+        assert_eq!(Settings::from_json(&neon.to_json()), neon);
+        // A theme from the future falls back to the default.
+        let unknown = Settings::from_json(&json!({ "theme": "sepia" }));
+        assert_eq!(unknown.theme(), crate::theme::Theme::System);
+        assert_eq!(choices()["themes"].as_array().unwrap().len(), 5);
     }
 
     #[test]
@@ -557,6 +675,19 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_saver_defaults_to_moderate_and_takes_only_known_levels() {
+        assert_eq!(Settings::default().memory_saver, MemorySaver::Moderate);
+        let bad = Settings::from_json(&json!({ "memory_saver": "turbo" }));
+        assert_eq!(bad.memory_saver, MemorySaver::Moderate);
+        let set = Settings::default()
+            .with_change("memory_saver", &json!("aggressive"))
+            .unwrap();
+        assert_eq!(set.memory_saver, MemorySaver::Aggressive);
+        assert_eq!(set.to_json()["memory_saver"], "aggressive");
+        assert!(Settings::default().with_change("memory_saver", &json!(3)).is_err());
+    }
+
+    #[test]
     fn a_custom_engine_without_an_address_is_not_chosen() {
         let settings = Settings::from_json(&json!({ "search_engine": "custom" }));
         assert_eq!(settings.search_engine, "google");
@@ -613,6 +744,11 @@ mod tests {
         assert!(refused("agents", json!("on")));
         assert!(refused("app_icon", json!("rainbow")));
         assert!(refused("app_icon", json!(3)));
+        assert!(refused("theme", json!("sepia")));
+        assert!(refused("theme", json!(1)));
+        assert!(refused("layout", json!("tabs-on-the-moon")));
+        assert!(refused("layout", json!(2)));
+        assert!(refused("layout", json!("Topbar")));
         assert!(refused("search_engine", json!("altavista")));
         assert!(refused("search_engine", json!("custom")));
         assert!(refused("today_archive_hours", json!(13)));

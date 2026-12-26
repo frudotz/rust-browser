@@ -11,13 +11,23 @@
 //! it plays and text typed into its forms keep it awake, as far as its own
 //! document can tell: `<audio>` and `<video>`, not Web Audio, and not iframes
 //! from other sites. No answer by the next look counts as nothing to lose.
+//!
+//! What may sleep, and how soon, is the memory saver's call (see
+//! `sleep_policy`, which asks the resource governor): it also keeps awake tabs
+//! that play sound, download or are pinned, and shortens the limits when the
+//! browser's memory runs high.
 
 use std::{collections::HashSet, time::Duration};
 
 use gpui::{App, Context};
 
-use super::BrowserWindow;
-use crate::{notifications::Permission, page_channel::origin_of, session::unix_now};
+use super::{
+    sleep_policy::{pressure_for, Decision, Policy, Signals},
+    BrowserWindow,
+};
+use crate::{
+    downloads::Downloads, notifications::Permission, page_channel::origin_of, session::unix_now,
+};
 
 /// How often a window looks over its tabs.
 const TICK: Duration = Duration::from_secs(60);
@@ -57,6 +67,10 @@ struct TabUse {
     /// Its site may show notifications, which only an open page can.
     notifies: bool,
     crashed: bool,
+    /// Sound is playing from the page.
+    playing_audio: bool,
+    /// A download from the page's site is running.
+    downloading: bool,
     last_used: u64,
 }
 
@@ -68,6 +82,20 @@ impl TabUse {
 }
 
 impl TabUse {
+    fn signals(&self) -> Signals {
+        Signals {
+            in_use: self.in_use,
+            pinned: self.pinned,
+            playing_audio: self.playing_audio,
+            capture: self.in_call,
+            downloading: self.downloading,
+            // Typed text comes from the page's answer, asked before sleeping.
+            unsaved_input: false,
+            notifies: self.notifies,
+            crashed: self.crashed,
+        }
+    }
+
     fn unused_for(&self, limit: Duration, now: u64) -> bool {
         now.saturating_sub(self.last_used) >= limit.as_secs()
     }
@@ -85,10 +113,13 @@ fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
 
 /// The loaded tabs that could be unloaded. A crashed tab is left, so its row
 /// keeps saying what happened to it.
-fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
+fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64, policy: Policy) -> Vec<u64> {
     tabs.iter()
         .filter(|tab| tab.loaded && !tab.stays_awake())
-        .filter(|tab| tab.unused_for(limit, now))
+        .filter(|tab| {
+            let idle = Duration::from_secs(now.saturating_sub(tab.last_used));
+            policy.decide(&tab.signals(), idle, limit) == Decision::Discard
+        })
         .map(|tab| tab.id)
         .collect()
 }
@@ -97,7 +128,7 @@ fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
 /// sleep before their time. Tabs in use count among the most recent, as they
 /// are. Pinned tabs and favorites neither count nor sleep early, and nor do
 /// tabs that show notifications, which never sleep.
-fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
+fn over_the_cap(tabs: &[TabUse], policy: Policy) -> Vec<u64> {
     let mut loaded: Vec<&TabUse> = tabs
         .iter()
         .filter(|tab| tab.loaded && !tab.pinned && !tab.notifies)
@@ -105,8 +136,8 @@ fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
     loaded.sort_by_key(|tab| (!tab.in_use, std::cmp::Reverse(tab.last_used)));
     loaded
         .into_iter()
-        .skip(MOST_AWAKE)
-        .filter(|tab| !tab.stays_awake())
+        .skip(policy.cap(MOST_AWAKE))
+        .filter(|tab| !tab.stays_awake() && policy.may_sleep(&tab.signals()))
         .map(|tab| tab.id)
         .collect()
 }
@@ -124,6 +155,12 @@ impl BrowserWindow {
     }
 
     fn tab_uses(&self, cx: &App) -> Vec<TabUse> {
+        let downloading: Vec<String> = Downloads::global(cx)
+            .read(cx)
+            .list()
+            .active_urls()
+            .filter_map(origin_of)
+            .collect();
         self.all_tabs()
             .map(|tab| TabUse {
                 id: tab.id,
@@ -146,6 +183,11 @@ impl BrowserWindow {
                     })
                 }),
                 crashed: tab.crashed.is_some(),
+                playing_audio: self.page_ui.audio.is_playing(tab.id),
+                downloading: tab.webview.as_ref().is_some_and(|webview| {
+                    origin_of(&webview.read(cx).url())
+                        .is_some_and(|origin| downloading.contains(&origin))
+                }),
                 last_used: tab.last_used,
             })
             .collect()
@@ -177,13 +219,15 @@ impl BrowserWindow {
             }
             self.archive_tabs(archived, now, cx);
         }
+        let level = crate::settings::current().memory_saver;
+        let policy = self.sleep_policy(level);
         let Some(minutes) = crate::settings::current().tab_sleep_minutes else {
             return;
         };
         let limit = Duration::from_secs(minutes.saturating_mul(60));
         let uses = self.tab_uses(cx);
-        let mut sleepy = to_sleep(&uses, limit, now);
-        for id in over_the_cap(&uses) {
+        let mut sleepy = to_sleep(&uses, limit, now, policy);
+        for id in over_the_cap(&uses, policy) {
             if !sleepy.contains(&id) {
                 sleepy.push(id);
             }
@@ -198,6 +242,23 @@ impl BrowserWindow {
                 self.ask_if_idle(id, cx);
             }
         }
+    }
+
+    /// The memory saver's policy for this look: its level, and the pressure the
+    /// browser's whole memory footprint means at that level. With
+    /// `RB_MEM_LOG=1`, also logs that footprint and how many tabs sleep.
+    fn sleep_policy(&self, level: crate::settings::MemorySaver) -> Policy {
+        let logging = crate::memory::logging_enabled();
+        let footprint = (logging || level != crate::settings::MemorySaver::Off)
+            .then(crate::memory::tree_footprint_bytes)
+            .flatten();
+        if logging {
+            let loaded = self.all_tabs().filter(|tab| tab.webview.is_some()).count();
+            let sleeping = self.all_tabs().count() - loaded;
+            log::info!(target: "memory", "{} saver={}", crate::memory::log_line(footprint, sleeping, loaded), level.as_str());
+        }
+        let pressure = pressure_for(level, footprint.map_or(0, |bytes| bytes / 1_048_576));
+        Policy { level, pressure }
     }
 
     /// How long a Today tab can go unused. A private window keeps its tabs:
@@ -299,6 +360,11 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
     const NOW: u64 = 1_800_000_000;
+    /// The saver off and memory normal: Orbit's own rules alone.
+    const LEGACY: Policy = Policy {
+        level: crate::settings::MemorySaver::Off,
+        pressure: rb_tab_governor::MemoryPressure::Normal,
+    };
 
     /// A loaded Today tab in the background, last used `hours` ago.
     fn tab(id: u64, hours: u64) -> TabUse {
@@ -310,6 +376,8 @@ mod tests {
             in_call: false,
             notifies: false,
             crashed: false,
+            playing_audio: false,
+            downloading: false,
             last_used: NOW - hours * 3600,
         }
     }
@@ -352,7 +420,7 @@ mod tests {
     fn a_clock_set_back_makes_nothing_look_old() {
         let tabs = [tab(1, 0)];
         assert!(to_archive(&tabs, HOUR, NOW - 3600).is_empty());
-        assert!(to_sleep(&tabs, HOUR, NOW - 3600).is_empty());
+        assert!(to_sleep(&tabs, HOUR, NOW - 3600, LEGACY).is_empty());
     }
 
     #[test]
@@ -370,7 +438,7 @@ mod tests {
                 ..tab(4, 2)
             },
         ];
-        assert_eq!(to_sleep(&tabs, HOUR, NOW), [1, 2]);
+        assert_eq!(to_sleep(&tabs, HOUR, NOW, LEGACY), [1, 2]);
     }
 
     #[test]
@@ -386,7 +454,7 @@ mod tests {
                 ..tab(2, 99)
             },
         ];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR, NOW, LEGACY).is_empty());
     }
 
     #[test]
@@ -395,10 +463,10 @@ mod tests {
         for notifying in &mut tabs[10..] {
             notifying.notifies = true;
         }
-        assert!(over_the_cap(&tabs).is_empty());
+        assert!(over_the_cap(&tabs, LEGACY).is_empty());
         tabs[0].notifies = true;
         tabs.push(tab(13, 13));
-        assert!(over_the_cap(&tabs).is_empty());
+        assert!(over_the_cap(&tabs, LEGACY).is_empty());
     }
 
     #[test]
@@ -413,7 +481,7 @@ mod tests {
                 ..tab(2, 99)
             },
         ];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR, NOW, LEGACY).is_empty());
     }
 
     #[test]
@@ -422,7 +490,7 @@ mod tests {
             loaded: false,
             ..tab(1, 99)
         }];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR, NOW, LEGACY).is_empty());
     }
 
     #[test]
@@ -431,21 +499,21 @@ mod tests {
             crashed: true,
             ..tab(1, 99)
         }];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR, NOW, LEGACY).is_empty());
     }
 
     #[test]
     fn past_the_cap_the_least_recently_used_sleep_early() {
         let tabs: Vec<TabUse> = (0..13).map(|id| tab(id, id)).collect();
-        assert_eq!(over_the_cap(&tabs), [10, 11, 12]);
-        assert!(over_the_cap(&tabs[..10]).is_empty());
+        assert_eq!(over_the_cap(&tabs, LEGACY), [10, 11, 12]);
+        assert!(over_the_cap(&tabs[..10], LEGACY).is_empty());
     }
 
     #[test]
     fn sleeping_tabs_do_not_count_toward_the_cap() {
         let mut tabs: Vec<TabUse> = (0..11).map(|id| tab(id, id)).collect();
         tabs[0].loaded = false;
-        assert!(over_the_cap(&tabs).is_empty());
+        assert!(over_the_cap(&tabs, LEGACY).is_empty());
     }
 
     #[test]
@@ -454,12 +522,12 @@ mod tests {
         for pinned in &mut tabs[10..] {
             pinned.pinned = true;
         }
-        assert!(over_the_cap(&tabs).is_empty());
+        assert!(over_the_cap(&tabs, LEGACY).is_empty());
         tabs[0].pinned = true;
         tabs.push(tab(13, 13));
-        assert!(over_the_cap(&tabs).is_empty());
+        assert!(over_the_cap(&tabs, LEGACY).is_empty());
         tabs.push(tab(14, 14));
-        assert_eq!(over_the_cap(&tabs), [14]);
+        assert_eq!(over_the_cap(&tabs, LEGACY), [14]);
     }
 
     #[test]
@@ -469,7 +537,27 @@ mod tests {
         tabs[12].in_call = true;
         tabs[11].crashed = true;
         // The tab in use takes a place among the ten, pushing 9 out.
-        assert_eq!(over_the_cap(&tabs), [9, 10]);
+        assert_eq!(over_the_cap(&tabs, LEGACY), [9, 10]);
+    }
+
+    #[test]
+    fn the_saver_keeps_sound_downloads_and_pins_awake_and_trims_under_pressure() {
+        let moderate = Policy {
+            level: crate::settings::MemorySaver::Moderate,
+            pressure: rb_tab_governor::MemoryPressure::Normal,
+        };
+        let tabs = [
+            TabUse { playing_audio: true, ..tab(1, 2) },
+            TabUse { downloading: true, ..tab(2, 2) },
+            TabUse { pinned: true, ..tab(3, 2) },
+            tab(4, 2),
+        ];
+        assert_eq!(to_sleep(&tabs, HOUR, NOW, moderate), [4]);
+        assert_eq!(to_sleep(&tabs, HOUR, NOW, LEGACY), [1, 2, 3, 4]);
+        let critical = Policy { pressure: rb_tab_governor::MemoryPressure::Critical, ..moderate };
+        let tabs: Vec<TabUse> = (0..8).map(|id| tab(id, id)).collect();
+        assert!(over_the_cap(&tabs, moderate).is_empty());
+        assert_eq!(over_the_cap(&tabs, critical), [5, 6, 7]);
     }
 
     #[test]

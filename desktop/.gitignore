@@ -1,7 +1,7 @@
 target/
 
 # Recreated by scripts/vendor-gpui.sh
-vendor/
+vendor
 
 # The audit the work is run from: kept on the owner's machine, not in git.
 roadmap.html

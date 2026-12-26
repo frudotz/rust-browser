@@ -94,6 +94,23 @@
     </div>
   </section>
 
+  <h2 class="group" id="theme-title">Appearance</h2>
+  <span id="layout-title" hidden>Layout</span>
+  <section class="card">
+    <div class="row">
+      <div>
+        <div class="icons themes" id="themes" role="radiogroup" aria-labelledby="theme-title"></div>
+        <p class="note">The colors of the window. System follows your Mac or PC's light or dark setting.</p>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <div class="icons themes" id="layouts" role="radiogroup" aria-labelledby="layout-title"></div>
+        <p class="note">Where the tabs go. The sidebar keeps them beside the page; the top bar puts them in a strip above it. Both show the same tabs and spaces.</p>
+      </div>
+    </div>
+  </section>
+
   <h2 class="group" id="app-icon-title">App icon</h2>
   <section class="card">
     <div class="row">
@@ -152,6 +169,13 @@
     <div class="row">
       <div><label for="tab-sleep">Put idle tabs to sleep after</label></div>
       <select id="tab-sleep" data-choice="tab_sleep_minutes"></select>
+    </div>
+    <div class="row">
+      <div>
+        <label for="memory-saver">Memory saver</label>
+        <p class="note">Idle tabs sleep sooner when memory runs high. Tabs that play sound, are on a call, download a file, hold unsaved text, or are pinned stay awake.</p>
+      </div>
+      <select id="memory-saver" data-text-choice="memory_saver"></select>
     </div>
     <div class="row">
       <div>

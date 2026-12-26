@@ -1312,7 +1312,10 @@ mod linux_smoke {
                         SmokeStage::SendKeys { next_key, .. } => {
                             if let Some(&key_spec) = SMOKE_KEYS.get(*next_key) {
                                 if let Ok(keystroke) = Keystroke::parse(key_spec) {
-                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                    // Not `WindowHandle::update`: that leases the root
+                                    // `BrowserWindow`, and synchronous key dispatch runs its
+                                    // listeners, which update it again (double-lease panic).
+                                    let _ = AppContext::update_window(cx, window_handle.into(), |_, window, cx| {
                                         if let Some(view) = webview_weak.upgrade() {
                                             let focus = view.focus_handle(cx);
                                             if !focus.is_focused(window) {

@@ -511,9 +511,14 @@ fn change_setting(request: &Value, cx: &mut App) {
                 crate::app_icon::apply(&changed.app_icon);
             }
             let theme = changed.theme();
+            let changed_layout = changed.layout();
             settings::set(changed);
             if key == "theme" && crate::theme::set_current(theme) {
                 // Every window paints again in the new colors, no restart.
+                cx.refresh_windows();
+            }
+            // The windows are drawn again in the other layout, no restart.
+            if key == "layout" && crate::layout::set_current(changed_layout) {
                 cx.refresh_windows();
             }
             apply_privacy(cx);

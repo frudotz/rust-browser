@@ -75,6 +75,9 @@ pub struct Settings {
     pub app_icon: String,
     /// Which of [`crate::theme::Theme`] the UI wears, by id.
     pub theme: String,
+    /// Which of [`crate::layout::Layout`] the browser window is arranged in,
+    /// by id.
+    pub layout: String,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -104,6 +107,7 @@ impl Default for Settings {
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
             theme: crate::theme::Theme::default().id().into(),
+            layout: crate::layout::Layout::default().id().into(),
             usage_counts: None,
         }
     }
@@ -226,6 +230,9 @@ impl Settings {
         if let Some(theme) = value["theme"].as_str().and_then(crate::theme::Theme::find) {
             settings.theme = theme.id().to_string();
         }
+        if let Some(layout) = value["layout"].as_str().and_then(crate::layout::Layout::find) {
+            settings.layout = layout.id().to_string();
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
     }
@@ -233,6 +240,11 @@ impl Settings {
     /// The theme chosen, System if the file named one that is gone.
     pub fn theme(&self) -> crate::theme::Theme {
         crate::theme::Theme::find(&self.theme).unwrap_or_default()
+    }
+
+    /// The layout chosen, the sidebar if the file named one that is gone.
+    pub fn layout(&self) -> crate::layout::Layout {
+        crate::layout::Layout::find(&self.layout).unwrap_or_default()
     }
 
     pub fn to_json(&self) -> Value {
@@ -265,6 +277,7 @@ impl Settings {
             "onboarded": self.onboarded,
             "app_icon": self.app_icon,
             "theme": self.theme,
+            "layout": self.layout,
             "usage_counts": self.usage_counts,
         })
     }
@@ -332,6 +345,10 @@ impl Settings {
                 let theme = value.as_str().and_then(crate::theme::Theme::find);
                 next.theme = theme.ok_or_else(invalid)?.id().to_string();
             }
+            "layout" => {
+                let layout = value.as_str().and_then(crate::layout::Layout::find);
+                next.layout = layout.ok_or_else(invalid)?.id().to_string();
+            }
             "link_routes" => {
                 next.link_routes = routes_from(value)
                     .ok_or("A site is an address like github.com or github.com/acme")?;
@@ -376,6 +393,7 @@ pub fn choices() -> Value {
         "engines": engines,
         "app_icons": icons,
         "themes": crate::theme::choices(),
+        "layouts": crate::layout::choices(),
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
     })
@@ -493,11 +511,39 @@ mod tests {
             onboarded: true,
             app_icon: "cyber".into(),
             theme: "neon".into(),
+            layout: "topbar".into(),
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
         assert_eq!(read_from(&path), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_layout_is_chosen_stored_and_defaults_to_the_sidebar() {
+        assert_eq!(Settings::default().layout(), crate::layout::Layout::Sidebar);
+        let top = Settings::default()
+            .with_change("layout", &json!("topbar"))
+            .unwrap();
+        assert_eq!(top.layout(), crate::layout::Layout::Topbar);
+        assert_eq!(top.to_json()["layout"], "topbar");
+        // It survives being written and read back.
+        assert_eq!(Settings::from_json(&top.to_json()).layout, "topbar");
+        // Back again.
+        let side = top.with_change("layout", &json!("sidebar")).unwrap();
+        assert_eq!(side.layout(), crate::layout::Layout::Sidebar);
+        // A layout from the future, or nonsense, falls back to the default
+        // and leaves the rest of the file alone.
+        let unknown = Settings::from_json(&json!({ "layout": "ribbon", "float_videos": false }));
+        assert_eq!(unknown.layout(), crate::layout::Layout::Sidebar);
+        assert!(!unknown.float_videos);
+        assert_eq!(
+            Settings::from_json(&json!({ "layout": 3 })).layout(),
+            crate::layout::Layout::Sidebar
+        );
+        // A file from before layouts existed has the default.
+        assert_eq!(Settings::from_json(&json!({})).layout, "sidebar");
+        assert_eq!(choices()["layouts"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -645,6 +691,9 @@ mod tests {
         assert!(refused("app_icon", json!(3)));
         assert!(refused("theme", json!("sepia")));
         assert!(refused("theme", json!(1)));
+        assert!(refused("layout", json!("tabs-on-the-moon")));
+        assert!(refused("layout", json!(2)));
+        assert!(refused("layout", json!("Topbar")));
         assert!(refused("search_engine", json!("altavista")));
         assert!(refused("search_engine", json!("custom")));
         assert!(refused("today_archive_hours", json!(13)));

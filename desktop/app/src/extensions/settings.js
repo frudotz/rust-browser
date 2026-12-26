@@ -109,6 +109,21 @@ const showThemes = ({ theme: chosen }, themes) => {
   }));
 };
 
+// The layout: one button each, with a little drawing of where the tabs go.
+// Applied at once, in every window.
+const showLayouts = ({ layout: chosen }, layouts) => {
+  element('layouts').replaceChildren(...layouts.map(({ id, name }) => {
+    const button = orbit.node('button');
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(id === chosen));
+    const drawing = orbit.node('span', `swatch layout-${id}`);
+    drawing.append(orbit.node('i', 'tabs'), orbit.node('i', 'page'));
+    button.append(drawing, orbit.node('span', '', name));
+    button.onclick = () => set('layout', id);
+    return button;
+  }));
+};
+
 const showSites = (sites) => {
   element('sites-section').hidden = sites.length === 0;
   element('sites').replaceChildren(...sites.map(({ host, kind, permission, allowed }) => {
@@ -188,6 +203,7 @@ orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, 
   showRoutes(settings, spaces ?? []);
   showChoices(settings, choices);
   showThemes(settings, choices.themes);
+  showLayouts(settings, choices.layouts ?? []);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
   showAgents(settings, agentSpaces ?? [], tool);

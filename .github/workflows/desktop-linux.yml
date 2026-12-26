@@ -104,6 +104,12 @@ jobs:
       - name: Build orbit-browser and helper for headless smoke
         run: |
           cargo build --locked -p orbit-browser --bin orbit-browser --bin orbit-browser_helper
+          # download-cef leaves the CEF distribution outside target/debug; stage it
+          # next to the binaries so the $ORIGIN rpath resolves libcef.so.
+          CEF_SO="$(find target "$HOME/.local/share" -name libcef.so -type f 2>/dev/null | head -1)"
+          if [ -z "$CEF_SO" ]; then echo "ERROR: libcef.so not found after build" >&2; exit 1; fi
+          echo "CEF distribution: $(dirname "$CEF_SO")"
+          cp -a "$(dirname "$CEF_SO")"/. target/debug/
           readelf -d target/debug/orbit-browser | grep -F '$ORIGIN'
           readelf -d target/debug/orbit-browser_helper | grep -F '$ORIGIN'
           if ldd target/debug/libcef.so | grep "not found"; then

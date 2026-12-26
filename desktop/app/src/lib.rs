@@ -723,7 +723,7 @@ mod linux_smoke {
         time::{Duration, Instant},
     };
 
-    use gpui::{App, Focusable as _, KeyUpEvent, Keystroke, PlatformInput};
+    use gpui::{App, AppContext, Focusable as _, KeyUpEvent, Keystroke, PlatformInput};
 
     use crate::browser::WindowStart;
 

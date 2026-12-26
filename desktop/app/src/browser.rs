@@ -1562,22 +1562,22 @@ impl BrowserWindow {
         self.active_tab().and_then(|tab| tab.webview.clone())
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn active_webview_for_smoke(&self) -> Option<Entity<Webview>> {
         self.active_webview()
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn active_tab_id_for_smoke(&self) -> Option<u64> {
         self.active
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn tab_count_for_smoke(&self) -> usize {
         self.tabs().len()
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn open_tab_for_smoke(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open_tab(url, window, cx);
     }

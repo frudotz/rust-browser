@@ -2,3 +2,9 @@
 # Match CEF's libcef_dll_wrapper (CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded /MT)
 # and keep orbit_browser.dll self-contained for CEF's bootstrap.exe loader.
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.'cfg(target_os = "linux")']
+# Resolve libcef.so and sibling Chromium runtime libraries next to the binary
+# (including across SUID chrome-sandbox / helper subprocess execution where
+# LD_LIBRARY_PATH is stripped).
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]

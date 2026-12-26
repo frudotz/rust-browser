@@ -1,0 +1,308 @@
+name: Desktop (Linux) check and smoke
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/desktop-linux.yml'
+      - 'pins.json'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/desktop-linux.yml'
+      - 'pins.json'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install Linux desktop, Wayland/X11, Vulkan/Mesa, CEF, and Xvfb packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            adwaita-icon-theme \
+            build-essential \
+            cmake \
+            dbus-x11 \
+            fonts-dejavu-core \
+            libasound2-dev \
+            libatk-bridge2.0-dev \
+            libatk1.0-dev \
+            libcairo2-dev \
+            libcups2-dev \
+            libdbus-1-dev \
+            libdrm-dev \
+            libegl1 \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libgbm-dev \
+            libgl1-mesa-dri \
+            libgles2 \
+            libgtk-3-dev \
+            libnss3-dev \
+            libpango1.0-dev \
+            libsqlite3-dev \
+            libvulkan-dev \
+            libvulkan1 \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xinput-dev \
+            libxcb-xkb-dev \
+            libxcb1-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxdamage-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            libxshmfence-dev \
+            mesa-vulkan-drivers \
+            ninja-build \
+            pkg-config \
+            python3 \
+            vulkan-tools \
+            wayland-protocols \
+            xauth \
+            xvfb
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: "desktop -> target"
+
+      - name: Vendor patched gpui
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Check desktop workspace on Linux
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Run gpui-cef and orbit-agent Linux unit tests
+        run: cargo test --locked -p gpui-cef -p orbit-agent --lib
+
+      - name: Build orbit-browser and helper for headless smoke
+        run: |
+          cargo build --locked -p orbit-browser --bin orbit-browser --bin orbit-browser_helper
+          readelf -d target/debug/orbit-browser | grep -F '$ORIGIN'
+          readelf -d target/debug/orbit-browser_helper | grep -F '$ORIGIN'
+          if ldd target/debug/libcef.so | grep "not found"; then
+            echo "ERROR: missing shared library dependency for libcef.so" >&2
+            ldd target/debug/libcef.so >&2
+            exit 1
+          fi
+
+      - name: Configure Linux Chromium sandbox prerequisites (no --no-sandbox)
+        run: |
+          # Ubuntu 24.04 restricts unprivileged user namespaces under AppArmor by
+          # default unless an app profile is installed; enable userns in CI and
+          # configure chrome-sandbox SUID permissions so CEF runs with no_sandbox=0.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if [ -f target/debug/chrome-sandbox ]; then
+            sudo chown root:root target/debug/chrome-sandbox
+            sudo chmod 4755 target/debug/chrome-sandbox
+          fi
+
+      - name: Headless Xvfb OSR smoke test
+        id: smoke
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          rm -f smoke-capture.png
+
+          SMOKE_HOME="$RUNNER_TEMP/orbit-linux-smoke-home"
+          SMOKE_XDG="$RUNNER_TEMP/orbit-linux-smoke-xdg"
+          WEBROOT="$RUNNER_TEMP/orbit-linux-smoke-web"
+          TYPED_REPORT="$RUNNER_TEMP/orbit-linux-smoke-typed.json"
+          HTTP_LOG="$RUNNER_TEMP/orbit-linux-smoke-http.log"
+          STDOUT_LOG="$RUNNER_TEMP/orbit-linux-smoke-stdout.log"
+          STDERR_LOG="$RUNNER_TEMP/orbit-linux-smoke-stderr.log"
+
+          rm -rf "$SMOKE_HOME" "$SMOKE_XDG" "$WEBROOT" "$TYPED_REPORT" "$HTTP_LOG" "$STDOUT_LOG" "$STDERR_LOG"
+          mkdir -p "$SMOKE_HOME" "$SMOKE_XDG" "$WEBROOT"
+          chmod 700 "$SMOKE_XDG"
+
+          cat > "$WEBROOT/index.html" <<'HTML'
+          <!doctype html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <title>orbit-linux-smoke</title>
+          <style>
+            html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ff00ff; overflow: hidden; }
+            #beacon { width: 100%; height: 100%; background: #ff00ff; }
+            #smoke-input { position: fixed; top: 4px; left: 4px; width: 120px; height: 22px; background: #ff00ff; color: #000; border: 0; outline: 0; }
+          </style>
+          </head>
+          <body>
+          <div id="beacon"></div>
+          <input id="smoke-input" type="text" autofocus autocomplete="off" spellcheck="false" />
+          <script>
+          (function () {
+            var box = document.getElementById("smoke-input");
+            var sawArrowLeft = false;
+            var reported = false;
+            function focusBox() { try { box.focus(); } catch (e) {} }
+            window.addEventListener("DOMContentLoaded", focusBox);
+            window.addEventListener("focus", focusBox);
+            focusBox();
+            box.addEventListener("keydown", function (ev) {
+              if (ev.key === "ArrowLeft") { sawArrowLeft = true; }
+            });
+            box.addEventListener("input", function () {
+              if (reported || box.value !== "orbit") { return; }
+              reported = true;
+              var payload = JSON.stringify({ value: box.value, arrowLeft: sawArrowLeft });
+              fetch("/typed", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: payload
+              }).then(function (resp) {
+                console.debug("gpui-cef:message:linux-smoke-typed:" + box.value + ":" + sawArrowLeft + ":" + resp.status);
+              }).catch(function (err) {
+                console.debug("gpui-cef:message:linux-smoke-typed:" + box.value + ":" + sawArrowLeft + ":err-" + err);
+              });
+            });
+          })();
+          </script>
+          </body>
+          </html>
+          HTML
+
+          cat > "$WEBROOT/server.py" <<'PY'
+          import functools
+          import http.server
+          import pathlib
+          import socket
+          import sys
+
+          webroot = sys.argv[1]
+          port_file = pathlib.Path(sys.argv[2])
+          report_path = pathlib.Path(sys.argv[3])
+
+          class SmokeHandler(http.server.SimpleHTTPRequestHandler):
+              def do_POST(self):
+                  if self.path != "/typed":
+                      self.send_error(404)
+                      return
+                  length = int(self.headers.get("Content-Length", "0"))
+                  body = self.rfile.read(length)
+                  report_path.write_bytes(body)
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"{}")
+
+          handler = functools.partial(SmokeHandler, directory=webroot)
+          httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+          port_file.write_text(str(httpd.server_address[1]), encoding="utf-8")
+          httpd.serve_forever()
+          PY
+
+          PORT_FILE="$RUNNER_TEMP/orbit-linux-smoke-port.txt"
+          rm -f "$PORT_FILE"
+          python3 "$WEBROOT/server.py" "$WEBROOT" "$PORT_FILE" "$TYPED_REPORT" >"$HTTP_LOG" 2>&1 &
+          HTTP_PID=$!
+          cleanup() {
+            kill "$HTTP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 50); do
+            if [ -s "$PORT_FILE" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ ! -s "$PORT_FILE" ]; then
+            echo "ERROR: local smoke HTTP server did not start" >&2
+            cat "$HTTP_LOG" >&2 || true
+            exit 1
+          fi
+          PORT="$(cat "$PORT_FILE")"
+          SMOKE_URL="http://127.0.0.1:${PORT}/index.html"
+
+          set +e
+          HOME="$SMOKE_HOME" \
+          XDG_RUNTIME_DIR="$SMOKE_XDG" \
+          CHROME_DEVEL_SANDBOX="$(pwd)/target/debug/chrome-sandbox" \
+          ORBIT_DEV_LINUX_SMOKE=1 \
+          ORBIT_DEV_LINUX_SMOKE_URL="$SMOKE_URL" \
+          ORBIT_DEV_LINUX_SMOKE_SCREENSHOT="$(pwd)/smoke-capture.png" \
+          ORBIT_DEV_LINUX_SMOKE_TIMEOUT_SECS=60 \
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 +extension RANDR +extension RENDER +extension GLX" \
+            timeout 90s ./target/debug/orbit-browser --linux-smoke \
+            >"$STDOUT_LOG" 2>"$STDERR_LOG"
+          CODE=$?
+          set -e
+
+          echo "=== exit code: $CODE ==="
+          echo "=== stdout ==="
+          cat "$STDOUT_LOG" || true
+          echo "=== stderr ==="
+          cat "$STDERR_LOG" || true
+
+          COMBINED="$(cat "$STDOUT_LOG" "$STDERR_LOG" 2>/dev/null || true)"
+          if [ "$CODE" -ne 0 ]; then
+            echo "ERROR: Linux smoke exited with code $CODE" >&2
+            exit "$CODE"
+          fi
+          if ! printf '%s\n' "$COMBINED" | grep -q "LINUX_SMOKE_OK"; then
+            echo "ERROR: Missing LINUX_SMOKE_OK marker in smoke output" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$COMBINED" | grep -q "tab_close_survived=true" || \
+             ! printf '%s\n' "$COMBINED" | grep -q "last_tab_close_survived=true"; then
+            echo "ERROR: Missing tab-close survival markers in smoke output" >&2
+            exit 1
+          fi
+          if [ ! -s "$TYPED_REPORT" ]; then
+            echo "ERROR: Missing typed-input HTTP callback report at $TYPED_REPORT" >&2
+            exit 1
+          fi
+          python3 - "$TYPED_REPORT" "$(pwd)/smoke-capture.png" <<'PY'
+          import json
+          import pathlib
+          import struct
+          import sys
+
+          report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print("typed report:", report)
+          assert report.get("value") == "orbit", f"unexpected typed value: {report}"
+          assert report.get("arrowLeft") is True, f"expected arrowLeft=True: {report}"
+
+          png = pathlib.Path(sys.argv[2]).read_bytes()
+          assert png[:8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature"
+          width, height = struct.unpack(">II", png[16:24])
+          print(f"smoke-capture.png: {width}x{height} ({len(png)} bytes)")
+          assert width > 0 and height > 0, f"invalid PNG size {width}x{height}"
+          PY
+
+      - name: Upload Linux smoke screenshot
+        if: always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: orbit-linux-smoke-screenshot
+          path: desktop/smoke-capture.png
+          if-no-files-found: warn

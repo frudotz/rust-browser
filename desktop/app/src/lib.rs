@@ -269,12 +269,19 @@ fn plan_first_windows() -> FirstWindows {
     let session = session::load_to_run();
     let plan = restore::plan(session.clean_exit);
     let crash = crash::last_run_notice(plan.last_run_quit());
-    let mut windows: Vec<_> = session
-        .windows
-        .into_iter()
-        .filter(SavedWindow::worth_restoring)
-        .collect();
-    let mut little = session.little;
+    // "On startup: open a new tab" applies after a run that quit. After one
+    // that did not, what it had still comes back (`restore.rs`).
+    let fresh = session.clean_exit && settings::current().startup == settings::Startup::New;
+    let mut windows: Vec<_> = if fresh {
+        Vec::new()
+    } else {
+        session
+            .windows
+            .into_iter()
+            .filter(SavedWindow::worth_restoring)
+            .collect()
+    };
+    let mut little = if fresh { Vec::new() } else { session.little };
     if plan.asleep {
         // A window made for them shows the space the browser was last in.
         let (spaces, current) = prefs::space_looks();

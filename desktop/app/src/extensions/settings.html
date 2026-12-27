@@ -7,94 +7,77 @@
 <link rel="stylesheet" href="page.css">
 <link rel="stylesheet" href="settings.css">
 <script src="page.js" defer></script>
+<script src="settings_search.js" defer></script>
 <script src="settings.js" defer></script>
 </head>
 <body>
-<nav class="tabs" role="tablist" aria-label="Settings">
-  <button role="tab" id="tab-general" data-tab="general" aria-controls="pane-general" aria-selected="true">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></svg>
-    <span>General</span>
+<header class="top">
+  <h1 class="app-title">Settings</h1>
+  <div class="search" role="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></svg>
+    <input type="search" id="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off" spellcheck="false">
+  </div>
+  <p id="search-status" class="sr-only" role="status" aria-live="polite"></p>
+</header>
+<div class="layout">
+<nav class="tabs" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+  <button role="tab" id="tab-appearance" data-tab="appearance" aria-controls="pane-appearance" aria-selected="true">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 0 1 0 -18c4.97 0 9 3.582 9 8c0 1.06 -.474 2.078 -1.318 2.828c-.844 .75 -1.989 1.172 -3.182 1.172h-2.5a2 2 0 0 0 -1 3.75a1.3 1.3 0 0 1 -1 2.25"/><path d="M8.5 10.5h.01M12.5 7.5h.01M16.5 10.5h.01"/></svg>
+    <span>Appearance</span>
   </button>
   <button role="tab" id="tab-search" data-tab="search" aria-controls="pane-search" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></svg>
-    <span>Search</span>
-  </button>
-  <button role="tab" id="tab-tabs" data-tab="tabs" aria-controls="pane-tabs" aria-selected="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"/><path d="M4 9h16"/><path d="M9 4v5"/></svg>
-    <span>Tabs</span>
-  </button>
-  <button role="tab" id="tab-links" data-tab="links" aria-controls="pane-links" aria-selected="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6 -6"/><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/></svg>
-    <span>Links</span>
+    <span>Search engine</span>
   </button>
   <button role="tab" id="tab-privacy" data-tab="privacy" aria-controls="pane-privacy" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/></svg>
-    <span>Privacy</span>
+    <span>Privacy and security</span>
+  </button>
+  <button role="tab" id="tab-performance" data-tab="performance" aria-controls="pane-performance" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M12 12l3.5 -3.5"/><path d="M12 7v.01M7 12h.01M17 12h.01"/></svg>
+    <span>Performance</span>
+  </button>
+  <button role="tab" id="tab-downloads" data-tab="downloads" aria-controls="pane-downloads" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4v12"/></svg>
+    <span>Downloads</span>
+  </button>
+  <button role="tab" id="tab-languages" data-tab="languages" aria-controls="pane-languages" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h7"/><path d="M9 3v2c0 4.418 -2.239 8 -5 8"/><path d="M5 9c-.003 2.144 2.952 3.908 6.7 4"/><path d="M12 20l4 -9l4 9"/><path d="M19.1 18h-6.2"/></svg>
+    <span>Languages</span>
+  </button>
+  <button role="tab" id="tab-startup" data-tab="startup" aria-controls="pane-startup" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6a7.75 7.75 0 1 0 10 0"/><path d="M12 4v8"/></svg>
+    <span>On startup</span>
+  </button>
+  <button role="tab" id="tab-default" data-tab="default" aria-controls="pane-default" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a17 17 0 0 0 0 18"/><path d="M12.5 3a17 17 0 0 1 0 18"/></svg>
+    <span>Default browser</span>
   </button>
   <button role="tab" id="tab-agents" data-tab="agents" aria-controls="pane-agents" aria-selected="false" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2z"/><path d="M12 4v4"/><path d="M9.5 12.5v1"/><path d="M14.5 12.5v1"/><path d="M10 16h4"/></svg>
     <span>Agents</span>
   </button>
-  <button role="tab" id="tab-data" data-tab="data" aria-controls="pane-data" aria-selected="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/></svg>
-    <span>Data</span>
+  <button role="tab" id="tab-system" data-tab="system" aria-controls="pane-system" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></svg>
+    <span>System and advanced</span>
   </button>
-  <button role="tab" id="tab-experimental" data-tab="experimental" aria-controls="pane-experimental" aria-selected="false">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 9h4"/><path d="M10 3v6l-4 11a.7 .7 0 0 0 .5 1h11a.7 .7 0 0 0 .5 -1l-4 -11v-6"/></svg>
-    <span>Experimental</span>
+  <button role="tab" id="tab-extensions" data-tab="extensions" aria-controls="pane-extensions" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3a1 1 0 0 0 1 -1v-1a2 2 0 0 1 4 0v1a1 1 0 0 0 1 1h3a1 1 0 0 1 1 1v3a1 1 0 0 0 1 1h1a2 2 0 0 1 0 4h-1a1 1 0 0 0 -1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-1a2 2 0 0 0 -4 0v1a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h1a2 2 0 0 0 0 -4h-1a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1"/></svg>
+    <span>Extensions</span>
+  </button>
+  <button role="tab" id="tab-about" data-tab="about" aria-controls="pane-about" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 9h.01"/><path d="M11 12h1v4h1"/></svg>
+    <span>About</span>
   </button>
 </nav>
 <div class="panes">
 <main>
   <p id="error" class="error" role="alert" hidden></p>
+  <p id="no-results" class="empty" hidden>No settings match what you typed.</p>
 
-  <section class="pane" id="pane-general" role="tabpanel" aria-labelledby="tab-general">
-  <section class="card">
-    <div class="row">
-      <div>
-        Default browser
-        <p class="note" id="default-note"></p>
-      </div>
-      <button id="default-browser">Make Default</button>
-    </div>
-    <div class="row">
-      <div>
-        Open {{short_name}} when you log in
-        <p class="note">You can also change this in System Settings, under Login Items.</p>
-      </div>
-      <label class="switch"><input type="checkbox" id="open-at-login" aria-label="Open {{short_name}} when you log in"><span></span></label>
-    </div>
-    <div class="row">
-      <div>
-        Downloads folder
-        <p class="note"><span id="downloads-dir"></span>. Takes effect after a restart.</p>
-      </div>
-      <button id="downloads-pick">Change</button>
-    </div>
-    <div class="row" id="passwords-row" hidden>
-      <div>
-        Passwords
-        <p class="note">The sign-ins you chose to save, to look at, change, delete or import. Each profile keeps its own: this opens the list of the Space in front.</p>
-      </div>
-      <button id="passwords">Open</button>
-    </div>
-    <div class="row">
-      <div>
-        <label for="languages">Languages</label>
-        <p class="note">For websites and spell check, in order, like en-US, sv-SE. Takes effect after a restart.</p>
-      </div>
-      <input type="text" id="languages" placeholder="en-US, sv-SE" size="18">
-    </div>
-    <div class="row">
-      <div>
-        Translating pages
-        <p class="note">{{short_name}} has no translator of its own. Immersive Translate does whole pages. Google Translate's extension only does selected text.</p>
-      </div>
-      <a href="https://chromewebstore.google.com/detail/bpoadfkcbjbfhfodiogcnhhhpibjhbnh">Get Immersive Translate</a>
-    </div>
-  </section>
-
-  <h2 class="group" id="theme-title">Appearance</h2>
+  <section class="pane" id="pane-appearance" role="tabpanel" aria-labelledby="tab-appearance" data-title="Appearance">
+  <h2 class="pane-title">Appearance</h2>
+<h2 class="group" id="theme-title">Theme and layout</h2>
   <span id="layout-title" hidden>Layout</span>
   <section class="card">
     <div class="row">
@@ -122,7 +105,8 @@
   </section>
   </section>
 
-  <section class="pane" id="pane-search" role="tabpanel" aria-labelledby="tab-search" hidden>
+  <section class="pane" id="pane-search" role="tabpanel" aria-labelledby="tab-search" data-title="Search engine" hidden>
+  <h2 class="pane-title">Search engine</h2>
   <section class="card">
     <div class="row">
       <div><label for="engine">Search engine</label></div>
@@ -151,7 +135,7 @@
         <div id="keywords"></div>
       </div>
     </div>
-    <div class="row">
+    <div class="row" data-follows>
       <input type="text" id="keyword-word" placeholder="gh" aria-label="Keyword" size="5">
       <input type="text" id="keyword-name" placeholder="GitHub" aria-label="Keyword search name" size="10">
       <input type="text" id="keyword-template" placeholder="https://github.com/search?q=%s" aria-label="Keyword search address" size="24">
@@ -160,51 +144,8 @@
   </section>
   </section>
 
-  <section class="pane" id="pane-tabs" role="tabpanel" aria-labelledby="tab-tabs" hidden>
-  <section class="card">
-    <div class="row">
-      <div><label for="today-archive">Archive Today tabs after</label></div>
-      <select id="today-archive" data-choice="today_archive_hours"></select>
-    </div>
-    <div class="row">
-      <div><label for="tab-sleep">Put idle tabs to sleep after</label></div>
-      <select id="tab-sleep" data-choice="tab_sleep_minutes"></select>
-    </div>
-    <div class="row">
-      <div>
-        <label for="memory-saver">Memory saver</label>
-        <p class="note">Idle tabs sleep sooner when memory runs high. Tabs that play sound, are on a call, download a file, hold unsaved text, or are pinned stay awake.</p>
-      </div>
-      <select id="memory-saver" data-text-choice="memory_saver"></select>
-    </div>
-    <div class="row">
-      <div>
-        Picture in Picture
-        <p class="note">A video you are watching floats above your other windows when you leave its tab, and goes back in when you return.</p>
-      </div>
-      <label class="switch"><input type="checkbox" data-setting="float_videos" aria-label="Picture in Picture when leaving a tab"><span></span></label>
-    </div>
-  </section>
-  </section>
-
-  <section class="pane" id="pane-links" role="tabpanel" aria-labelledby="tab-links" hidden>
-  <section class="card">
-    <div class="row">
-      <div>
-        Spaces for sites
-        <p class="note">A link from Mail, Slack or anywhere else opens in the space you are in. A site listed here opens in its own space instead: github.com takes all of GitHub, github.com/acme only what is under it.</p>
-        <div id="routes"></div>
-      </div>
-    </div>
-    <div class="row">
-      <input type="text" id="route-site" placeholder="github.com/acme" aria-label="Site" size="24">
-      <select id="route-space" aria-label="Space"></select>
-      <button id="route-add">Add</button>
-    </div>
-  </section>
-  </section>
-
-  <section class="pane" id="pane-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
+  <section class="pane" id="pane-privacy" role="tabpanel" aria-labelledby="tab-privacy" data-title="Privacy and security" hidden>
+  <h2 class="pane-title">Privacy and security</h2>
   <section class="card">
     <div class="row"><div><p class="note">The two switches below only reach the Main profile. A Space with its own profile keeps its own cookie rules and sends no Do Not Track.</p></div></div>
     <div class="row">
@@ -235,15 +176,137 @@
       </div>
       <a href="https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh">Get uBlock Origin Lite</a>
     </div>
+    <div class="row" id="passwords-row" data-keywords="passwords sign-ins" hidden>
+      <div>
+        Passwords
+        <p class="note">The sign-ins you chose to save, to look at, change, delete or import. Each profile keeps its own: this opens the list of the Space in front.</p>
+      </div>
+      <button id="passwords">Open</button>
+    </div>
   </section>
 
   <section id="sites-section" hidden>
     <h2 class="group">Site permissions</h2>
     <div class="card" id="sites"></div>
   </section>
+
+  <h2 class="group">Clear browsing data</h2>
+  <section class="card">
+    <div class="row" data-keywords="clear browsing data delete history cookies cache site data time range">
+      <div><label for="clear-range">From</label></div>
+      <select id="clear-range">
+        <option value="1">The last hour</option>
+        <option value="24">The last day</option>
+        <option value="168">The last week</option>
+        <option value="672">The last four weeks</option>
+        <option value="0">All time</option>
+      </select>
+    </div>
+    <div class="row" data-follows><div>History<p class="note">Also what came from Arc, and the Downloads list. Downloads from before this launch only go with All time.</p></div><label class="switch"><input type="checkbox" data-clear="history" aria-label="Clear history" checked><span></span></label></div>
+    <div class="row" data-follows><div>Cookies</div><label class="switch"><input type="checkbox" data-clear="cookies" aria-label="Clear cookies"><span></span></label></div>
+    <div class="row" data-follows><div>Site data<p class="note">Local storage, databases and service workers.</p></div><label class="switch"><input type="checkbox" data-clear="site" aria-label="Clear site data"><span></span></label></div>
+    <div class="row" data-follows><div>Cache</div><label class="switch"><input type="checkbox" data-clear="cache" aria-label="Clear cache" checked><span></span></label></div>
+    <div class="row" data-follows>
+      <div><p class="note" id="clear-note">Clearing cookies signs you out of websites. This clears the Main profile only: Spaces with their own profile keep their data.</p></div>
+      <button id="clear">Clear Data</button>
+    </div>
   </section>
 
-  <section class="pane" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
+  
+  </section>
+
+  <section class="pane" id="pane-performance" role="tabpanel" aria-labelledby="tab-performance" data-title="Performance" hidden>
+  <h2 class="pane-title">Performance</h2>
+  <section class="card">
+    <div class="row">
+      <div><label for="today-archive">Archive Today tabs after</label></div>
+      <select id="today-archive" data-choice="today_archive_hours"></select>
+    </div>
+    <div class="row">
+      <div><label for="tab-sleep">Put idle tabs to sleep after</label></div>
+      <select id="tab-sleep" data-choice="tab_sleep_minutes"></select>
+    </div>
+    <div class="row">
+      <div>
+        <label for="memory-saver">Memory saver</label>
+        <p class="note">Idle tabs sleep sooner when memory runs high. Tabs that play sound, are on a call, download a file, hold unsaved text, or are pinned stay awake.</p>
+      </div>
+      <select id="memory-saver" data-text-choice="memory_saver"></select>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-downloads" role="tabpanel" aria-labelledby="tab-downloads" data-title="Downloads" hidden>
+  <h2 class="pane-title">Downloads</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        Downloads folder
+        <p class="note"><span id="downloads-dir"></span>. Takes effect after a restart.</p>
+      </div>
+      <button id="downloads-pick">Change</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-languages" role="tabpanel" aria-labelledby="tab-languages" data-title="Languages" hidden>
+  <h2 class="pane-title">Languages</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        <label for="languages">Languages</label>
+        <p class="note">For websites and spell check, in order, like en-US, sv-SE. Takes effect after a restart.</p>
+      </div>
+      <input type="text" id="languages" placeholder="en-US, sv-SE" size="18">
+    </div>
+    <div class="row">
+      <div>
+        Translating pages
+        <p class="note">{{short_name}} has no translator of its own. Immersive Translate does whole pages. Google Translate's extension only does selected text.</p>
+      </div>
+      <a href="https://chromewebstore.google.com/detail/bpoadfkcbjbfhfodiogcnhhhpibjhbnh">Get Immersive Translate</a>
+    </div>
+  </section>
+
+  
+  </section>
+  </section>
+
+  <section class="pane" id="pane-startup" role="tabpanel" aria-labelledby="tab-startup" data-title="On startup" hidden>
+  <h2 class="pane-title">On startup</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        <label for="startup">When {{short_name}} starts</label>
+        <p class="note">Continue where you left off brings back your windows and tabs. A new tab opens one window with a new tab. After a crash or a force quit your tabs come back whichever you choose.</p>
+      </div>
+      <select id="startup" data-text-choice="startup"></select>
+    </div>
+    <div class="row">
+      <div>
+        Open {{short_name}} when you log in
+        <p class="note">You can also change this in System Settings, under Login Items.</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="open-at-login" aria-label="Open {{short_name}} when you log in"><span></span></label>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-default" role="tabpanel" aria-labelledby="tab-default" data-title="Default browser" hidden>
+  <h2 class="pane-title">Default browser</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        Default browser
+        <p class="note" id="default-note"></p>
+      </div>
+      <button id="default-browser">Make Default</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" data-title="Agents" hidden>
+  <h2 class="pane-title">Agents</h2>
   <section class="card">
     <div class="row"><div><p class="note">An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent opens a window of its own in {{short_name}} and browses in it. You see what it does there, and can take the window over at any time. To stop agents altogether, turn them off under Experimental.</p></div></div>
     <div class="row" id="agent-setup">
@@ -268,27 +331,32 @@
   </section>
   </section>
 
-  <section class="pane" id="pane-data" role="tabpanel" aria-labelledby="tab-data" hidden>
-  <h2 class="group">Clear browsing data</h2>
+  <section class="pane" id="pane-system" role="tabpanel" aria-labelledby="tab-system" data-title="System and advanced" hidden>
+  <h2 class="pane-title">System and advanced</h2>
   <section class="card">
     <div class="row">
-      <div><label for="clear-range">From</label></div>
-      <select id="clear-range">
-        <option value="1">The last hour</option>
-        <option value="24">The last day</option>
-        <option value="168">The last week</option>
-        <option value="672">The last four weeks</option>
-        <option value="0">All time</option>
-      </select>
+      <div>
+        Spaces for sites
+        <p class="note">A link from Mail, Slack or anywhere else opens in the space you are in. A site listed here opens in its own space instead: github.com takes all of GitHub, github.com/acme only what is under it.</p>
+        <div id="routes"></div>
+      </div>
     </div>
-    <div class="row"><div>History<p class="note">Also what came from Arc, and the Downloads list. Downloads from before this launch only go with All time.</p></div><label class="switch"><input type="checkbox" data-clear="history" aria-label="Clear history" checked><span></span></label></div>
-    <div class="row"><div>Cookies</div><label class="switch"><input type="checkbox" data-clear="cookies" aria-label="Clear cookies"><span></span></label></div>
-    <div class="row"><div>Site data<p class="note">Local storage, databases and service workers.</p></div><label class="switch"><input type="checkbox" data-clear="site" aria-label="Clear site data"><span></span></label></div>
-    <div class="row"><div>Cache</div><label class="switch"><input type="checkbox" data-clear="cache" aria-label="Clear cache" checked><span></span></label></div>
+    <div class="row" data-follows>
+      <input type="text" id="route-site" placeholder="github.com/acme" aria-label="Site" size="24">
+      <select id="route-space" aria-label="Space"></select>
+      <button id="route-add">Add</button>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="row">
-      <div><p class="note" id="clear-note">Clearing cookies signs you out of websites. This clears the Main profile only: Spaces with their own profile keep their data.</p></div>
-      <button id="clear">Clear Data</button>
+      <div>
+        Picture in Picture
+        <p class="note">A video you are watching floats above your other windows when you leave its tab, and goes back in when you return.</p>
+      </div>
+      <label class="switch"><input type="checkbox" data-setting="float_videos" aria-label="Picture in Picture when leaving a tab"><span></span></label>
     </div>
+  </section>
   </section>
 
   <h2 class="group">Move to another Mac</h2>
@@ -302,9 +370,8 @@
       <button id="export">Export</button>
     </div>
   </section>
-  </section>
 
-  <section class="pane" id="pane-experimental" role="tabpanel" aria-labelledby="tab-experimental" hidden>
+  <h2 class="group">Experimental</h2>
   <section class="card">
     <div class="row"><div><p class="note">These work, but may change or break. Tell us what you find.</p></div></div>
     <div class="row">
@@ -316,7 +383,47 @@
     </div>
   </section>
   </section>
+
+  <section class="pane" id="pane-extensions" role="tabpanel" aria-labelledby="tab-extensions" data-title="Extensions" hidden>
+  <h2 class="pane-title">Extensions</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        Manage extensions
+        <p class="note">Add, turn off or remove the extensions {{short_name}} runs, and see what each can reach.</p>
+      </div>
+      <button id="extensions">Open</button>
+    </div>
+  </section>
+  </section>
+
+  <section class="pane" id="pane-about" role="tabpanel" aria-labelledby="tab-about" data-title="About" hidden>
+  <h2 class="pane-title">About</h2>
+  <section class="card">
+    <div class="row"><div>Version</div><span>{{version}}</span></div>
+    <div class="row"><div>Chromium</div><span>{{chromium_version}}</span></div>
+    <div class="row"><div>CEF</div><span>{{cef_version}}</span></div>
+    <div class="row"><div>License</div><span>{{license}}</span></div>
+    <div class="row"><div>Credit</div><span>{{credit}}</span></div>
+    <div class="row"><div>Website</div><a href="{{website_url}}">{{website_url}}</a></div>
+    <div class="row" data-keywords="notices licenses credits third-party">
+      <div>
+        Third-party notices
+        <p class="note">Every Rust crate in {{short_name}} and the parts it is built from, with their licenses in full.</p>
+      </div>
+      <button id="notices">Show</button>
+    </div>
+    <div class="row" data-keywords="chromium credits licenses">
+      <div>
+        Chromium credits
+        <p class="note">The open-source projects inside Chromium, with their licenses.</p>
+      </div>
+      <button id="credits">Show</button>
+    </div>
+  </section>
+  </section>
 </main>
+</div>
 </div>
 </body>
 </html>

@@ -11,8 +11,8 @@
 use gpui::MouseButton;
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, size, App, Bounds, Context, DisplayId, Entity,
-    Focusable, FontWeight, Global, Pixels, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    Focusable, FontWeight, Global, Pixels, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions,
 };
 use gpui_cef::{EditCommand, Webview, WebviewEvent};
 

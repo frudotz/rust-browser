@@ -48,13 +48,11 @@ mod external;
 mod folders;
 mod fullscreen;
 mod idle;
-mod sleep_policy;
 mod import;
 mod links;
 mod little;
 mod meeting;
 mod move_offer;
-mod print_panel;
 mod notice;
 mod notifications;
 mod onboarding;
@@ -64,6 +62,7 @@ mod page_ui;
 mod pages;
 mod passwords;
 mod pip;
+mod print_panel;
 pub mod profiles;
 mod rename;
 mod session;
@@ -71,6 +70,7 @@ mod settings_window;
 mod share;
 mod shared;
 mod site_info;
+mod sleep_policy;
 mod space_dialog;
 mod split;
 mod tabdrag;
@@ -1823,7 +1823,11 @@ impl BrowserWindow {
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // Closing the preview tab drops the panel, which deletes its PDFs.
-        if self.print_panel.as_ref().is_some_and(|panel| panel.is_preview(id)) {
+        if self
+            .print_panel
+            .as_ref()
+            .is_some_and(|panel| panel.is_preview(id))
+        {
             self.print_panel = None;
         }
         let (tab, space, favorite, index) = if let Some((space, index)) = self.find_favorite(id) {

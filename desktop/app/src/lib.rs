@@ -24,6 +24,7 @@ mod extensions;
 mod feedback;
 mod history;
 mod keychain;
+mod layout;
 mod link_drop;
 mod logging;
 mod login_item;
@@ -38,7 +39,6 @@ mod restore;
 mod routes;
 mod screen_capture;
 mod session;
-mod layout;
 mod settings;
 mod site_settings;
 mod spelling;
@@ -1866,7 +1866,9 @@ mod windows_smoke {
 
     fn dump_process_snapshot() {
         let needle = crate::brand::NAME.to_ascii_lowercase();
-        let output = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output();
+        let output = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output();
         match output {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);

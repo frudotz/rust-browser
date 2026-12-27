@@ -261,6 +261,8 @@ fn on_page_request(request: &Value, cx: &mut App) {
     let page = request["page"].as_str().unwrap_or_default();
     let action = request["action"].as_str().unwrap_or_default();
     match (page, action) {
+        // Any page asks for the theme it is to wear, as it opens.
+        (_, "theme-load") => post("theme", crate::theme::page_state(), cx),
         ("settings", "load") => send_settings(None, cx),
         ("settings", "set") => change_setting(request, cx),
         ("settings", "agent-access") => {
@@ -357,7 +359,9 @@ fn on_page_request(request: &Value, cx: &mut App) {
         ("settings" | "history", "history-changed") => {
             History::global(cx).update(cx, |history, cx| history.reload(cx));
         }
-        ("about" | "settings", "notices") => show_notice(request["which"].as_str().unwrap_or_default(), cx),
+        ("about" | "settings", "notices") => {
+            show_notice(request["which"].as_str().unwrap_or_default(), cx)
+        }
         ("downloads", _) => on_downloads_request(action, request, cx),
         ("reader", "load") => {
             let id = request["id"].as_u64();
@@ -517,6 +521,7 @@ fn change_setting(request: &Value, cx: &mut App) {
             if key == "theme" && crate::theme::set_current(theme) {
                 // Every window paints again in the new colors, no restart.
                 cx.refresh_windows();
+                post("theme", crate::theme::page_state(), cx);
             }
             // The windows are drawn again in the other layout, no restart.
             if key == "layout" && crate::layout::set_current(changed_layout) {

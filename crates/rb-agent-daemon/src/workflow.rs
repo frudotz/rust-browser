@@ -69,6 +69,8 @@ pub enum WorkflowStep {
     ReaderSanitize,
     LiveBrowse,
     SessionClose,
+    /// Sweep retrying previously failed Ephemeral profile cleanups.
+    CleanupSweep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +85,8 @@ pub enum WorkflowReason {
     BackpressureQueued,
     /// Ephemeral profile directory could not be verifiably destroyed.
     CleanupFailed,
+    /// The failed-cleanup registry overflowed and the oldest retained entry was dropped.
+    CleanupDropped,
 }
 
 /// Enum-only audit entry: never carries URLs, tokens, credentials, or error text.
@@ -228,10 +232,14 @@ impl Trace<'_> {
 }
 
 /// Upper bound on retained failed-cleanup handles (oldest are dropped, loudly, beyond this).
-const MAX_FAILED_CLEANUPS: usize = 1024;
+pub const MAX_FAILED_CLEANUPS: usize = 256;
 
 /// Process-wide registry of owned Ephemeral directories whose deletion failed.
 static FAILED_CLEANUPS: Mutex<Vec<ProfileHandle>> = Mutex::new(Vec::new());
+
+/// Entries dropped by registry overflow that have not yet been written to a [`WorkflowAuditLog`]
+/// (flushed by the next [`sweep_failed_cleanups`], which runs on every create/close and tick).
+static UNAUDITED_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 fn record_failed_cleanup(handle: &ProfileHandle) {
     let mut reg = FAILED_CLEANUPS.lock();
@@ -242,9 +250,14 @@ fn record_failed_cleanup(handle: &ProfileHandle) {
         "ERROR rb-agent-daemon: ephemeral profile cleanup failed ({:?}); retained for retry",
         WorkflowReason::CleanupFailed
     );
-    if reg.len() >= MAX_FAILED_CLEANUPS {
-        eprintln!("ERROR rb-agent-daemon: failed-cleanup registry full; dropping oldest entry");
+    while reg.len() >= MAX_FAILED_CLEANUPS {
+        eprintln!(
+            "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
+             dropping oldest entry ({:?})",
+            WorkflowReason::CleanupDropped
+        );
         reg.remove(0);
+        UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
     }
     reg.push(handle.clone());
 }
@@ -269,6 +282,46 @@ pub fn retry_failed_cleanups(profiles: &ProfileManager) -> usize {
         !gone
     });
     reg.len()
+}
+
+/// Production sweep: retry all failed cleanups and audit the outcome (enum-only). Writes one
+/// `CleanupSweep` entry per overflow-dropped handle (`CleanupDropped`) and, when anything was
+/// pending, one entry for the retry result (`Ok` if all gone, else `CleanupFailed`).
+/// Returns how many cleanups remain pending.
+pub fn sweep_failed_cleanups(profiles: &ProfileManager, audit: &WorkflowAuditLog) -> usize {
+    let dropped = UNAUDITED_EVICTIONS.swap(0, Ordering::Relaxed);
+    let before = FAILED_CLEANUPS.lock().len();
+    let remaining = if before == 0 {
+        0
+    } else {
+        retry_failed_cleanups(profiles)
+    };
+    let run = if dropped > 0 || before > 0 {
+        audit.next_run()
+    } else {
+        return 0;
+    };
+    for _ in 0..dropped.min(MAX_FAILED_CLEANUPS as u64) {
+        audit.record(
+            run,
+            WorkflowStep::CleanupSweep,
+            false,
+            WorkflowReason::CleanupDropped,
+        );
+    }
+    if before > 0 {
+        audit.record(
+            run,
+            WorkflowStep::CleanupSweep,
+            remaining == 0,
+            if remaining == 0 {
+                WorkflowReason::Ok
+            } else {
+                WorkflowReason::CleanupFailed
+            },
+        );
+    }
+    remaining
 }
 
 /// RAII Ephemeral session: destroys the profile directory and shuts the proxy down on
@@ -573,6 +626,8 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
     /// Create a fresh owned Ephemeral session (opaque CSPRNG id, RAII cleanup).
     pub fn begin_session(&self, kind: ProfileKind) -> Result<WorkflowSession<'a>, WorkflowError> {
         Self::require_ephemeral(kind)?;
+        // Retry earlier failed cleanups on every session create (never silently leak).
+        sweep_failed_cleanups(self.profiles, self.audit);
         if self
             .admission_denied
             .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -839,7 +894,9 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             Err(mut e) => {
                 // Early-error path: never discard a cleanup failure; combine it with the original.
                 let owned = session.is_owned();
-                if owned && !session.close() {
+                let closed = !owned || session.close();
+                sweep_failed_cleanups(self.profiles, self.audit);
+                if !closed {
                     trace.steps.push(self.audit.record(
                         trace.run,
                         WorkflowStep::SessionClose,
@@ -858,6 +915,7 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
         let session_owned = session.is_owned();
         let session_kind = session.handle().kind();
         let session_destroyed = session.close();
+        sweep_failed_cleanups(self.profiles, self.audit);
         // Owned sessions must be verifiably destroyed; a failed cleanup is audited as a failure.
         let (close_ok, close_reason) = if session_owned && !session_destroyed {
             (false, WorkflowReason::CleanupFailed)
@@ -958,5 +1016,49 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             proxy_stats: stats,
             steps: trace.steps,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_cleanup_registry_is_bounded_and_drops_are_audited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        let total = MAX_FAILED_CLEANUPS + 5;
+        for i in 0..total {
+            let h = profiles
+                .open_or_create(ProfileKind::Ephemeral, &format!("cap-{i}"))
+                .unwrap();
+            record_failed_cleanup(&h);
+        }
+        assert_eq!(pending_failed_cleanups().len(), MAX_FAILED_CLEANUPS);
+        // Oldest were dropped, newest retained.
+        let pending = pending_failed_cleanups();
+        assert!(!pending.iter().any(|p| p.ends_with("ephemeral-cap-0")));
+        assert!(
+            pending
+                .iter()
+                .any(|p| p.ends_with(format!("ephemeral-cap-{}", total - 1)))
+        );
+        let audit = WorkflowAuditLog::new();
+        // Production sweep: retries (dirs exist and are deletable -> all removed) and audits drops.
+        let remaining = sweep_failed_cleanups(&profiles, &audit);
+        assert_eq!(remaining, 0);
+        let entries = audit.snapshot();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.reason == WorkflowReason::CleanupDropped && !e.ok)
+                .count(),
+            5
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.step == WorkflowStep::CleanupSweep && e.ok)
+        );
     }
 }

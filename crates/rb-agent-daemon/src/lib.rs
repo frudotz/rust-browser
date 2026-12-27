@@ -48,7 +48,10 @@ use serde_json::{Value, json};
 
 pub mod workflow;
 
-use workflow::{AgentWorkflowOrchestrator, InspectRequest, WorkflowAuditLog, WorkflowReason};
+use workflow::{
+    AgentWorkflowOrchestrator, InspectRequest, WorkflowAuditLog, WorkflowReason,
+    sweep_failed_cleanups,
+};
 
 pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -130,7 +133,7 @@ impl DaemonState {
         profile_root: impl AsRef<Path>,
         worker_bin: Option<PathBuf>,
     ) -> Result<Self, rb_core::profile::ProfileError> {
-        Ok(Self {
+        let state = Self {
             auth,
             profiles: ProfileManager::new(profile_root)?,
             governor: ResourceGovernor::new(GovernorConfig::default()),
@@ -142,7 +145,15 @@ impl DaemonState {
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             workflow_audit: WorkflowAuditLog::new(),
             audit_seq: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        // Daemon start: retry any failed ephemeral cleanups carried in this process.
+        state.sweep_cleanups();
+        Ok(state)
+    }
+
+    /// Retry failed ephemeral cleanups (daemon start, session create/close, periodic tick).
+    pub fn sweep_cleanups(&self) -> usize {
+        sweep_failed_cleanups(&self.profiles, &self.workflow_audit)
     }
 
     fn classify_method(method: &str) -> (AuditMethod, Option<Capability>) {
@@ -361,6 +372,7 @@ impl DaemonState {
                     "recent_steps": self.workflow_audit.recent(32),
                 })),
                 AuditMethod::SessionCreate => {
+                    self.sweep_cleanups();
                     if self.admission_backpressure.load(Ordering::Relaxed) {
                         return Err((
                             AuditReason::BackpressureQueued,
@@ -412,6 +424,7 @@ impl DaemonState {
                         .ok_or_else(|| {
                             (AuditReason::InvalidRequest, "missing `session_id`".into())
                         })?;
+                    self.sweep_cleanups();
                     let removed = self.active_sessions.lock().remove(sid);
                     let mut destroyed_ephemeral = false;
                     if let Some(handle) = removed {
@@ -427,6 +440,7 @@ impl DaemonState {
                                     .insert(sid.to_string(), handle.clone());
                             }
                         }
+                        self.sweep_cleanups();
                         Ok(json!({ "closed": closed, "ephemeral_destroyed": destroyed_ephemeral }))
                     } else {
                         Ok(json!({ "closed": false, "ephemeral_destroyed": false }))
@@ -494,7 +508,9 @@ fn workflow_reason_to_audit(r: WorkflowReason) -> AuditReason {
         WorkflowReason::InvalidRequest => AuditReason::InvalidRequest,
         WorkflowReason::ExecutionError => AuditReason::ExecutionError,
         WorkflowReason::BackpressureQueued => AuditReason::BackpressureQueued,
-        WorkflowReason::CleanupFailed => AuditReason::ExecutionError,
+        WorkflowReason::CleanupFailed | WorkflowReason::CleanupDropped => {
+            AuditReason::ExecutionError
+        }
     }
 }
 
@@ -610,6 +626,46 @@ fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
     }
 }
 
+/// Interval of the daemon's periodic failed-cleanup sweep.
+pub const CLEANUP_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Stops the periodic cleanup sweeper thread when dropped.
+pub struct CleanupSweeper {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for CleanupSweeper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spawn the periodic sweep tick (holds only a `Weak` reference; exits when stopped/dropped).
+pub fn spawn_cleanup_sweeper(state: &Arc<DaemonState>, interval: Duration) -> CleanupSweeper {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let weak = Arc::downgrade(state);
+    std::thread::spawn(move || {
+        let step = Duration::from_millis(50).min(interval);
+        let mut waited = Duration::ZERO;
+        while !stop2.load(Ordering::Relaxed) {
+            std::thread::sleep(step);
+            waited += step;
+            if waited < interval {
+                continue;
+            }
+            waited = Duration::ZERO;
+            match weak.upgrade() {
+                Some(st) => {
+                    st.sweep_cleanups();
+                }
+                None => break,
+            }
+        }
+    });
+    CleanupSweeper { stop }
+}
+
 /// Bind a private socket and serve bounded concurrent connections without leaking JoinHandles (Codex PR #1 #2).
 #[cfg(unix)]
 pub fn bind_and_serve_unix_socket(
@@ -620,6 +676,7 @@ pub fn bind_and_serve_unix_socket(
     let active = Arc::new(AtomicUsize::new(0));
     let mut handled = 0usize;
     let mut test_joins = Vec::new();
+    let _sweeper = spawn_cleanup_sweeper(&state, CLEANUP_SWEEP_INTERVAL);
 
     for conn in bound.listener.incoming() {
         let stream = conn?;
@@ -746,6 +803,7 @@ pub fn bind_and_serve_windows_pipe(
     let active = Arc::new(AtomicUsize::new(0));
     let mut handled = 0usize;
     let mut test_joins = Vec::new();
+    let _sweeper = spawn_cleanup_sweeper(&state, CLEANUP_SWEEP_INTERVAL);
 
     loop {
         let stream = match bound.accept() {

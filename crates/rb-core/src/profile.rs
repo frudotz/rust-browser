@@ -141,6 +141,137 @@ pub(crate) mod win_dir {
     }
 }
 
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // `st_dev`/`st_ino` widths differ per platform
+mod unix_rm {
+    //! fd-relative, symlink-free recursive removal primitives.
+    use super::ProfileError;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    const MAX_DEPTH: usize = 256;
+
+    fn io_err() -> ProfileError {
+        ProfileError::Io(std::io::Error::last_os_error().to_string())
+    }
+
+    /// `openat(parent, name, O_DIRECTORY|O_NOFOLLOW)`; `Ok(None)` when absent, boundary violation
+    /// when the entry is a symlink or not a directory.
+    pub(super) fn open_dir_at(
+        parent: libc::c_int,
+        name: &CStr,
+    ) -> Result<Option<OwnedFd>, ProfileError> {
+        let fd = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(ProfileError::PathBoundaryViolation),
+            _ => Err(io_err()),
+        }
+    }
+
+    pub(super) fn fstat(fd: libc::c_int) -> Result<libc::stat, ProfileError> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io_err());
+        }
+        Ok(st)
+    }
+
+    pub(super) fn fstatat_nofollow(
+        dir: libc::c_int,
+        name: &CStr,
+    ) -> Result<Option<libc::stat>, ProfileError> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                _ => Err(io_err()),
+            };
+        }
+        Ok(Some(st))
+    }
+
+    fn list_names(dir: libc::c_int) -> Result<Vec<CString>, ProfileError> {
+        let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io_err());
+        }
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let e = io_err();
+            unsafe { libc::close(dup) };
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let b = name.to_bytes();
+            if b != b"." && b != b".." {
+                out.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(dirp) };
+        Ok(out)
+    }
+
+    /// Remove everything inside the verified directory `dir` using only `*at` calls relative to it.
+    /// Symlinks are unlinked, never followed; subdirectories are re-opened with `O_NOFOLLOW` and
+    /// must stay on device `root_dev`.
+    pub(super) fn remove_contents(
+        dir: libc::c_int,
+        root_dev: u64,
+        depth: usize,
+    ) -> Result<(), ProfileError> {
+        if depth > MAX_DEPTH {
+            return Err(ProfileError::Io("profile tree too deep".into()));
+        }
+        for name in list_names(dir)? {
+            let Some(st) = fstatat_nofollow(dir, &name)? else {
+                continue;
+            };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let Some(child) = open_dir_at(dir, &name)? else {
+                    continue;
+                };
+                let cst = fstat(std::os::fd::AsRawFd::as_raw_fd(&child))?;
+                if (cst.st_dev as u64) != root_dev
+                    || (cst.st_dev as u64) != (st.st_dev as u64)
+                    || (cst.st_ino as u64) != (st.st_ino as u64)
+                {
+                    return Err(ProfileError::PathBoundaryViolation);
+                }
+                remove_contents(std::os::fd::AsRawFd::as_raw_fd(&child), root_dev, depth + 1)?;
+                drop(child);
+                if unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(ProfileError::Io(e.to_string()));
+                    }
+                }
+            } else if unsafe { libc::unlinkat(dir, name.as_ptr(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(ProfileError::Io(e.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Opaque, non-forgeable profile handle (cannot be deserialized from untrusted input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProfileHandle {
@@ -639,6 +770,91 @@ impl ProfileManager {
         }))
     }
 
+    /// Race-safe destruction of an ephemeral profile directory (Unix).
+    ///
+    /// The directory is opened relative to the identity-verified manager root with
+    /// `O_DIRECTORY | O_NOFOLLOW`, `fstat`-checked (type, owner, `(dev, ino)`) against the identity
+    /// recorded at creation, and its contents are then removed strictly through that verified
+    /// descriptor (`openat`/`unlinkat`, never following symlinks, never crossing devices). A
+    /// replaced directory, a symlink swap, or an ownership change is refused with
+    /// [`ProfileError::PathBoundaryViolation`] and NOTHING is deleted, so the caller keeps its
+    /// registry entry.
+    ///
+    /// Residual assumption: the manager root is a private (`0700`, owner-only) directory, so no other
+    /// principal can race entries inside it. Even so, the only operation addressed by *name* after
+    /// verification is the final `rmdir` of the (by then empty) directory, which is re-checked by
+    /// `(dev, ino)` immediately before and can never remove a non-empty or symlinked target.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)] // `st_dev`/`st_ino` widths differ per platform
+    pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
+        use std::os::fd::AsRawFd;
+        if handle.kind != ProfileKind::Ephemeral {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let folder = Self::folder_name(handle.kind, &handle.id);
+        if handle.data_dir.parent() != Some(self.root.as_path())
+            || handle.data_dir.file_name().and_then(|n| n.to_str()) != Some(folder.as_str())
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let folder_c =
+            CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let euid = unsafe { libc::geteuid() };
+
+        let Some(root_fd) = unix_rm::open_dir_at(libc::AT_FDCWD, &root_c)? else {
+            // Private root verifiably absent => nothing left to destroy.
+            return Ok(());
+        };
+        let rst = unix_rm::fstat(root_fd.as_raw_fd())?;
+        if rst.st_uid != euid
+            || (rst.st_dev as u64) != self.root_dev
+            || (rst.st_ino as u64) != self.root_ino
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        let Some(dir_fd) = unix_rm::open_dir_at(root_fd.as_raw_fd(), &folder_c)? else {
+            return Ok(());
+        };
+        let dst = unix_rm::fstat(dir_fd.as_raw_fd())?;
+        if (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || dst.st_uid != euid
+            || (dst.st_dev as u64) != handle.dev
+            || (dst.st_ino as u64) != handle.ino
+        {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
+        unix_rm::remove_contents(dir_fd.as_raw_fd(), dst.st_dev as u64, 0)?;
+        drop(dir_fd);
+
+        // Final unlink by name: re-check identity, and `AT_REMOVEDIR` only ever removes an empty
+        // directory (never follows or removes a symlink).
+        match unix_rm::fstatat_nofollow(root_fd.as_raw_fd(), &folder_c)? {
+            None => Ok(()),
+            Some(st)
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    && (st.st_dev as u64) == handle.dev
+                    && (st.st_ino as u64) == handle.ino =>
+            {
+                let rc = unsafe {
+                    libc::unlinkat(root_fd.as_raw_fd(), folder_c.as_ptr(), libc::AT_REMOVEDIR)
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    Ok(())
+                } else {
+                    Err(ProfileError::Io(e.to_string()))
+                }
+            }
+            Some(_) => Err(ProfileError::PathBoundaryViolation),
+        }
+    }
+
+    #[cfg(not(unix))]
     pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
         if handle.kind != ProfileKind::Ephemeral {
             return Err(ProfileError::PathBoundaryViolation);
@@ -744,5 +960,86 @@ mod tests {
             .unwrap()
             .expect("existing profile should be found");
         assert_eq!(found, created);
+    }
+
+    #[cfg(unix)]
+    fn ephemeral(mgr: &ProfileManager, id: &str) -> ProfileHandle {
+        let h = mgr.open_or_create(ProfileKind::Ephemeral, id).unwrap();
+        std::fs::create_dir_all(h.data_dir().join("a/b")).unwrap();
+        std::fs::write(h.data_dir().join("a/b/f"), b"x").unwrap();
+        h
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_ephemeral_removes_tree_without_following_inner_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"k").unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let h = ephemeral(&mgr, "ok1");
+        std::os::unix::fs::symlink(outside.path(), h.data_dir().join("a/link")).unwrap();
+        mgr.destroy_ephemeral(&h).unwrap();
+        assert!(ProfileManager::is_verifiably_gone(&h));
+        assert!(outside.path().join("keep").exists());
+        // Idempotent when already gone.
+        mgr.destroy_ephemeral(&h).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_ephemeral_refuses_symlink_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"k").unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let h = ephemeral(&mgr, "swap1");
+        let moved = tmp.path().join("moved");
+        std::fs::rename(h.data_dir(), &moved).unwrap();
+        std::os::unix::fs::symlink(outside.path(), h.data_dir()).unwrap();
+        assert_eq!(
+            mgr.destroy_ephemeral(&h),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(outside.path().join("keep").exists());
+        assert!(
+            std::fs::symlink_metadata(h.data_dir())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(moved.join("a/b/f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_ephemeral_refuses_replaced_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let h = ephemeral(&mgr, "repl1");
+        let moved = tmp.path().join("moved");
+        std::fs::rename(h.data_dir(), &moved).unwrap();
+        std::fs::create_dir(h.data_dir()).unwrap();
+        std::fs::write(h.data_dir().join("unrelated"), b"u").unwrap();
+        assert_eq!(
+            mgr.destroy_ephemeral(&h),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(h.data_dir().join("unrelated").exists());
+        assert!(moved.join("a/b/f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_ephemeral_refuses_non_ephemeral_and_foreign_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let agent = mgr.open_or_create(ProfileKind::Agent, "x").unwrap();
+        assert!(mgr.destroy_ephemeral(&agent).is_err());
+        assert!(agent.data_dir().exists());
+        let other = ProfileManager::new(tmp.path().join("root2")).unwrap();
+        let h = ephemeral(&other, "foreign");
+        assert!(mgr.destroy_ephemeral(&h).is_err());
+        assert!(h.data_dir().exists());
     }
 }

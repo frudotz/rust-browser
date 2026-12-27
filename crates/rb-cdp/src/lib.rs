@@ -86,6 +86,8 @@ pub enum CdpError {
     Io(#[from] std::io::Error),
     #[error("timed out after {0:?} waiting for Chromium CDP response (child killed)")]
     Timeout(std::time::Duration),
+    #[error("CDP connection is dead after an earlier timeout/I/O failure (child killed)")]
+    Dead,
 }
 
 /// Default overall deadline for a single blocking CDP call (all pipe reads included).
@@ -112,6 +114,10 @@ fn write_all_deadline(
         }
     }
     while !buf.is_empty() {
+        // Monotonic deadline check on EVERY iteration (short writes / EINTR cannot extend it).
+        if std::time::Instant::now() >= deadline {
+            return Err(CdpError::Timeout(total));
+        }
         match tx.write(buf) {
             Ok(0) => {
                 return Err(CdpError::Io(std::io::ErrorKind::WriteZero.into()));
@@ -157,7 +163,7 @@ fn write_all_deadline(
     Ok(())
 }
 
-/// Deadline-bound write; on timeout kills and reaps `child` so the caller can run cleanup.
+/// Deadline-bound write; on any failure kills and reaps `child` so the caller can run cleanup.
 fn send_bounded(
     tx: &mut File,
     child: &mut Child,
@@ -167,7 +173,7 @@ fn send_bounded(
 ) -> Result<(), CdpError> {
     let r =
         write_all_deadline(tx, buf, deadline, total).and_then(|_| tx.flush().map_err(Into::into));
-    if matches!(r, Err(CdpError::Timeout(_))) {
+    if r.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -184,11 +190,12 @@ fn read_cdp_message(
 ) -> Result<Option<Vec<u8>>, CdpError> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
+        // Monotonic deadline check on EVERY iteration, including when data is already buffered.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CdpError::Timeout(total));
+        }
         if rx.buffer().is_empty() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(CdpError::Timeout(total));
-            }
             let mut pfd = libc::pollfd {
                 fd: rx.get_ref().as_raw_fd(),
                 events: libc::POLLIN,
@@ -338,6 +345,9 @@ pub struct CdpPipeClient {
     call_timeout: std::time::Duration,
     /// Deadline of the in-flight `call()`, shared by its writes, reads and event-handler writes.
     op_deadline: Option<std::time::Instant>,
+    /// Set after any timeout / I/O / framing failure: the child is killed and every later call
+    /// fails immediately with [`CdpError::Dead`] instead of reading buffered pipe data.
+    dead: bool,
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -597,6 +607,7 @@ impl CdpPipeClient {
             cdp_blocked_requests: AtomicUsize::new(0),
             call_timeout: DEFAULT_CDP_CALL_TIMEOUT,
             op_deadline: None,
+            dead: false,
         })
     }
 
@@ -638,6 +649,9 @@ impl CdpPipeClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<u64, CdpError> {
+        if self.dead {
+            return Err(CdpError::Dead);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(sid) = session_id {
@@ -811,28 +825,28 @@ impl CdpPipeClient {
                     } else {
                         json!({ "response": "CancelAuth" })
                     };
-                    let _ = self.send_no_wait(
+                    self.send_no_wait(
                         "Fetch.continueWithAuth",
                         json!({ "requestId": req_id, "authChallengeResponse": auth_resp }),
                         session_id,
-                    );
+                    )?;
                 }
             }
             "Fetch.requestPaused" => {
                 if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
                     if self.check_paused_request_allowed(params) {
-                        let _ = self.send_no_wait(
+                        self.send_no_wait(
                             "Fetch.continueRequest",
                             json!({ "requestId": req_id }),
                             session_id,
-                        );
+                        )?;
                     } else {
                         self.cdp_blocked_requests.fetch_add(1, Ordering::Relaxed);
-                        let _ = self.send_no_wait(
+                        self.send_no_wait(
                             "Fetch.failRequest",
                             json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
                             session_id,
-                        );
+                        )?;
                     }
                 }
             }
@@ -981,7 +995,7 @@ impl CdpPipeClient {
                             preload_id,
                             (child_sid.to_string(), DomainAck::IsolatedPreload),
                         );
-                        let _ = self.send_no_wait(
+                        self.send_no_wait(
                             "Target.setAutoAttach",
                             json!({
                                 "autoAttach": true,
@@ -989,14 +1003,14 @@ impl CdpPipeClient {
                                 "flatten": true
                             }),
                             Some(child_sid),
-                        );
+                        )?;
                     }
                     if waiting {
-                        let _ = self.send_no_wait(
+                        self.send_no_wait(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
                             Some(child_sid),
-                        );
+                        )?;
                     }
                 }
             }
@@ -1017,12 +1031,31 @@ impl CdpPipeClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, CdpError> {
+        if self.dead {
+            return Err(CdpError::Dead);
+        }
         let total = self.call_timeout;
         let deadline = std::time::Instant::now() + total;
         let prev = self.op_deadline.replace(deadline);
         let r = self.call_inner(method, params, session_id, deadline, total);
         self.op_deadline = prev;
+        if matches!(
+            r,
+            Err(CdpError::Timeout(_)
+                | CdpError::Io(_)
+                | CdpError::MessageTooLarge
+                | CdpError::Dead)
+        ) {
+            self.mark_dead();
+        }
         r
+    }
+
+    /// Kill + reap the child and poison this client: no later call may read buffered data.
+    fn mark_dead(&mut self) {
+        self.dead = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     fn call_inner(
@@ -1035,19 +1068,16 @@ impl CdpPipeClient {
     ) -> Result<Value, CdpError> {
         let id = self.send_no_wait(method, params, session_id)?;
         loop {
+            // Deadline checked on every event-loop iteration (buffered events cannot extend it).
+            if std::time::Instant::now() >= deadline {
+                return Err(CdpError::Timeout(total));
+            }
             let mut buf = match read_cdp_message(&mut self.rx, deadline, total) {
                 Ok(Some(b)) => b,
                 Ok(None) => {
                     return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
                 }
-                Err(e) => {
-                    if matches!(e, CdpError::Timeout(_)) {
-                        // Stalled Chromium: kill it so the caller can run cleanup.
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
             if buf.len() > MAX_CDP_MSG_BYTES {
                 return Err(CdpError::MessageTooLarge);
@@ -1555,6 +1585,181 @@ mod tests {
             Err(CdpError::Timeout(_))
         ));
         drop(w);
+    }
+
+    #[cfg(unix)]
+    struct Fake {
+        client: CdpPipeClient,
+        /// Chromium -> client pipe (test writes events here).
+        c2p_w: File,
+        /// Dup of the client -> Chromium write end (test can saturate it).
+        p2c_w_dup: File,
+        /// Chromium-side read end of client -> Chromium pipe.
+        p2c_r: File,
+        pid: u32,
+        _tmp: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    fn fake_client(call_timeout: std::time::Duration) -> Fake {
+        use std::os::fd::FromRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path()).unwrap();
+        let profile = mgr.open_or_create(ProfileKind::Agent, "fake").unwrap();
+        let mut p2c = [0 as libc::c_int; 2];
+        let mut c2p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p2c.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(c2p.as_mut_ptr()) }, 0);
+        let dup = unsafe { libc::dup(p2c[1]) };
+        assert!(dup >= 0);
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let proxy = LocalEnforcementProxy::start(
+            ProxyConfig::default(),
+            ContentFilter::from_rules(Vec::<String>::new()),
+        )
+        .unwrap();
+        let client = CdpPipeClient {
+            child,
+            tx: unsafe { File::from_raw_fd(p2c[1]) },
+            rx: BufReader::new(unsafe { File::from_raw_fd(c2p[0]) }),
+            next_id: AtomicU64::new(1),
+            profile,
+            net_policy: NetworkPolicy::default(),
+            auth_policy: ExternalAuthPolicy::default(),
+            allowed_loopback_ports: Vec::new(),
+            content_filter: ContentFilter::from_rules(Vec::<String>::new()),
+            proxy,
+            sessions: HashMap::new(),
+            pending_acks: HashMap::new(),
+            redirect_tracks: HashMap::new(),
+            redirect_order: VecDeque::new(),
+            cdp_blocked_requests: AtomicUsize::new(0),
+            call_timeout,
+            op_deadline: None,
+            dead: false,
+        };
+        Fake {
+            client,
+            c2p_w: unsafe { File::from_raw_fd(c2p[1]) },
+            p2c_w_dup: unsafe { File::from_raw_fd(dup) },
+            p2c_r: unsafe { File::from_raw_fd(p2c[0]) },
+            pid,
+            _tmp: tmp,
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_gone(pid: u32) -> bool {
+        // Reaped by `Child::wait` => signal 0 reports ESRCH.
+        unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_handler_write_timeout_propagates_and_poisons_client() {
+        let Fake {
+            mut client,
+            mut c2p_w,
+            p2c_w_dup,
+            mut p2c_r,
+            pid,
+            _tmp,
+        } = fake_client(std::time::Duration::from_millis(400));
+        // Fake Chromium: read the request, saturate the client's write pipe, then emit an event
+        // whose handler must write (and therefore stall).
+        let t = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut one = [0u8; 1];
+            loop {
+                p2c_r.read_exact(&mut one).unwrap();
+                if one[0] == 0 {
+                    break;
+                }
+            }
+            let mut dup = p2c_w_dup;
+            let fd = dup.as_raw_fd();
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            let junk = [b'x'; 4096];
+            while dup.write(&junk).is_ok() {}
+            c2p_w
+                .write_all(
+                    b"{\"method\":\"Fetch.authRequired\",\"params\":{\"requestId\":\"r1\",\"authChallenge\":{\"source\":\"Server\"}}}\0",
+                )
+                .unwrap();
+            (c2p_w, dup, p2c_r)
+        });
+        let start = std::time::Instant::now();
+        let r = client.call("Browser.getVersion", json!({}), None);
+        assert!(matches!(r, Err(CdpError::Timeout(_))), "{r:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let keep = t.join().unwrap();
+        assert!(client.dead);
+        assert!(process_gone(pid), "child must be killed and reaped");
+        // Later calls fail immediately with a typed error, even if a response is now buffered.
+        let (mut c2p_w, _dup, _r) = keep;
+        c2p_w.write_all(b"{\"id\":2,\"result\":{}}\0").unwrap();
+        let t0 = std::time::Instant::now();
+        let r2 = client.call("Browser.getVersion", json!({}), None);
+        assert!(matches!(r2, Err(CdpError::Dead)), "{r2:?}");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        let r3 = client.send_no_wait("X.y", json!({}), None);
+        assert!(matches!(r3, Err(CdpError::Dead)), "{r3:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continuous_buffered_events_cannot_exceed_call_deadline() {
+        let Fake {
+            mut client,
+            c2p_w,
+            p2c_w_dup: _d,
+            p2c_r: _r,
+            pid: _,
+            _tmp,
+        } = fake_client(std::time::Duration::from_millis(100));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut w = c2p_w;
+            let ev = b"{\"method\":\"Noop.event\",\"params\":{}}\0".repeat(64);
+            while !stop2.load(Ordering::Relaxed) {
+                if w.write_all(&ev).is_err() {
+                    break;
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        let r = client.call("Browser.getVersion", json!({}), None);
+        stop.store(true, Ordering::Relaxed);
+        drop(client);
+        let _ = t.join();
+        assert!(matches!(r, Err(CdpError::Timeout(_))), "{r:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_deadline_checked_on_every_iteration() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let _r = unsafe { File::from_raw_fd(fds[0]) };
+        let mut tx = unsafe { File::from_raw_fd(fds[1]) };
+        let total = std::time::Duration::ZERO;
+        // Already-elapsed deadline: refused even though the pipe is empty and writable.
+        let res = write_all_deadline(&mut tx, b"{}", std::time::Instant::now(), total);
+        assert!(matches!(res, Err(CdpError::Timeout(_))), "{res:?}");
     }
 
     #[test]

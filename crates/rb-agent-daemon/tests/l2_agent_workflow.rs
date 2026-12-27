@@ -873,3 +873,44 @@ fn failed_cleanup_is_retained_and_retried_after_permissions_restored() {
     assert!(!dir.exists());
     assert!(!pending_failed_cleanups().contains(&dir));
 }
+
+#[cfg(unix)]
+#[test]
+fn production_paths_retry_and_remove_failed_cleanup() {
+    use rb_agent_daemon::workflow::{WorkflowStep, pending_failed_cleanups};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = ProfileManager::new(tmp.path().join("profiles")).unwrap();
+    let net = NetworkPolicy::default();
+    let auth = ExternalAuthPolicy::default();
+    let gov = ResourceGovernor::new(GovernorConfig::default());
+    let audit = WorkflowAuditLog::new();
+    let orch = AgentWorkflowOrchestrator::new(&profiles, &net, &auth, &gov, None, &audit);
+    let s = orch.begin_session(ProfileKind::Ephemeral).unwrap();
+    let dir = s.handle().data_dir().to_path_buf();
+    std::fs::write(dir.join("f"), b"x").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::remove_file(dir.join("f")).is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // permissions not enforced (root)
+    }
+    assert!(!s.close());
+    assert!(pending_failed_cleanups().contains(&dir));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Next production session create sweeps the registry: no explicit retry call.
+    let next = orch.begin_session(ProfileKind::Ephemeral).unwrap();
+    assert!(
+        !dir.exists(),
+        "failed cleanup must be retried on session create"
+    );
+    assert!(!pending_failed_cleanups().contains(&dir));
+    assert!(
+        audit
+            .snapshot()
+            .iter()
+            .any(|e| e.step == WorkflowStep::CleanupSweep
+                && e.ok
+                && e.reason == WorkflowReason::Ok)
+    );
+    assert!(next.close());
+}

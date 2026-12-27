@@ -244,6 +244,18 @@ impl List {
         })
     }
 
+    /// The most recent downloads, for the top bar's popover: what is running
+    /// first, then the rest, newest first. Private windows see only private
+    /// ones, and the others the rest.
+    pub fn recent(&self, private: bool, limit: usize) -> Vec<&Item> {
+        let own = || self.items.iter().filter(move |item| item.private == private);
+        own()
+            .filter(|item| item.is_active())
+            .chain(own().filter(|item| !item.is_active()))
+            .take(limit)
+            .collect()
+    }
+
     /// Private downloads are gone once their sidebar row is.
     fn drop_private(&mut self, now: Instant) {
         self.items.retain(|item| {

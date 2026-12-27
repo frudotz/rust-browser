@@ -12,13 +12,20 @@
 //! is the caption bar, with the window's buttons at its right; on macOS the
 //! traffic lights are at its left.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
-    div, point, prelude::*, px, rgba, AnyElement, Context, DragMoveEvent, ElementId, MouseButton,
-    Role, ScrollHandle, ScrollWheelEvent, SharedString, Window,
+    div, point, prelude::*, px, relative, rgba, AnyElement, Context, DragMoveEvent, ElementId,
+    ImageSource, MouseButton, Role, ScrollHandle, ScrollWheelEvent, SharedString, Window,
 };
+use gpui_cef::{DownloadAction, DownloadState};
 
 use super::{BrowserWindow, DraggedTab, DropSlot, Tab};
-use crate::{layout::Layout, style::*};
+use crate::{
+    downloads::{Downloads, Item},
+    layout::Layout,
+    style::*,
+};
 
 /// The height of the tab strip. It holds the traffic lights on macOS and the
 /// caption buttons on Windows.
@@ -27,6 +34,17 @@ pub(super) const STRIP_HEIGHT: f32 = 40.;
 pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 /// Everything the page is pushed down by.
 pub(super) const TOPBAR_HEIGHT: f32 = STRIP_HEIGHT + TOOLBAR_HEIGHT;
+/// The bookmarks bar under the toolbar, when it is on.
+pub(super) const BOOKMARKS_BAR_HEIGHT: f32 = 32.;
+/// The downloads popover: its width, the height of a row, how many rows it
+/// lists, and the row that opens the whole list.
+const DOWNLOADS_POPOVER_WIDTH: f32 = 320.;
+const DOWNLOAD_ROW_HEIGHT: f32 = 48.;
+const DOWNLOADS_POPOVER_ROWS: usize = 5;
+const DOWNLOADS_FOOTER_HEIGHT: f32 = 30.;
+/// How long after an outside click closes the popover its own button
+/// ignores a click, which is that same click.
+const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(250);
 /// The tab itself, within the strip.
 const TAB_HEIGHT: f32 = 32.;
 /// A pinned tab or a favorite: a square with the icon.
@@ -149,10 +167,22 @@ pub(super) fn tab_menu_rows(
     rows
 }
 
-/// How tall a menu of `rows` is: each row's height, the separator, and the
-/// surface's padding.
+/// How tall a menu of `rows` is: each row's height, the separator (1px and
+/// 4px margins), and the surface's padding (4px a side) and 1px border.
 pub(super) fn tab_menu_height(rows: usize) -> f32 {
-    rows as f32 * 30. + 9. + 8.
+    rows as f32 * 30. + 9. + 8. + 2.
+}
+
+/// How tall the downloads popover is with `rows` listed: the rows (or one
+/// line saying there are none), the separator, the footer, and the surface's
+/// padding and border.
+pub(super) fn downloads_popover_height(rows: usize) -> f32 {
+    let list = if rows == 0 {
+        DOWNLOADS_FOOTER_HEIGHT
+    } else {
+        rows as f32 * DOWNLOAD_ROW_HEIGHT
+    };
+    list + 9. + DOWNLOADS_FOOTER_HEIGHT + 8. + 2.
 }
 
 impl BrowserWindow {
@@ -166,7 +196,17 @@ impl BrowserWindow {
     /// in the sidebar layout, or while a page has the whole window.
     pub(super) fn topbar_height(&self) -> f32 {
         if self.topbar_layout() && !self.is_page_fullscreen() {
-            TOPBAR_HEIGHT
+            TOPBAR_HEIGHT + self.bookmarks_bar_height()
+        } else {
+            0.
+        }
+    }
+
+    /// The bookmarks bar's height: nothing unless it is turned on, and the
+    /// window is in the top bar layout.
+    pub(super) fn bookmarks_bar_height(&self) -> f32 {
+        if self.topbar_layout() && crate::settings::current().bookmarks_bar {
+            BOOKMARKS_BAR_HEIGHT
         } else {
             0.
         }
@@ -193,12 +233,14 @@ impl BrowserWindow {
             .top_0()
             .left_0()
             .w_full()
-            .h(px(TOPBAR_HEIGHT))
+            .h(px(TOPBAR_HEIGHT + self.bookmarks_bar_height()))
             .flex()
             .flex_col()
             .child(self.render_tab_strip(width, fullscreen, window, cx))
             .child(self.render_toolbar(cx))
+            .children(self.render_bookmarks_bar(cx))
             .children(self.render_tab_menu(cx))
+            .children(self.render_downloads_popover(cx))
             .into_any_element()
     }
 
@@ -570,8 +612,8 @@ impl BrowserWindow {
             )
             .child(self.render_space_chooser(cx))
             .child(
-                self.icon_button("topbar-downloads", "download", true, cx, |_, window, cx| {
-                    window.dispatch_action(Box::new(crate::actions::ShowDownloads), cx)
+                self.icon_button("topbar-downloads", "download", true, cx, |this, _, cx| {
+                    this.toggle_downloads_popover(cx)
                 })
                 .aria_label("Downloads"),
             )
@@ -588,6 +630,293 @@ impl BrowserWindow {
                 .aria_label("Settings"),
             )
             .into_any_element()
+    }
+
+    /// Opens the downloads popover, or closes it. A click that just closed
+    /// it from outside is that button's own, and doesn't open it again.
+    fn toggle_downloads_popover(&mut self, cx: &mut Context<Self>) {
+        if self.downloads_popover {
+            self.downloads_popover = false;
+        } else if !self
+            .downloads_popover_closed
+            .is_some_and(|closed| closed.elapsed() < POPOVER_REOPEN_GUARD)
+        {
+            self.downloads_popover = true;
+            self.tab_menu = None;
+        }
+        cx.notify();
+    }
+
+    /// What the popover lists: the latest downloads of this window's kind.
+    fn popover_items(&self, cx: &gpui::App) -> Vec<Item> {
+        Downloads::global(cx)
+            .read(cx)
+            .list()
+            .recent(self.is_private(), DOWNLOADS_POPOVER_ROWS)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Where the downloads popover is in the window, so the page has a hole
+    /// cut where it hangs over it.
+    pub(super) fn downloads_popover_spot(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(gpui::Bounds<gpui::Pixels>, gpui::Pixels)> {
+        if !self.topbar_layout() || !self.downloads_popover {
+            return None;
+        }
+        let rows = self.popover_items(cx).len();
+        let left = (self.topbar_width - DOWNLOADS_POPOVER_WIDTH - 8.).max(6.);
+        let bounds = gpui::Bounds::new(
+            point(px(left), px(self.popover_top())),
+            gpui::size(
+                px(DOWNLOADS_POPOVER_WIDTH),
+                px(downloads_popover_height(rows)),
+            ),
+        );
+        Some((bounds, px(12.)))
+    }
+
+    /// The popover hangs just under the toolbar.
+    fn popover_top(&self) -> f32 {
+        TOPBAR_HEIGHT - 4.
+    }
+
+    /// The list that opens from the toolbar's downloads button: progress,
+    /// pause and cancel for what is running, and a way to the whole list.
+    fn render_downloads_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.downloads_popover {
+            return None;
+        }
+        let items = self.popover_items(cx);
+        let left = (self.topbar_width - DOWNLOADS_POPOVER_WIDTH - 8.).max(6.);
+        let mut menu = menu_surface()
+            .id("downloads-popover")
+            .role(Role::Dialog)
+            .aria_label("Downloads")
+            .occlude()
+            .w(px(DOWNLOADS_POPOVER_WIDTH))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.downloads_popover = false;
+                this.downloads_popover_closed = Some(Instant::now());
+                cx.notify();
+            }));
+        if items.is_empty() {
+            menu = menu.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(DOWNLOADS_FOOTER_HEIGHT))
+                    .px_2()
+                    .text_sm()
+                    .text_color(rgba(colors().text_faint))
+                    .child("No downloads yet"),
+            );
+        }
+        menu = menu
+            .children(items.iter().map(|item| self.render_popover_row(item, cx)))
+            .child(menu_separator())
+            .child(
+                div()
+                    .id("downloads-popover-all")
+                    .role(Role::MenuItem)
+                    .aria_label("Show all downloads")
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(DOWNLOADS_FOOTER_HEIGHT))
+                    .px_2()
+                    .rounded(px(8.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.downloads_popover = false;
+                        window.dispatch_action(Box::new(crate::actions::ShowDownloads), cx);
+                        cx.notify();
+                    }))
+                    .child("Show all downloads"),
+            );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(point(px(left), px(self.popover_top())))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// A download in the popover: its name, its state, and a bar while it
+    /// runs, at a fixed height so the popover's size is known.
+    fn render_popover_row(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let key = item.key;
+        let paused = item.state == DownloadState::Paused;
+        let id = |name: &'static str| SharedString::from(format!("popover-download-{name}-{key}"));
+        let controls = if item.is_active() {
+            let (icon_name, action) = if paused {
+                ("player-play", DownloadAction::Resume)
+            } else {
+                ("player-pause", DownloadAction::Pause)
+            };
+            vec![
+                self.icon_button(id("pause"), icon_name, true, cx, move |_, _, cx| {
+                    Downloads::global(cx)
+                        .update(cx, |downloads, cx| downloads.control(key, action, cx))
+                })
+                .aria_label(if paused {
+                    "Resume Download"
+                } else {
+                    "Pause Download"
+                }),
+                self.icon_button(id("cancel"), "x", true, cx, move |_, _, cx| {
+                    Downloads::global(cx).update(cx, |downloads, cx| {
+                        downloads.control(key, DownloadAction::Cancel, cx)
+                    })
+                })
+                .aria_label("Cancel Download"),
+            ]
+        } else {
+            vec![self
+                .icon_button(id("reveal"), "folder", true, cx, move |_, _, cx| {
+                    Downloads::global(cx).read(cx).reveal(key, cx)
+                })
+                .aria_label("Show in Finder")]
+        };
+        div()
+            .id(id("row"))
+            .role(Role::Group)
+            .aria_label(SharedString::from(format!(
+                "{}, {}",
+                item.name(),
+                item.status()
+            )))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(DOWNLOAD_ROW_HEIGHT))
+            .px_2()
+            .rounded(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("download", rgba(colors().text_dim)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(SharedString::from(item.name())),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgba(colors().text_faint))
+                                    .child(SharedString::from(item.status())),
+                            ),
+                    )
+                    .children(controls),
+            )
+            .children(item.is_active().then(|| {
+                div()
+                    .mt_1()
+                    .h(px(3.))
+                    .w_full()
+                    .rounded(px(2.))
+                    .bg(rgba(colors().stroke))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(item.progress().unwrap_or(0.)))
+                            .rounded(px(2.))
+                            .bg(rgba(colors().accent)),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// The favorites as a row of links under the toolbar, when the setting
+    /// is on. A link opens its favorite; a right-click is the tab's menu.
+    fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.bookmarks_bar_height() == 0. {
+            return None;
+        }
+        let favorites = &self.space().favorites;
+        let links = favorites.iter().map(|tab| {
+            let id = tab.id;
+            let selected = self.active == Some(id);
+            let face: AnyElement = match &tab.favicon {
+                Some(favicon) => gpui::img(ImageSource::Render(favicon.clone()))
+                    .size(px(14.))
+                    .rounded(px(3.))
+                    .into_any_element(),
+                None => icon(tab.icon, rgba(colors().text_dim)).into_any_element(),
+            };
+            div()
+                .id(ElementId::NamedInteger("bookmark".into(), id))
+                .role(Role::Link)
+                .aria_label(self.tab_accessible_label(tab, cx))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .max_w(px(160.))
+                .h(px(24.))
+                .px_2()
+                .rounded(px(8.))
+                .text_xs()
+                .cursor_pointer()
+                .when(selected, |link| link.bg(rgba(colors().glass_active)))
+                .hover(|style| style.bg(rgba(colors().glass_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(id, window, cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
+                )
+                .child(face)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(tab.label(cx))),
+                )
+        });
+        Some(
+            div()
+                .id("bookmarks-bar")
+                .role(Role::Toolbar)
+                .aria_label("Bookmarks")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.))
+                .w_full()
+                .h(px(BOOKMARKS_BAR_HEIGHT))
+                .px(px(8.))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, window_drag_handle)
+                .children(links)
+                .when(favorites.is_empty(), |bar| {
+                    bar.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(colors().text_faint))
+                            .child("Favorites show here. Add one from a tab's menu."),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// The spaces, compactly: an icon for each, the one showing lit, and a
@@ -790,6 +1119,21 @@ mod tests {
         // A favorite has no name to edit.
         assert_eq!(tab_menu_rows(true, false, true, false, false, false), 3);
         assert!(tab_menu_height(9) > tab_menu_height(5));
+        // The surface's border and padding are in it: a bare separator and
+        // one row is 30 + 9 + 8 + 2.
+        assert_eq!(tab_menu_height(1), 49.);
+    }
+
+    #[test]
+    fn the_downloads_popover_has_room_for_its_rows_and_its_footer() {
+        // No downloads is one line and the footer.
+        assert_eq!(downloads_popover_height(0), downloads_popover_height(0));
+        assert!(downloads_popover_height(3) > downloads_popover_height(1));
+        assert!(downloads_popover_height(1) > downloads_popover_height(0));
+        assert_eq!(
+            downloads_popover_height(2) - downloads_popover_height(1),
+            DOWNLOAD_ROW_HEIGHT
+        );
     }
 
     #[test]

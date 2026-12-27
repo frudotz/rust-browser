@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -79,6 +79,10 @@ pub enum WorkflowReason {
     SandboxUnavailable,
     InvalidRequest,
     ExecutionError,
+    /// Admission control (memory backpressure) refused new session creation.
+    BackpressureQueued,
+    /// Ephemeral profile directory could not be verifiably destroyed.
+    CleanupFailed,
 }
 
 /// Enum-only audit entry: never carries URLs, tokens, credentials, or error text.
@@ -262,8 +266,9 @@ impl<'a> WorkflowSession<'a> {
         if self.destroyed {
             return true;
         }
-        let _ = self.profiles.destroy_ephemeral(&self.handle);
-        self.destroyed = !self.handle.data_dir().exists();
+        // Never discard deletion errors: success requires the directory to be verifiably gone.
+        let deleted = self.profiles.destroy_ephemeral(&self.handle).is_ok();
+        self.destroyed = deleted && ProfileManager::is_verifiably_gone(&self.handle);
         self.destroyed
     }
 
@@ -422,6 +427,8 @@ pub struct AgentWorkflowOrchestrator<'a> {
     worker_bin: Option<&'a Path>,
     audit: &'a WorkflowAuditLog,
     adblock_rules: Vec<String>,
+    /// Daemon admission-control flag; when set, creating a new session is refused (fail closed).
+    admission_denied: Option<&'a AtomicBool>,
 }
 
 fn truncate_utf8(s: &str, max: usize) -> (String, bool) {
@@ -478,7 +485,14 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            admission_denied: None,
         }
+    }
+
+    /// Route session creation through the daemon's admission/backpressure flag.
+    pub fn with_admission(mut self, denied: &'a AtomicBool) -> Self {
+        self.admission_denied = Some(denied);
+        self
     }
 
     pub fn with_adblock_rules(mut self, rules: Vec<String>) -> Self {
@@ -511,6 +525,15 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
     /// Create a fresh owned Ephemeral session (opaque CSPRNG id, RAII cleanup).
     pub fn begin_session(&self, kind: ProfileKind) -> Result<WorkflowSession<'a>, WorkflowError> {
         Self::require_ephemeral(kind)?;
+        if self
+            .admission_denied
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Err(WorkflowError::new(
+                WorkflowReason::BackpressureQueued,
+                "new session queued: protected tabs currently exceed memory budget",
+            ));
+        }
         let tok = SecretToken::generate()
             .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
         let session_id = format!("sess-{}", &tok.as_str()[..24]);
@@ -764,7 +787,19 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
         let session_id = session.session_id().to_string();
         let session_owned = session.is_owned();
         let session_kind = session.handle().kind();
-        let session_destroyed = trace.step(WorkflowStep::SessionClose, || Ok(session.close()))?;
+        let session_destroyed = session.close();
+        // Owned sessions must be verifiably destroyed; a failed cleanup is audited as a failure.
+        let (close_ok, close_reason) = if session_owned && !session_destroyed {
+            (false, WorkflowReason::CleanupFailed)
+        } else {
+            (true, WorkflowReason::Ok)
+        };
+        trace.steps.push(self.audit.record(
+            trace.run,
+            WorkflowStep::SessionClose,
+            close_ok,
+            close_reason,
+        ));
 
         Ok(InspectReport {
             workflow: "agent.ephemeral.inspect_page",

@@ -415,10 +415,19 @@ impl DaemonState {
                     let removed = self.active_sessions.lock().remove(sid);
                     let mut destroyed_ephemeral = false;
                     if let Some(handle) = removed {
+                        let mut closed = true;
                         if handle.kind() == ProfileKind::Ephemeral {
-                            destroyed_ephemeral = self.profiles.destroy_ephemeral(&handle).is_ok();
+                            destroyed_ephemeral = self.profiles.destroy_ephemeral(&handle).is_ok()
+                                && ProfileManager::is_verifiably_gone(&handle);
+                            if !destroyed_ephemeral {
+                                // Fail closed: keep tracking so cleanup can be retried.
+                                closed = false;
+                                self.active_sessions
+                                    .lock()
+                                    .insert(sid.to_string(), handle.clone());
+                            }
                         }
-                        Ok(json!({ "closed": true, "ephemeral_destroyed": destroyed_ephemeral }))
+                        Ok(json!({ "closed": closed, "ephemeral_destroyed": destroyed_ephemeral }))
                     } else {
                         Ok(json!({ "closed": false, "ephemeral_destroyed": false }))
                     }
@@ -484,6 +493,8 @@ fn workflow_reason_to_audit(r: WorkflowReason) -> AuditReason {
         WorkflowReason::SandboxUnavailable => AuditReason::SandboxUnavailable,
         WorkflowReason::InvalidRequest => AuditReason::InvalidRequest,
         WorkflowReason::ExecutionError => AuditReason::ExecutionError,
+        WorkflowReason::BackpressureQueued => AuditReason::BackpressureQueued,
+        WorkflowReason::CleanupFailed => AuditReason::ExecutionError,
     }
 }
 
@@ -532,7 +543,8 @@ impl DaemonState {
             &self.governor,
             self.worker_bin.as_deref(),
             &self.workflow_audit,
-        );
+        )
+        .with_admission(&self.admission_backpressure);
         let report = orch
             .inspect_page(&req)
             .map_err(|e| (workflow_reason_to_audit(e.reason), e.message))?;

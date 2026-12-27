@@ -31,7 +31,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(unix)]
@@ -82,6 +84,78 @@ pub enum CdpError {
     Protocol(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("timed out after {0:?} waiting for Chromium CDP response (child killed)")]
+    Timeout(std::time::Duration),
+}
+
+/// Default overall deadline for a single blocking CDP call (all pipe reads included).
+pub const DEFAULT_CDP_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Read one NUL-terminated CDP message from `rx`, never blocking past `deadline`.
+/// Returns `Ok(None)` on EOF. Errors with `CdpError::Timeout` when the deadline elapses.
+#[cfg(unix)]
+fn read_cdp_message(
+    rx: &mut BufReader<File>,
+    deadline: std::time::Instant,
+    total: std::time::Duration,
+) -> Result<Option<Vec<u8>>, CdpError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if rx.buffer().is_empty() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Timeout(total));
+            }
+            let mut pfd = libc::pollfd {
+                fd: rx.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: `pfd` is a valid pollfd for one descriptor owned by `rx`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(CdpError::Io(e));
+            }
+            if rc == 0 {
+                return Err(CdpError::Timeout(total));
+            }
+        }
+        let chunk = rx.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if buf.is_empty() { None } else { Some(buf) });
+        }
+        let (take, found) = match chunk.iter().position(|b| *b == 0) {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        buf.extend_from_slice(&chunk[..take]);
+        rx.consume(take);
+        if buf.len() > MAX_CDP_MSG_BYTES + 1 {
+            return Err(CdpError::MessageTooLarge);
+        }
+        if found {
+            return Ok(Some(buf));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_cdp_message(
+    rx: &mut BufReader<File>,
+    _deadline: std::time::Instant,
+    _total: std::time::Duration,
+) -> Result<Option<Vec<u8>>, CdpError> {
+    let mut buf = Vec::new();
+    let n = rx
+        .by_ref()
+        .take((MAX_CDP_MSG_BYTES + 1) as u64)
+        .read_until(0u8, &mut buf)?;
+    Ok(if n == 0 { None } else { Some(buf) })
 }
 
 pub struct CdpLaunchConfig {
@@ -177,6 +251,8 @@ pub struct CdpPipeClient {
     redirect_order: VecDeque<String>,
     /// Count of browser-side requests blocked by `Fetch.requestPaused` policy/adblock/downgrade.
     cdp_blocked_requests: AtomicUsize,
+    /// Overall deadline applied to each blocking CDP call.
+    call_timeout: std::time::Duration,
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -434,6 +510,7 @@ impl CdpPipeClient {
             redirect_tracks: HashMap::new(),
             redirect_order: VecDeque::new(),
             cdp_blocked_requests: AtomicUsize::new(0),
+            call_timeout: DEFAULT_CDP_CALL_TIMEOUT,
         })
     }
 
@@ -852,16 +929,23 @@ impl CdpPipeClient {
     ) -> Result<Value, CdpError> {
         let id = self.send_no_wait(method, params, session_id)?;
 
+        let total = self.call_timeout;
+        let deadline = std::time::Instant::now() + total;
         loop {
-            let mut buf = Vec::new();
-            let n = self
-                .rx
-                .by_ref()
-                .take((MAX_CDP_MSG_BYTES + 1) as u64)
-                .read_until(0u8, &mut buf)?;
-            if n == 0 {
-                return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
-            }
+            let mut buf = match read_cdp_message(&mut self.rx, deadline, total) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Err(CdpError::Protocol("CDP pipe closed unexpectedly".into()));
+                }
+                Err(e) => {
+                    if matches!(e, CdpError::Timeout(_)) {
+                        // Stalled Chromium: kill it so the caller can run cleanup.
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                    }
+                    return Err(e);
+                }
+            };
             if buf.len() > MAX_CDP_MSG_BYTES {
                 return Err(CdpError::MessageTooLarge);
             }
@@ -1274,6 +1358,11 @@ impl CdpPipeClient {
         probe
     }
 
+    /// Override the overall per-call CDP deadline (default [`DEFAULT_CDP_CALL_TIMEOUT`]).
+    pub fn set_call_timeout(&mut self, t: std::time::Duration) {
+        self.call_timeout = t;
+    }
+
     pub fn close(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1299,6 +1388,46 @@ mod tests {
         let human = mgr.open_or_create(ProfileKind::Human, "personal").unwrap();
         let res = CdpPipeClient::launch(human, CdpLaunchConfig::default());
         assert!(matches!(res, Err(CdpError::HumanProfileForbidden)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_pipe_read_times_out_instead_of_blocking() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Writer end held open (stalled child) but never written to.
+        let _w_keep = unsafe { File::from_raw_fd(fds[1]) };
+        let mut rx = BufReader::new(unsafe { File::from_raw_fd(fds[0]) });
+        let total = std::time::Duration::from_millis(150);
+        let start = std::time::Instant::now();
+        let res = read_cdp_message(&mut rx, start + total, total);
+        assert!(matches!(res, Err(CdpError::Timeout(_))), "{res:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_read_returns_message_then_eof_and_partial_message_times_out() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut w = unsafe { File::from_raw_fd(fds[1]) };
+        let mut rx = BufReader::new(unsafe { File::from_raw_fd(fds[0]) });
+        let total = std::time::Duration::from_millis(150);
+        w.write_all(b"{\"id\":1}\0{\"id\"").unwrap();
+        let dl = std::time::Instant::now() + total;
+        assert_eq!(
+            read_cdp_message(&mut rx, dl, total).unwrap().unwrap(),
+            b"{\"id\":1}\0"
+        );
+        // Truncated second message with writer still open -> timeout, not a hang.
+        let dl = std::time::Instant::now() + total;
+        assert!(matches!(
+            read_cdp_message(&mut rx, dl, total),
+            Err(CdpError::Timeout(_))
+        ));
+        drop(w);
     }
 
     #[test]

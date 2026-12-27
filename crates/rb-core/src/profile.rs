@@ -643,8 +643,28 @@ impl ProfileManager {
         if handle.kind != ProfileKind::Ephemeral {
             return Err(ProfileError::PathBoundaryViolation);
         }
+        match fs::symlink_metadata(&handle.data_dir) {
+            // Verifiably absent: nothing left to destroy.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Inaccessible (permission, I/O): cannot claim the directory is gone.
+            Err(e) => return Err(ProfileError::Io(e.to_string())),
+            Ok(_) => {}
+        }
         handle.verify_directory_identity()?;
-        fs::remove_dir_all(&handle.data_dir).map_err(|e| ProfileError::Io(e.to_string()))
+        match fs::remove_dir_all(&handle.data_dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ProfileError::Io(e.to_string())),
+        }
+    }
+
+    /// `true` only if the handle's directory is verifiably absent (`NotFound`); any other
+    /// metadata error (e.g. permission denied) is NOT treated as absent.
+    pub fn is_verifiably_gone(handle: &ProfileHandle) -> bool {
+        matches!(
+            fs::symlink_metadata(&handle.data_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
     }
 
     pub fn authorize_access(

@@ -329,6 +329,13 @@ fn run_agent_workflow(args: &[String]) -> i32 {
             serde_json::json!({ "closed": false, "ephemeral_destroyed": false })
         }
     };
+    // An OK RPC is not enough: the ephemeral directory must be verifiably destroyed.
+    if closed.get("ephemeral_destroyed").and_then(|v| v.as_bool()) != Some(true) {
+        eprintln!(
+            "error: session cleanup failed: ephemeral profile for session {session_id} was not destroyed (ephemeral_destroyed != true)"
+        );
+        exit = 1;
+    }
     if let Some((stage, err)) = stage_error {
         println!(
             "{}",

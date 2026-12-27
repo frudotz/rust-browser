@@ -671,3 +671,167 @@ fn l2_live_chrome_ephemeral_browse_when_enabled() {
     assert!(s.close());
     assert!(!dir.exists());
 }
+
+/// In-process daemon (no socket): exercises the real RPC dispatcher incl. auth + capability checks.
+struct Direct {
+    state: DaemonState,
+    token: String,
+    prof_dir: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+impl Direct {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let prof_dir = tmp.path().join("profiles");
+        let tok = SecretToken::generate().unwrap();
+        let token = tok.as_str().to_string();
+        let auth = AuthContext::new(tok, ALL_CAPS);
+        let state = DaemonState::new(auth, &prof_dir, Some(worker_binary_path())).unwrap();
+        Self {
+            state,
+            token,
+            prof_dir,
+            _tmp: tmp,
+        }
+    }
+
+    fn call(&self, cap: Capability, method: &str, params: Value) -> IpcResponse {
+        let env = rb_core::ipc::IpcEnvelope {
+            token: self.token.clone(),
+            required_capability: cap,
+            request_id: 1,
+            method: method.to_string(),
+            params,
+        };
+        self.state
+            .handle_envelope(rb_agent_daemon::AuditPeerIdentity::UnixUid(0), &env)
+    }
+
+    fn ephemeral_dirs(&self) -> Vec<String> {
+        std::fs::read_dir(&self.prof_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("ephemeral-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn l2_inspect_page_rejected_when_admission_backpressure_denies_new_session() {
+    use std::sync::atomic::Ordering;
+    let d = Direct::start();
+    d.state
+        .admission_backpressure
+        .store(true, Ordering::Relaxed);
+    let params = json!({"url": "https://example.com/", "html": "<h1>x</h1>"});
+    let r = d.call(
+        Capability::ParseSemantic,
+        "workflow.inspect_page",
+        params.clone(),
+    );
+    assert!(!r.ok, "inspect_page must fail closed under backpressure");
+    assert!(r.error.unwrap().contains("queued"));
+    assert!(d.ephemeral_dirs().is_empty(), "no session may be created");
+
+    // Lifting backpressure admits the request past admission (later stages may still depend on
+    // host sandbox support, so only assert it is no longer refused by admission control).
+    d.state
+        .admission_backpressure
+        .store(false, Ordering::Relaxed);
+    let r = d.call(Capability::ParseSemantic, "workflow.inspect_page", params);
+    assert!(r.ok || !r.error.unwrap_or_default().contains("queued"));
+}
+
+#[test]
+fn l2_orchestrator_begin_session_refused_under_admission_denial() {
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = ProfileManager::new(tmp.path().join("profiles")).unwrap();
+    let (net, auth) = (NetworkPolicy::default(), ExternalAuthPolicy::default());
+    let gov = ResourceGovernor::new(GovernorConfig::default());
+    let audit = WorkflowAuditLog::new();
+    let denied = AtomicBool::new(true);
+    let orch = AgentWorkflowOrchestrator::new(&profiles, &net, &auth, &gov, None, &audit)
+        .with_admission(&denied);
+    let e = orch.begin_session(ProfileKind::Ephemeral).err().unwrap();
+    assert_eq!(e.reason, WorkflowReason::BackpressureQueued);
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+#[test]
+fn l2_failed_ephemeral_cleanup_is_never_reported_as_destroyed() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        return; // permissions are not enforced for root
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("profiles");
+    let profiles = ProfileManager::new(&root).unwrap();
+    let (net, auth) = (NetworkPolicy::default(), ExternalAuthPolicy::default());
+    let gov = ResourceGovernor::new(GovernorConfig::default());
+    let audit = WorkflowAuditLog::new();
+    let orch = AgentWorkflowOrchestrator::new(&profiles, &net, &auth, &gov, None, &audit);
+
+    let s = orch.begin_session(ProfileKind::Ephemeral).unwrap();
+    let handle = s.handle().clone();
+    // Parent not writable: remove_dir_all of the child fails with EACCES.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let destroyed = s.close();
+    let direct = profiles.destroy_ephemeral(&handle);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!destroyed, "close() must not claim success");
+    assert!(direct.is_err(), "deletion error must propagate");
+    assert!(handle.data_dir().exists());
+
+    // Once deletable, destroy succeeds; a missing dir (NotFound) is OK.
+    profiles.destroy_ephemeral(&handle).unwrap();
+    assert!(!handle.data_dir().exists());
+    profiles.destroy_ephemeral(&handle).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn l2_session_close_rpc_reports_ephemeral_destroyed_false_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        return;
+    }
+    let d = Direct::start();
+    let r = d.call(
+        Capability::SessionManage,
+        "session.create",
+        json!({"kind": "Ephemeral"}),
+    );
+    let sid = r.result.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::set_permissions(&d.prof_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = d.call(
+        Capability::SessionManage,
+        "session.close",
+        json!({"session_id": sid}),
+    );
+    std::fs::set_permissions(&d.prof_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let res = r.result.unwrap();
+    assert_eq!(res["ephemeral_destroyed"], json!(false));
+    assert_eq!(res["closed"], json!(false));
+    // Retry now succeeds because the session stayed tracked.
+    let r = d.call(
+        Capability::SessionManage,
+        "session.close",
+        json!({"session_id": sid}),
+    );
+    assert_eq!(r.result.unwrap()["ephemeral_destroyed"], json!(true));
+    assert!(d.ephemeral_dirs().is_empty());
+}

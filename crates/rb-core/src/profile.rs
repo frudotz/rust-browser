@@ -159,14 +159,92 @@ mod unix_rm {
     pub(super) struct MountGuard {
         /// Injectable device check: `(child_dev, root_dev) -> crosses`.
         dev_crosses: fn(u64, u64) -> bool,
-        #[cfg(target_os = "linux")]
-        mounts: std::collections::HashSet<Vec<u8>>,
         #[cfg(not(target_os = "linux"))]
         root_fsid: (i32, i32),
     }
 
     fn default_dev_crosses(child: u64, root: u64) -> bool {
         child != root
+    }
+
+    /// Fresh mountinfo mount-point set; fails closed when unreadable.
+    #[cfg(target_os = "linux")]
+    fn read_mounts() -> Result<std::collections::HashSet<Vec<u8>>, ProfileError> {
+        let data = std::fs::read("/proc/self/mountinfo")
+            .map_err(|e| ProfileError::MountBoundary(format!("cannot read mountinfo: {e}")))?;
+        let mut mounts = std::collections::HashSet::new();
+        for line in data.split(|b| *b == b'\n') {
+            if let Some(f) = line.split(|b| *b == b' ').nth(4) {
+                mounts.insert(unescape_mountinfo(f));
+            }
+        }
+        Ok(mounts)
+    }
+
+    /// 0 = unknown, 1 = openat2 works (kernel-atomic RESOLVE_NO_XDEV), 2 = unavailable.
+    #[cfg(target_os = "linux")]
+    static OPENAT2_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    const SYS_OPENAT2: libc::c_long = 437;
+    #[cfg(target_os = "linux")]
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    #[cfg(target_os = "linux")]
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    #[cfg(target_os = "linux")]
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+    /// `openat2` refusing mount crossings and symlinks atomically in the kernel.
+    /// `Ok(None)` means openat2 is unavailable (caller falls back).
+    #[cfg(target_os = "linux")]
+    fn openat2_dir(parent: libc::c_int, name: &CStr) -> Result<Option<libc::c_int>, ProfileError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if OPENAT2_STATE.load(Relaxed) == 2 {
+            return Ok(None);
+        }
+        let how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                SYS_OPENAT2,
+                parent as libc::c_long,
+                name.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd >= 0 {
+            OPENAT2_STATE.store(1, Relaxed);
+            return Ok(Some(fd as libc::c_int));
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EINVAL)
+                if OPENAT2_STATE.load(Relaxed) != 1 =>
+            {
+                OPENAT2_STATE.store(2, Relaxed);
+                Ok(None)
+            }
+            Some(libc::EXDEV) => {
+                tracing_log("mount point");
+                Err(ProfileError::MountBoundary(
+                    "directory is on another mount (openat2 RESOLVE_NO_XDEV)".into(),
+                ))
+            }
+            Some(libc::ENOENT) => Ok(Some(-1)),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(ProfileError::PathBoundaryViolation),
+            _ => Err(io_err()),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -205,19 +283,7 @@ mod unix_rm {
             #[cfg(target_os = "linux")]
             {
                 let _ = root_fd;
-                let data = std::fs::read("/proc/self/mountinfo").map_err(|e| {
-                    ProfileError::MountBoundary(format!("cannot read mountinfo: {e}"))
-                })?;
-                let mut mounts = std::collections::HashSet::new();
-                for line in data.split(|b| *b == b'\n') {
-                    if let Some(f) = line.split(|b| *b == b' ').nth(4) {
-                        mounts.insert(unescape_mountinfo(f));
-                    }
-                }
-                Ok(Self {
-                    dev_crosses,
-                    mounts,
-                })
+                Ok(Self { dev_crosses })
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -245,11 +311,17 @@ mod unix_rm {
             }
             #[cfg(target_os = "linux")]
             {
+                // With openat2 the kernel already refused any mount crossing atomically.
+                if OPENAT2_STATE.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+                    return Ok(());
+                }
+                // Fallback: fresh mountinfo for every directory (fails closed if unreadable).
+                let mounts = read_mounts()?;
                 let link = std::fs::read_link(format!("/proc/self/fd/{child}")).map_err(|e| {
                     ProfileError::MountBoundary(format!("cannot resolve directory path: {e}"))
                 })?;
                 use std::os::unix::ffi::OsStrExt;
-                if self.mounts.contains(link.as_os_str().as_bytes()) {
+                if mounts.contains(link.as_os_str().as_bytes()) {
                     tracing_log("mount point");
                     return Err(ProfileError::MountBoundary(format!(
                         "{} is a mount point",
@@ -295,6 +367,12 @@ mod unix_rm {
         parent: libc::c_int,
         name: &CStr,
     ) -> Result<Option<OwnedFd>, ProfileError> {
+        #[cfg(target_os = "linux")]
+        match openat2_dir(parent, name)? {
+            Some(-1) => return Ok(None),
+            Some(fd) => return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
+            None => {}
+        }
         let fd = unsafe {
             libc::openat(
                 parent,

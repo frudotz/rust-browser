@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -286,38 +286,71 @@ fn retry_failed_cleanups_with(
     owned: &dyn Fn(&ProfileHandle) -> bool,
     delete: &dyn Fn(&ProfileHandle) -> bool,
 ) -> usize {
-    let taken: Vec<ProfileHandle> = {
+    let mut guard = {
         let mut reg = FAILED_CLEANUPS.lock();
         let all = std::mem::take(&mut *reg);
         let (mine, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| owned(h));
         *reg = rest;
-        mine
+        // Incremented under the registry lock so `pending_total` never sees them in neither place.
+        IN_FLIGHT.fetch_add(mine.len(), Ordering::SeqCst);
+        DrainGuard {
+            in_flight: mine.len(),
+            items: mine.into_iter().map(Some).collect(),
+        }
     };
-    let mut failed = Vec::new();
-    for h in taken {
-        if !delete(&h) {
+    for i in 0..guard.items.len() {
+        let ok = match guard.items[i].as_ref() {
+            Some(h) => delete(h),
+            None => true,
+        };
+        if ok {
+            // Verified gone: only now is the entry released.
+            guard.items[i] = None;
+        } else {
             eprintln!("ERROR rb-agent-daemon: retry of failed ephemeral cleanup still failing");
-            failed.push(h);
         }
     }
-    let mut reg = FAILED_CLEANUPS.lock();
-    // Entries registered meanwhile are newer: keep them, put the older failures first.
-    for h in failed.into_iter().rev() {
-        if reg.iter().any(|x| x.data_dir() == h.data_dir()) {
-            continue;
+    drop(guard);
+    pending_total()
+}
+
+/// Number of failed cleanups registered plus those a sweep is retrying right now.
+fn pending_total() -> usize {
+    let reg = FAILED_CLEANUPS.lock();
+    reg.len() + IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// Cleanups currently being retried by some sweep (taken out of the registry).
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds the drained handles; on drop (normal exit or panic unwind) every handle not yet verified
+/// gone returns to the registry (older first, cap respected) and the in-flight count is released.
+struct DrainGuard {
+    items: Vec<Option<ProfileHandle>>,
+    in_flight: usize,
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        let mut reg = FAILED_CLEANUPS.lock();
+        // Entries registered meanwhile are newer: keep them, put the older failures first.
+        for h in std::mem::take(&mut self.items).into_iter().flatten().rev() {
+            if reg.iter().any(|x| x.data_dir() == h.data_dir()) {
+                continue;
+            }
+            reg.insert(0, h);
         }
-        reg.insert(0, h);
+        while reg.len() > MAX_FAILED_CLEANUPS {
+            eprintln!(
+                "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
+                 dropping oldest entry ({:?})",
+                WorkflowReason::CleanupDropped
+            );
+            reg.remove(0);
+            UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        IN_FLIGHT.fetch_sub(self.in_flight, Ordering::SeqCst);
     }
-    while reg.len() > MAX_FAILED_CLEANUPS {
-        eprintln!(
-            "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
-             dropping oldest entry ({:?})",
-            WorkflowReason::CleanupDropped
-        );
-        reg.remove(0);
-        UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
-    }
-    reg.len()
 }
 
 /// Production sweep: retry all failed cleanups and audit the outcome (enum-only). Writes one
@@ -338,7 +371,8 @@ fn sweep_with(
 ) -> usize {
     let before = FAILED_CLEANUPS.lock().len();
     let remaining = if before == 0 {
-        0
+        // Nothing to retry here, but another sweep may be mid-retry: report it as pending.
+        pending_total()
     } else {
         retry_failed_cleanups_with(owned, delete)
     };
@@ -352,7 +386,7 @@ fn sweep_with(
     let run = if dropped > 0 || before > 0 {
         audit.next_run()
     } else {
-        return 0;
+        return remaining;
     };
     for _ in 0..audited {
         audit.record(
@@ -1167,6 +1201,65 @@ mod tests {
         let pending = pending_failed_cleanups();
         assert_eq!(pending.len(), 2);
         assert!(pending[0].ends_with("ephemeral-slow-0")); // failure restored, oldest first
+        reset_globals();
+    }
+
+    #[test]
+    fn panicking_delete_restores_unresolved_handles_and_releases_in_flight() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        for i in 0..3 {
+            let h = profiles
+                .open_or_create(ProfileKind::Ephemeral, &format!("pn-{i}"))
+                .unwrap();
+            record_failed_cleanup(&h);
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry_failed_cleanups_with(&|_| true, &|_| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    true // first one verified gone
+                } else {
+                    panic!("deletion hook panics")
+                }
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(pending_failed_cleanups().len(), 2);
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+        reset_globals();
+    }
+
+    #[test]
+    fn concurrent_sweep_reports_pending_while_another_retry_is_in_flight() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        let h = profiles
+            .open_or_create(ProfileKind::Ephemeral, "inflight-0")
+            .unwrap();
+        record_failed_cleanup(&h);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let worker = std::thread::spawn(move || {
+            let audit = WorkflowAuditLog::new();
+            sweep_with(&audit, &|_| true, &|_| {
+                started_tx.send(()).unwrap();
+                release_rx.lock().recv().unwrap();
+                false
+            })
+        });
+        started_rx.recv().unwrap();
+        let audit_b = WorkflowAuditLog::new();
+        let b = sweep_with(&audit_b, &|_| true, &|_| true);
+        assert!(b > 0, "sweep B must see the in-flight retry as pending");
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(pending_total(), 1);
         reset_globals();
     }
 

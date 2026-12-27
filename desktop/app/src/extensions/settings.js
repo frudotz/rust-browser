@@ -6,7 +6,13 @@ const CHOICE_LABELS = {
   today_archive_hours: (hours) => (hours < 48 ? `${hours} hours` : `${hours / 24} days`),
   tab_sleep_minutes: (minutes) => (minutes < 120 ? `${minutes} minutes` : `${minutes / 60} hours`),
 };
-const TEXT_CHOICE_LABELS = { off: 'Off', moderate: 'Moderate', aggressive: 'Aggressive' };
+const TEXT_CHOICE_LABELS = {
+  off: 'Off',
+  moderate: 'Moderate',
+  aggressive: 'Aggressive',
+  continue: 'Continue where you left off',
+  new: 'Open a new tab',
+};
 let current;
 
 const set = (key, value) => orbit.send('set', { key, value });
@@ -231,6 +237,8 @@ orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, 
   element('usage-row').hidden = !usageCounts;
   // Asked of macOS each time, since System Settings can change it too.
   element('open-at-login').checked = openAtLogin;
+  // What was listed anew may or may not match what is typed.
+  if (searching()) applySearch();
 });
 
 for (const toggle of document.querySelectorAll('[data-setting]')) {
@@ -311,14 +319,24 @@ orbit.confirmed(element('clear'), 'Really clear?', async () => {
   }
 });
 
-// The tabs across the top: one pane shows at a time, and the address keeps
-// which, so a reload comes back to it. A tab that is hidden, such as Agents
-// while agents are off, can't be the one.
+element('extensions').onclick = () => orbit.send('extensions');
+element('notices').onclick = () => orbit.send('notices', { which: 'third-party' });
+element('credits').onclick = () => orbit.send('notices', { which: 'chromium' });
+
+// The sections down the side: one pane shows at a time, and the address keeps
+// which, so a reload comes back to it. A section that is hidden, such as
+// Agents while agents are off, can't be the one.
 const tabs = [...document.querySelectorAll('.tabs [data-tab]')];
 const shownTabs = () => tabs.filter((tab) => !tab.hidden);
-// The tab the address asked for, while it is still hidden: the settings
+// Addresses from before the sections were rearranged.
+const OLD_TABS = {
+  general: 'appearance', tabs: 'performance', links: 'system', data: 'privacy', experimental: 'system',
+};
+// The section the address asked for, while it is still hidden: the settings
 // that show it are on their way.
 let wantedTab = location.hash.slice(1);
+wantedTab = OLD_TABS[wantedTab] ?? wantedTab;
+const panes = () => [...document.querySelectorAll('.pane')];
 const showTab = (name, remember = true) => {
   const tab = shownTabs().find((each) => each.dataset.tab === name) ?? tabs[0];
   for (const each of tabs) {
@@ -330,9 +348,9 @@ const showTab = (name, remember = true) => {
   document.querySelector('.panes').scrollTop = 0;
   if (remember) history.replaceState(null, '', `#${tab.dataset.tab}`);
 };
-// Shows or hides a tab's button. The Agents tab, hidden while it is showing,
-// gives way to Experimental, where its switch is. The address's tab is
-// shown once, when the first settings come.
+// Shows or hides a section's button. Agents, hidden while it is showing,
+// gives way to System and advanced, where its switch is. The address's
+// section is shown once, when the first settings come.
 function showTabButton(name, shown) {
   const tab = element(`tab-${name}`);
   const wasShown = !tab.hidden;
@@ -340,23 +358,96 @@ function showTabButton(name, shown) {
   if (shown && wantedTab === name) {
     showTab(name, false);
   } else if (!shown && wasShown && tab.getAttribute('aria-selected') === 'true') {
-    showTab('experimental');
+    showTab('system');
   }
   wantedTab = null;
+  if (searching()) applySearch();
 }
+
+// The search box. With words in it, every section shows at once and only the
+// settings that match stay; without, one section shows as before.
+const searchBox = element('search');
+const searching = () => SettingsSearch.fold(searchBox.value) !== '';
+const rowsOf = (pane) => [...pane.querySelectorAll('.row')];
+const textOf = (row) => [
+  row.textContent,
+  row.dataset.keywords ?? '',
+  ...[...row.querySelectorAll('[aria-label],[placeholder]')]
+    .map((field) => `${field.getAttribute('aria-label') ?? ''} ${field.getAttribute('placeholder') ?? ''}`),
+].join(' ');
+function applySearch() {
+  const query = searchBox.value;
+  const on = searching();
+  document.body.classList.toggle('searching', on);
+  let total = 0;
+  const available = new Set(shownTabs());
+  for (const pane of panes()) {
+    const tab = element(`tab-${pane.id.slice(5)}`);
+    const rows = rowsOf(pane);
+    const shown = SettingsSearch.visible(query, rows.map((row) => ({
+      text: textOf(row),
+      title: pane.dataset.title,
+      follows: row.hasAttribute('data-follows'),
+    })));
+    // A row the page itself keeps hidden (no saved passwords, say) stays so.
+    const hits = rows.filter((row, index) => {
+      row.classList.toggle('filtered-out', !shown[index]);
+      return shown[index] && !row.hidden;
+    }).length;
+    total += available.has(tab) ? hits : 0;
+    for (const card of pane.querySelectorAll('.card')) {
+      const mine = rowsOf(card);
+      const empty = mine.length > 0 && mine.every((row) => row.classList.contains('filtered-out'));
+      card.classList.toggle('filtered-out', empty);
+    }
+    // A group's heading goes when the cards under it do.
+    for (const heading of pane.querySelectorAll('h2.group')) {
+      const next = heading.nextElementSibling;
+      heading.classList.toggle('filtered-out', Boolean(next?.classList.contains('filtered-out')));
+    }
+    tab.classList.toggle('no-match', on && hits === 0);
+    if (on) pane.hidden = !available.has(tab) || hits === 0;
+  }
+  if (!on) {
+    const chosen = tabs.find((tab) => tab.getAttribute('aria-selected') === 'true') ?? tabs[0];
+    for (const tab of tabs) element(`pane-${tab.dataset.tab}`).hidden = tab !== chosen;
+  }
+  element('no-results').hidden = !on || total > 0;
+  element('search-status').textContent = on ? (total ? `${total} settings found` : 'No settings found') : '';
+}
+searchBox.oninput = applySearch;
+searchBox.onkeydown = (event) => {
+  if (event.key === 'Escape' && searchBox.value) {
+    searchBox.value = '';
+    applySearch();
+    event.stopPropagation();
+  }
+};
+
 tabs.forEach((tab) => {
   tab.onclick = () => {
     wantedTab = null;
+    // Choosing a section ends the search, and shows that section.
+    searchBox.value = '';
     showTab(tab.dataset.tab);
+    applySearch();
   };
   tab.onkeydown = (event) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-    if (!step) return;
     const shown = shownTabs();
-    const next = shown[(shown.indexOf(tab) + step + shown.length) % shown.length];
+    const here = shown.indexOf(tab);
+    const target = {
+      ArrowDown: shown[(here + 1) % shown.length],
+      ArrowUp: shown[(here - 1 + shown.length) % shown.length],
+      Home: shown[0],
+      End: shown[shown.length - 1],
+    }[event.key];
+    if (!target) return;
+    event.preventDefault();
     wantedTab = null;
-    showTab(next.dataset.tab);
-    next.focus();
+    searchBox.value = '';
+    showTab(target.dataset.tab);
+    applySearch();
+    target.focus();
   };
 });
 showTab(wantedTab, false);

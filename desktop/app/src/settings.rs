@@ -67,6 +67,33 @@ impl MemorySaver {
     }
 }
 
+/// What a launch after a normal quit opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Startup {
+    /// The windows and tabs of the last run, as Chromium's "continue where you
+    /// left off".
+    #[default]
+    Continue,
+    /// One window with a new tab. After a run that did not quit, what it had
+    /// still comes back: see `restore.rs`.
+    New,
+}
+
+impl Startup {
+    pub const ALL: [Startup; 2] = [Self::Continue, Self::New];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::New => "new",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == text)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// A built-in engine's id, or `custom`.
@@ -107,6 +134,9 @@ pub struct Settings {
     /// Which of [`crate::layout::Layout`] the browser window is arranged in,
     /// by id.
     pub layout: String,
+    /// What a launch opens. Added after version 1 of the file; a file without
+    /// it keeps the old behavior, [`Startup::Continue`].
+    pub startup: Startup,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -138,6 +168,7 @@ impl Default for Settings {
             app_icon: crate::app_icon::DEFAULT.into(),
             theme: crate::theme::Theme::default().id().into(),
             layout: crate::layout::Layout::default().id().into(),
+            startup: Startup::default(),
             usage_counts: None,
         }
     }
@@ -266,6 +297,9 @@ impl Settings {
         if let Some(layout) = value["layout"].as_str().and_then(crate::layout::Layout::find) {
             settings.layout = layout.id().to_string();
         }
+        if let Some(startup) = value["startup"].as_str().and_then(Startup::parse) {
+            settings.startup = startup;
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
     }
@@ -312,6 +346,7 @@ impl Settings {
             "app_icon": self.app_icon,
             "theme": self.theme,
             "layout": self.layout,
+            "startup": self.startup.as_str(),
             "usage_counts": self.usage_counts,
         })
     }
@@ -389,6 +424,12 @@ impl Settings {
                 let layout = value.as_str().and_then(crate::layout::Layout::find);
                 next.layout = layout.ok_or_else(invalid)?.id().to_string();
             }
+            "startup" => {
+                next.startup = value
+                    .as_str()
+                    .and_then(Startup::parse)
+                    .ok_or_else(invalid)?;
+            }
             "link_routes" => {
                 next.link_routes = routes_from(value)
                     .ok_or("A site is an address like github.com or github.com/acme")?;
@@ -437,6 +478,7 @@ pub fn choices() -> Value {
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
         "memory_saver": MemorySaver::ALL.map(MemorySaver::as_str),
+        "startup": Startup::ALL.map(Startup::as_str),
     })
 }
 
@@ -554,6 +596,7 @@ mod tests {
             app_icon: "cyber".into(),
             theme: "neon".into(),
             layout: "topbar".into(),
+            startup: Startup::New,
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
@@ -586,6 +629,28 @@ mod tests {
         // A file from before layouts existed has the default.
         assert_eq!(Settings::from_json(&json!({})).layout, "sidebar");
         assert_eq!(choices()["layouts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_startup_choice_defaults_to_continue_and_takes_only_known_values() {
+        assert_eq!(Settings::default().startup, Startup::Continue);
+        // A file from before the setting existed keeps the old behavior.
+        let old = Settings::from_json(&json!({ "suggestions": false }));
+        assert_eq!(old.startup, Startup::Continue);
+        // Unusable values fall back one setting at a time.
+        for bad in [json!("pages"), json!(3), json!(null), json!(true)] {
+            let read = Settings::from_json(&json!({ "startup": bad, "suggestions": false }));
+            assert_eq!(read.startup, Startup::Continue);
+            assert!(!read.suggestions);
+            assert!(Settings::default().with_change("startup", &bad).is_err());
+        }
+        let new = Settings::default()
+            .with_change("startup", &json!("new"))
+            .unwrap();
+        assert_eq!(new.startup, Startup::New);
+        assert_eq!(new.to_json()["startup"], "new");
+        assert_eq!(Settings::from_json(&new.to_json()), new);
+        assert_eq!(choices()["startup"], json!(["continue", "new"]));
     }
 
     #[test]
@@ -833,6 +898,52 @@ mod tests {
         }
         for bad in ["", "e", "english", "en_US", "en--US", "en,sv", "--x"] {
             assert!(!is_language_tag(bad), "{bad}");
+        }
+    }
+
+    /// Every id the page's script looks up is in its HTML (a missing one
+    /// would stop the whole script), and every id is only used once.
+    #[test]
+    fn the_settings_script_only_names_elements_the_page_has() {
+        let html = include_str!("extensions/settings.html");
+        let script = include_str!("extensions/settings.js");
+        let mut ids = Vec::new();
+        for part in html.split(" id=\"").skip(1) {
+            ids.push(part.split('"').next().unwrap());
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "an id is used twice");
+        for part in script.split("element('").skip(1) {
+            let id = part.split('\'').next().unwrap();
+            // Built from a tab's name: `pane-…` and `tab-…`.
+            if !id.ends_with('-') {
+                assert!(ids.contains(&id), "settings.js needs #{id}");
+            }
+        }
+        for tab in html.split("data-tab=\"").skip(1) {
+            let name = tab.split('"').next().unwrap();
+            assert!(ids.contains(&format!("pane-{name}").as_str()), "{name}");
+            assert!(ids.contains(&format!("tab-{name}").as_str()), "{name}");
+        }
+    }
+
+    /// The search box's matching is plain JavaScript with its own tests,
+    /// which run under node where there is one.
+    #[test]
+    fn the_settings_search_passes_its_script_tests() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/extensions/settings_search.test.js"
+        );
+        match std::process::Command::new("node").arg(file).output() {
+            Ok(done) => assert!(
+                done.status.success(),
+                "{}",
+                String::from_utf8_lossy(&done.stderr)
+            ),
+            Err(_) => eprintln!("node is not installed: settings_search.test.js not run"),
         }
     }
 }

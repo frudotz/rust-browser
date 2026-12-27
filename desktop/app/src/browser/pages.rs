@@ -269,6 +269,7 @@ fn on_page_request(request: &Value, cx: &mut App) {
         }
         ("settings", "pick-downloads") => pick_downloads_folder(cx),
         ("settings", "passwords") => run_command("Passwords", cx),
+        ("settings", "extensions") => run_command("Extensions", cx),
         // For testing without a pointer: gpui draws the strip, so nothing
         // that drives the pages can press its buttons.
         // For testing without a keyboard: any command of the command bar, by
@@ -356,7 +357,7 @@ fn on_page_request(request: &Value, cx: &mut App) {
         ("settings" | "history", "history-changed") => {
             History::global(cx).update(cx, |history, cx| history.reload(cx));
         }
-        ("about", "notices") => show_notice(request["which"].as_str().unwrap_or_default(), cx),
+        ("about" | "settings", "notices") => show_notice(request["which"].as_str().unwrap_or_default(), cx),
         ("downloads", _) => on_downloads_request(action, request, cx),
         ("reader", "load") => {
             let id = request["id"].as_u64();

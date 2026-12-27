@@ -717,6 +717,10 @@ pub struct BrowserWindow {
     space_tip_wait: Option<Task<()>>,
     /// The tab whose right-click menu is open, and where it was clicked.
     tab_menu: Option<(u64, gpui::Point<Pixels>)>,
+    /// The top bar's downloads popover is open, and when an outside click
+    /// last closed it, so the click on its own button doesn't reopen it.
+    downloads_popover: bool,
+    downloads_popover_closed: Option<Instant>,
     /// The tab row under the pointer.
     hovered_tab: Option<u64>,
     space_switch: Option<SpaceSwitch>,
@@ -858,6 +862,8 @@ impl BrowserWindow {
             spaces: Vec::new(),
             current: 0,
             tab_menu: None,
+            downloads_popover: false,
+            downloads_popover_closed: None,
             hovered_tab: None,
             active: None,
             recent: Vec::new(),
@@ -5036,6 +5042,7 @@ impl BrowserWindow {
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
         // And one under a tab's right-click menu where it hangs over the page.
         spots.extend(self.topbar_menu_spot());
+        spots.extend(self.downloads_popover_spot(cx));
         let page = match (self.render_crash_card(cx), self.active_webview()) {
             // The agent may be working out of sight behind a crashed tab.
             (Some(card), _) => self.render_agent_behind(card, page_radius),

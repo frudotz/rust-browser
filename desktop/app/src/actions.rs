@@ -158,6 +158,8 @@ shortcuts![
         ("cmd-shift-alt-c", CopyUrlAsMarkdown),
         ("cmd-l", FocusAddressBar),
         ("cmd-s", ToggleSidebar),
+        // Also bound apart from the save shortcut's key.
+        ("cmd-alt-s", ToggleSidebar),
         ("ctrl-shift-s", ToggleSplitView),
         ("cmd-shift-k", ClearUnpinnedTabs),
         // Arc: quick navigation
@@ -235,6 +237,7 @@ shortcuts![
         ("ctrl-l", FocusAddressBar),
         ("alt-d", FocusAddressBar),
         ("ctrl-s", ToggleSidebar),
+        ("ctrl-alt-s", ToggleSidebar),
         ("ctrl-shift-s", ToggleSplitView),
         ("ctrl-shift-k", ClearUnpinnedTabs),
         // Quick navigation

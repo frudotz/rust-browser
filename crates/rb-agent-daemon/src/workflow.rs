@@ -271,37 +271,102 @@ pub fn pending_failed_cleanups() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Retry every recorded failed cleanup; returns how many remain pending.
+/// Retry every recorded failed cleanup owned by `profiles`; returns how many remain pending.
 pub fn retry_failed_cleanups(profiles: &ProfileManager) -> usize {
-    let mut reg = FAILED_CLEANUPS.lock();
-    reg.retain(|h| {
-        let gone = profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h);
-        if !gone {
+    retry_failed_cleanups_with(&|h| profiles.owns(h), &|h| {
+        profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h)
+    })
+}
+
+/// Core of the retry pass. The registry lock is held only to drain the entries this pass owns and
+/// to put failures back; all filesystem I/O (`delete`) runs with the lock released, so
+/// registration, create and close are never blocked behind recursive deletion. Entries are taken
+/// exclusively, so concurrent passes never delete the same directory twice.
+fn retry_failed_cleanups_with(
+    owned: &dyn Fn(&ProfileHandle) -> bool,
+    delete: &dyn Fn(&ProfileHandle) -> bool,
+) -> usize {
+    let taken: Vec<ProfileHandle> = {
+        let mut reg = FAILED_CLEANUPS.lock();
+        let all = std::mem::take(&mut *reg);
+        let (mine, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| owned(h));
+        *reg = rest;
+        mine
+    };
+    let mut failed = Vec::new();
+    for h in taken {
+        if !delete(&h) {
             eprintln!("ERROR rb-agent-daemon: retry of failed ephemeral cleanup still failing");
+            failed.push(h);
         }
-        !gone
-    });
+    }
+    let mut reg = FAILED_CLEANUPS.lock();
+    // Entries registered meanwhile are newer: keep them, put the older failures first.
+    for h in failed.into_iter().rev() {
+        if reg.iter().any(|x| x.data_dir() == h.data_dir()) {
+            continue;
+        }
+        reg.insert(0, h);
+    }
+    while reg.len() > MAX_FAILED_CLEANUPS {
+        eprintln!(
+            "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
+             dropping oldest entry ({:?})",
+            WorkflowReason::CleanupDropped
+        );
+        reg.remove(0);
+        UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
     reg.len()
 }
 
 /// Production sweep: retry all failed cleanups and audit the outcome (enum-only). Writes one
-/// `CleanupSweep` entry per overflow-dropped handle (`CleanupDropped`) and, when anything was
-/// pending, one entry for the retry result (`Ok` if all gone, else `CleanupFailed`).
-/// Returns how many cleanups remain pending.
+/// `CleanupSweep` entry per overflow-dropped handle (`CleanupDropped`, at most
+/// [`MAX_FAILED_CLEANUPS`] per sweep; the remainder is carried to the next sweep and announced by
+/// one summary entry) and, when anything was pending, one entry for the retry result (`Ok` if all
+/// gone, else `CleanupFailed`). Returns how many cleanups remain pending.
 pub fn sweep_failed_cleanups(profiles: &ProfileManager, audit: &WorkflowAuditLog) -> usize {
-    let dropped = UNAUDITED_EVICTIONS.swap(0, Ordering::Relaxed);
+    sweep_with(audit, &|h| profiles.owns(h), &|h| {
+        profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h)
+    })
+}
+
+fn sweep_with(
+    audit: &WorkflowAuditLog,
+    owned: &dyn Fn(&ProfileHandle) -> bool,
+    delete: &dyn Fn(&ProfileHandle) -> bool,
+) -> usize {
     let before = FAILED_CLEANUPS.lock().len();
     let remaining = if before == 0 {
         0
     } else {
-        retry_failed_cleanups(profiles)
+        retry_failed_cleanups_with(owned, delete)
     };
+    // Read after the retry: the retry itself can evict on overflow.
+    let dropped = UNAUDITED_EVICTIONS.swap(0, Ordering::Relaxed);
+    let audited = dropped.min(MAX_FAILED_CLEANUPS as u64);
+    let carry = dropped - audited;
+    if carry > 0 {
+        UNAUDITED_EVICTIONS.fetch_add(carry, Ordering::Relaxed);
+    }
     let run = if dropped > 0 || before > 0 {
         audit.next_run()
     } else {
         return 0;
     };
-    for _ in 0..dropped.min(MAX_FAILED_CLEANUPS as u64) {
+    for _ in 0..audited {
+        audit.record(
+            run,
+            WorkflowStep::CleanupSweep,
+            false,
+            WorkflowReason::CleanupDropped,
+        );
+    }
+    if carry > 0 {
+        eprintln!(
+            "ERROR rb-agent-daemon: {carry} cleanup-drop audit events deferred to next sweep"
+        );
+        // One summary entry; the deferred remainder is audited by following sweeps.
         audit.record(
             run,
             WorkflowStep::CleanupSweep,
@@ -1023,8 +1088,92 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
 mod tests {
     use super::*;
 
+    /// The cleanup registry/counter are process-global: serialise the tests that touch them.
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn reset_globals() {
+        FAILED_CLEANUPS.lock().clear();
+        UNAUDITED_EVICTIONS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn eviction_audit_is_capped_per_sweep_and_remainder_carried_forward() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        let extra = MAX_FAILED_CLEANUPS + 40;
+        for i in 0..(MAX_FAILED_CLEANUPS + extra) {
+            let h = profiles
+                .open_or_create(ProfileKind::Ephemeral, &format!("ev-{i}"))
+                .unwrap();
+            record_failed_cleanup(&h);
+        }
+        assert_eq!(UNAUDITED_EVICTIONS.load(Ordering::Relaxed), extra as u64);
+        let audit = WorkflowAuditLog::new();
+        sweep_failed_cleanups(&profiles, &audit);
+        let dropped = |a: &WorkflowAuditLog| {
+            a.snapshot()
+                .iter()
+                .filter(|e| e.reason == WorkflowReason::CleanupDropped)
+                .count()
+        };
+        // 256 per-drop entries + 1 summary; 40 remain pending, none lost.
+        assert_eq!(dropped(&audit), MAX_FAILED_CLEANUPS + 1);
+        assert_eq!(UNAUDITED_EVICTIONS.load(Ordering::Relaxed), 40);
+        let audit2 = WorkflowAuditLog::new();
+        sweep_failed_cleanups(&profiles, &audit2);
+        assert_eq!(dropped(&audit2), 40);
+        assert_eq!(UNAUDITED_EVICTIONS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registration_is_not_blocked_while_a_retry_is_in_progress() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        let h0 = profiles
+            .open_or_create(ProfileKind::Ephemeral, "slow-0")
+            .unwrap();
+        let h1 = profiles
+            .open_or_create(ProfileKind::Ephemeral, "slow-1")
+            .unwrap();
+        record_failed_cleanup(&h0);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let worker = std::thread::spawn(move || {
+            retry_failed_cleanups_with(&|_| true, &|_| {
+                started_tx.send(()).unwrap();
+                release_rx.lock().recv().unwrap(); // deletion "I/O" blocks here
+                false // still failing -> must be put back
+            })
+        });
+        started_rx.recv().unwrap();
+        // Retry is mid-deletion: registry operations must complete without waiting for it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let h1c = h1.clone();
+        std::thread::spawn(move || {
+            record_failed_cleanup(&h1c);
+            done_tx.send(pending_failed_cleanups().len()).unwrap();
+        });
+        let during = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("registry blocked while a retry holds deletion I/O");
+        assert_eq!(during, 1); // h0 is drained (in flight), h1 registered
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 2);
+        let pending = pending_failed_cleanups();
+        assert_eq!(pending.len(), 2);
+        assert!(pending[0].ends_with("ephemeral-slow-0")); // failure restored, oldest first
+        reset_globals();
+    }
+
     #[test]
     fn failed_cleanup_registry_is_bounded_and_drops_are_audited() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
         let tmp = tempfile::tempdir().unwrap();
         let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
         let total = MAX_FAILED_CLEANUPS + 5;

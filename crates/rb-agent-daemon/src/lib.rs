@@ -632,11 +632,24 @@ pub const CLEANUP_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Stops the periodic cleanup sweeper thread when dropped.
 pub struct CleanupSweeper {
     stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CleanupSweeper {
+    /// Signal shutdown and wait for the thread; no sweep starts after this returns.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take()
+            && j.thread().id() != std::thread::current().id()
+        {
+            let _ = j.join();
+        }
+    }
 }
 
 impl Drop for CleanupSweeper {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shutdown();
     }
 }
 
@@ -645,16 +658,20 @@ pub fn spawn_cleanup_sweeper(state: &Arc<DaemonState>, interval: Duration) -> Cl
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
     let weak = Arc::downgrade(state);
-    std::thread::spawn(move || {
+    let join = std::thread::spawn(move || {
         let step = Duration::from_millis(50).min(interval);
         let mut waited = Duration::ZERO;
-        while !stop2.load(Ordering::Relaxed) {
+        while !stop2.load(Ordering::SeqCst) {
             std::thread::sleep(step);
             waited += step;
             if waited < interval {
                 continue;
             }
             waited = Duration::ZERO;
+            // Re-check immediately before sweeping so shutdown never races a fresh sweep.
+            if stop2.load(Ordering::SeqCst) {
+                break;
+            }
             match weak.upgrade() {
                 Some(st) => {
                     st.sweep_cleanups();
@@ -663,7 +680,10 @@ pub fn spawn_cleanup_sweeper(state: &Arc<DaemonState>, interval: Duration) -> Cl
             }
         }
     });
-    CleanupSweeper { stop }
+    CleanupSweeper {
+        stop,
+        join: Some(join),
+    }
 }
 
 /// Bind a private socket and serve bounded concurrent connections without leaking JoinHandles (Codex PR #1 #2).

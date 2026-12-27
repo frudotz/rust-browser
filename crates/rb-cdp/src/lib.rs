@@ -1088,13 +1088,26 @@ impl CdpPipeClient {
             if buf.is_empty() {
                 continue;
             }
-            let val: Value =
+            // Parse time is bounded by the `MAX_CDP_MSG_BYTES` cap above; the deadline is still
+            // re-checked after parsing so a slow parse can never yield a late success.
+            let mut val: Value =
                 serde_json::from_slice(&buf).map_err(|e| CdpError::Protocol(e.to_string()))?;
+            if std::time::Instant::now() >= deadline {
+                return Err(CdpError::Timeout(total));
+            }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = val.get("error") {
                     return Err(CdpError::Protocol(err.to_string()));
                 }
-                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                // Move (not clone) the result out; then re-check the deadline.
+                let result = val
+                    .get_mut("result")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null);
+                if std::time::Instant::now() >= deadline {
+                    return Err(CdpError::Timeout(total));
+                }
+                return Ok(result);
             }
             if val.get("id").is_some() {
                 self.process_response_ack(&val);

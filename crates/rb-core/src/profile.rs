@@ -35,6 +35,8 @@ pub enum ProfileError {
         target: ProfileKind,
         target_id: String,
     },
+    #[error("refusing to delete across a mount point or device boundary: {0}")]
+    MountBoundary(String),
     #[error("I/O error: {0}")]
     Io(String),
 }
@@ -151,6 +153,138 @@ mod unix_rm {
 
     const MAX_DEPTH: usize = 256;
 
+    /// Decides whether descending into a child directory would cross a filesystem boundary.
+    /// Same-device bind mounts keep `st_dev`, so the device comparison is only the first check; the
+    /// platform check (mountinfo on Linux, `fstatfs` fsid elsewhere) covers the rest.
+    pub(super) struct MountGuard {
+        /// Injectable device check: `(child_dev, root_dev) -> crosses`.
+        dev_crosses: fn(u64, u64) -> bool,
+        #[cfg(target_os = "linux")]
+        mounts: std::collections::HashSet<Vec<u8>>,
+        #[cfg(not(target_os = "linux"))]
+        root_fsid: (i32, i32),
+    }
+
+    fn default_dev_crosses(child: u64, root: u64) -> bool {
+        child != root
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(field.len());
+        let mut i = 0;
+        while i < field.len() {
+            if field[i] == b'\\'
+                && i + 3 < field.len()
+                && field[i + 1..i + 4]
+                    .iter()
+                    .all(|c| (b'0'..=b'7').contains(c))
+            {
+                let v = (field[i + 1] - b'0') as u32 * 64
+                    + (field[i + 2] - b'0') as u32 * 8
+                    + (field[i + 3] - b'0') as u32;
+                out.push(v as u8);
+                i += 4;
+            } else {
+                out.push(field[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    impl MountGuard {
+        pub(super) fn new(root_fd: libc::c_int) -> Result<Self, ProfileError> {
+            Self::with_dev_check(root_fd, default_dev_crosses)
+        }
+
+        pub(super) fn with_dev_check(
+            root_fd: libc::c_int,
+            dev_crosses: fn(u64, u64) -> bool,
+        ) -> Result<Self, ProfileError> {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = root_fd;
+                let data = std::fs::read("/proc/self/mountinfo").map_err(|e| {
+                    ProfileError::MountBoundary(format!("cannot read mountinfo: {e}"))
+                })?;
+                let mut mounts = std::collections::HashSet::new();
+                for line in data.split(|b| *b == b'\n') {
+                    if let Some(f) = line.split(|b| *b == b' ').nth(4) {
+                        mounts.insert(unescape_mountinfo(f));
+                    }
+                }
+                Ok(Self {
+                    dev_crosses,
+                    mounts,
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let fsid = fsid_of(root_fd)?;
+                Ok(Self {
+                    dev_crosses,
+                    root_fsid: fsid,
+                })
+            }
+        }
+
+        /// `Err(MountBoundary)` when `child` (already opened, `child_dev` from its fstat) is on
+        /// another device or is itself a mount point.
+        pub(super) fn check(
+            &self,
+            child: libc::c_int,
+            child_dev: u64,
+            root_dev: u64,
+        ) -> Result<(), ProfileError> {
+            if (self.dev_crosses)(child_dev, root_dev) {
+                tracing_log("device boundary");
+                return Err(ProfileError::MountBoundary(
+                    "device differs from root".into(),
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let link = std::fs::read_link(format!("/proc/self/fd/{child}")).map_err(|e| {
+                    ProfileError::MountBoundary(format!("cannot resolve directory path: {e}"))
+                })?;
+                use std::os::unix::ffi::OsStrExt;
+                if self.mounts.contains(link.as_os_str().as_bytes()) {
+                    tracing_log("mount point");
+                    return Err(ProfileError::MountBoundary(format!(
+                        "{} is a mount point",
+                        link.display()
+                    )));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if fsid_of(child)? != self.root_fsid {
+                    tracing_log("filesystem id");
+                    return Err(ProfileError::MountBoundary(
+                        "filesystem differs from root".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn tracing_log(what: &str) {
+        eprintln!("rb-core: refusing recursive delete across {what}");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn fsid_of(fd: libc::c_int) -> Result<(i32, i32), ProfileError> {
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+            return Err(io_err());
+        }
+        // SAFETY-free reinterpretation: fsid_t is two 32-bit ints on the supported unixes.
+        let raw: [i32; 2] = unsafe { std::mem::transmute_copy(&sfs.f_fsid) };
+        Ok((raw[0], raw[1]))
+    }
+
     fn io_err() -> ProfileError {
         ProfileError::Io(std::io::Error::last_os_error().to_string())
     }
@@ -233,6 +367,7 @@ mod unix_rm {
     pub(super) fn remove_contents(
         dir: libc::c_int,
         root_dev: u64,
+        guard: &MountGuard,
         depth: usize,
     ) -> Result<(), ProfileError> {
         if depth > MAX_DEPTH {
@@ -247,13 +382,23 @@ mod unix_rm {
                     continue;
                 };
                 let cst = fstat(std::os::fd::AsRawFd::as_raw_fd(&child))?;
+                guard.check(
+                    std::os::fd::AsRawFd::as_raw_fd(&child),
+                    cst.st_dev as u64,
+                    root_dev,
+                )?;
                 if (cst.st_dev as u64) != root_dev
                     || (cst.st_dev as u64) != (st.st_dev as u64)
                     || (cst.st_ino as u64) != (st.st_ino as u64)
                 {
                     return Err(ProfileError::PathBoundaryViolation);
                 }
-                remove_contents(std::os::fd::AsRawFd::as_raw_fd(&child), root_dev, depth + 1)?;
+                remove_contents(
+                    std::os::fd::AsRawFd::as_raw_fd(&child),
+                    root_dev,
+                    guard,
+                    depth + 1,
+                )?;
                 drop(child);
                 if unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
                     let e = std::io::Error::last_os_error();
@@ -787,6 +932,16 @@ impl ProfileManager {
     #[cfg(unix)]
     #[allow(clippy::unnecessary_cast)] // `st_dev`/`st_ino` widths differ per platform
     pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
+        self.destroy_ephemeral_with(handle, None)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    fn destroy_ephemeral_with(
+        &self,
+        handle: &ProfileHandle,
+        dev_check: Option<fn(u64, u64) -> bool>,
+    ) -> Result<(), ProfileError> {
         use std::os::fd::AsRawFd;
         if handle.kind != ProfileKind::Ephemeral {
             return Err(ProfileError::PathBoundaryViolation);
@@ -825,7 +980,11 @@ impl ProfileManager {
         {
             return Err(ProfileError::PathBoundaryViolation);
         }
-        unix_rm::remove_contents(dir_fd.as_raw_fd(), dst.st_dev as u64, 0)?;
+        let guard = match dev_check {
+            Some(f) => unix_rm::MountGuard::with_dev_check(dir_fd.as_raw_fd(), f)?,
+            None => unix_rm::MountGuard::new(dir_fd.as_raw_fd())?,
+        };
+        unix_rm::remove_contents(dir_fd.as_raw_fd(), dst.st_dev as u64, &guard, 0)?;
         drop(dir_fd);
 
         // Final unlink by name: re-check identity, and `AT_REMOVEDIR` only ever removes an empty
@@ -872,6 +1031,11 @@ impl ProfileManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(ProfileError::Io(e.to_string())),
         }
+    }
+
+    /// `true` if `handle`'s directory lives directly under this manager's root.
+    pub fn owns(&self, handle: &ProfileHandle) -> bool {
+        handle.data_dir.parent() == Some(self.root.as_path())
     }
 
     /// `true` only if the handle's directory is verifiably absent (`NotFound`); any other
@@ -1041,5 +1205,22 @@ mod tests {
         let h = ephemeral(&other, "foreign");
         assert!(mgr.destroy_ephemeral(&h).is_err());
         assert!(h.data_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_ephemeral_refuses_simulated_device_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let h = ephemeral(&mgr, "xdev1");
+        let err = mgr
+            .destroy_ephemeral_with(&h, Some(|_child, _root| true))
+            .unwrap_err();
+        assert!(matches!(err, ProfileError::MountBoundary(_)));
+        // The mount-crossing subtree is untouched and the profile stays in place.
+        assert!(h.data_dir().join("a/b/f").exists());
+        // With the real check the same profile is removable.
+        mgr.destroy_ephemeral(&h).unwrap();
+        assert!(!h.data_dir().exists());
     }
 }

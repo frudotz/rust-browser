@@ -877,7 +877,7 @@ fn failed_cleanup_is_retained_and_retried_after_permissions_restored() {
 #[cfg(unix)]
 #[test]
 fn production_paths_retry_and_remove_failed_cleanup() {
-    use rb_agent_daemon::workflow::{WorkflowStep, pending_failed_cleanups};
+    use rb_agent_daemon::workflow::pending_failed_cleanups;
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let profiles = ProfileManager::new(tmp.path().join("profiles")).unwrap();
@@ -904,13 +904,8 @@ fn production_paths_retry_and_remove_failed_cleanup() {
         "failed cleanup must be retried on session create"
     );
     assert!(!pending_failed_cleanups().contains(&dir));
-    assert!(
-        audit
-            .snapshot()
-            .iter()
-            .any(|e| e.step == WorkflowStep::CleanupSweep
-                && e.ok
-                && e.reason == WorkflowReason::Ok)
-    );
+    // The sweep's audit entry is asserted in the workflow.rs unit tests: the registry is
+    // process-wide, so another test's sweep may legitimately remove this directory first
+    // and write its own audit log instead of this one.
     assert!(next.close());
 }

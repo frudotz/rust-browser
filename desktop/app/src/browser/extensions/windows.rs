@@ -273,17 +273,20 @@ impl Hub {
         let mut made = None;
         let handle = cx
             .open_window(options, |window, cx| {
-                let page = cx.new(|cx| {
-                    Webview::new(
-                        window,
-                        cx,
-                        WebviewOptions {
-                            windowed: true,
-                            reserved_shortcuts: vec![crate::actions::CLOSE_TAB_SHORTCUT.to_string()],
-                            ..page_options
-                        },
-                    )
-                });
+                let page =
+                    cx.new(|cx| {
+                        Webview::new(
+                            window,
+                            cx,
+                            WebviewOptions {
+                                windowed: true,
+                                reserved_shortcuts: vec![
+                                    crate::actions::CLOSE_TAB_SHORTCUT.to_string()
+                                ],
+                                ..page_options
+                            },
+                        )
+                    });
                 window.focus(&page.focus_handle(cx), cx);
                 made = Some(page.clone());
                 cx.new(|cx| ExtensionWindow::new(id, owner, page, hub, window, cx))

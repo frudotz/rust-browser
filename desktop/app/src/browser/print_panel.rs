@@ -83,7 +83,8 @@ fn private_dir_in(base: &Path) -> std::io::Result<PathBuf> {
         }
         // symlink_metadata does not follow a symlink planted at `dir`.
         let meta = std::fs::symlink_metadata(&dir)?;
-        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string());
+        let bad =
+            |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string());
         if !meta.is_dir() {
             return Err(bad("print directory is a symlink or not a directory"));
         }
@@ -135,7 +136,10 @@ fn create_pdf_in(dir: &Path) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free preview name"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free preview name",
+    ))
 }
 
 /// Where the next preview goes. `None` when no safe place exists, in which
@@ -254,7 +258,10 @@ impl BrowserWindow {
             return;
         };
         panel.ready = false;
-        if let Some(old) = panel.old_pdf.replace(std::mem::replace(&mut panel.pdf, next)) {
+        if let Some(old) = panel
+            .old_pdf
+            .replace(std::mem::replace(&mut panel.pdf, next))
+        {
             let _ = std::fs::remove_file(old);
         }
         page.read(cx).print_to_pdf(&panel.pdf, panel.options);
@@ -323,7 +330,8 @@ impl BrowserWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = chosen.await {
                 let saved = std::fs::copy(&source, &path).is_ok();
-                this.update(cx, |this, cx| this.on_pdf_saved(saved, cx)).ok();
+                this.update(cx, |this, cx| this.on_pdf_saved(saved, cx))
+                    .ok();
             }
         })
         .detach();
@@ -441,11 +449,17 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let base = tempdir("perm");
         let dir = private_dir_in(&base).unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         // Loosened permissions are tightened again.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         private_dir_in(&base).unwrap();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         // A symlink planted in its place is refused.
         std::fs::remove_dir(&dir).unwrap();
         let target = base.join("elsewhere");
@@ -488,6 +502,9 @@ mod tests {
             margins = next_margins(margins);
             seen.push(margins);
         }
-        assert_eq!(seen, [PdfMargins::None, PdfMargins::Minimum, PdfMargins::Default]);
+        assert_eq!(
+            seen,
+            [PdfMargins::None, PdfMargins::Minimum, PdfMargins::Default]
+        );
     }
 }

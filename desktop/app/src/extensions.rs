@@ -101,7 +101,10 @@ const PAGE_FILES: &[(&str, &str)] = &[
     ("manage.js", include_str!("extensions/manage.js")),
     ("manage.css", include_str!("extensions/manage.css")),
     ("settings.html", include_str!("extensions/settings.html")),
-    ("settings_search.js", include_str!("extensions/settings_search.js")),
+    (
+        "settings_search.js",
+        include_str!("extensions/settings_search.js"),
+    ),
     ("settings.js", include_str!("extensions/settings.js")),
     ("settings.css", include_str!("extensions/settings.css")),
     ("history.html", include_str!("extensions/history.html")),

@@ -294,7 +294,10 @@ impl Settings {
         if let Some(theme) = value["theme"].as_str().and_then(crate::theme::Theme::find) {
             settings.theme = theme.id().to_string();
         }
-        if let Some(layout) = value["layout"].as_str().and_then(crate::layout::Layout::find) {
+        if let Some(layout) = value["layout"]
+            .as_str()
+            .and_then(crate::layout::Layout::find)
+        {
             settings.layout = layout.id().to_string();
         }
         if let Some(startup) = value["startup"].as_str().and_then(Startup::parse) {
@@ -656,7 +659,9 @@ mod tests {
     #[test]
     fn the_theme_is_chosen_stored_and_defaults_to_system() {
         assert_eq!(Settings::default().theme(), crate::theme::Theme::System);
-        let neon = Settings::default().with_change("theme", &json!("neon")).unwrap();
+        let neon = Settings::default()
+            .with_change("theme", &json!("neon"))
+            .unwrap();
         assert_eq!(neon.theme(), crate::theme::Theme::Neon);
         assert_eq!(Settings::from_json(&neon.to_json()), neon);
         // A theme from the future falls back to the default.
@@ -749,7 +754,9 @@ mod tests {
             .unwrap();
         assert_eq!(set.memory_saver, MemorySaver::Aggressive);
         assert_eq!(set.to_json()["memory_saver"], "aggressive");
-        assert!(Settings::default().with_change("memory_saver", &json!(3)).is_err());
+        assert!(Settings::default()
+            .with_change("memory_saver", &json!(3))
+            .is_err());
     }
 
     #[test]

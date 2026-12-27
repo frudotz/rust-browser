@@ -1472,11 +1472,7 @@ impl SpaceDialog {
     /// Cancel and Create Space, or Delete Space and Done.
     fn render_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Black on a light page, white on a dark one: the one thing to press.
-        let (tone, on_tone) = if is_dark() {
-            (rgb(0xffffff), rgb(0x111111))
-        } else {
-            (rgb(0x111111), rgb(0xffffff))
-        };
+        let (tone, on_tone) = (rgba(colors().accent), rgba(colors().on_accent));
         let button = |id: &'static str| {
             div()
                 .id(id)
@@ -1814,11 +1810,7 @@ impl Render for SpaceDialog {
             let was = std::mem::replace(&mut self.mixing, true);
             let (color_row, color_mixer) = self.render_colors(cx);
             self.mixing = was;
-            let (tone, on_tone) = if is_dark() {
-                (rgb(0xffffff), rgb(0x111111))
-            } else {
-                (rgb(0x111111), rgb(0xffffff))
-            };
+            let (tone, on_tone) = (rgba(colors().accent), rgba(colors().on_accent));
             side("space-mixing", true)
                 .child(
                     div()

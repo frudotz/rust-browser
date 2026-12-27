@@ -139,7 +139,10 @@ pub const ONBOARDING_STRIP: f32 = 38.;
 
 /// The welcome page's own background, as the system looks now.
 pub fn onboarding_ground() -> u32 {
-    if is_dark() {
+    // A chosen theme paints its own ground, which the page is told to wear.
+    if crate::theme::current() != crate::theme::Theme::System {
+        colors().bg
+    } else if is_dark() {
         ONBOARDING_GROUND.1
     } else {
         ONBOARDING_GROUND.0

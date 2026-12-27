@@ -58,7 +58,10 @@ pub fn logging_enabled() -> bool {
 }
 
 pub fn log_line(footprint: Option<u64>, sleeping: usize, loaded: usize) -> String {
-    let mib = footprint.map_or_else(|| "unavailable".to_string(), |b| (b / 1_048_576).to_string());
+    let mib = footprint.map_or_else(
+        || "unavailable".to_string(),
+        |b| (b / 1_048_576).to_string(),
+    );
     format!("tree_footprint_mib={mib} sleeping_tabs={sleeping} loaded_tabs={loaded}")
 }
 

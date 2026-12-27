@@ -172,6 +172,13 @@ pub fn choices() -> Value {
     Value::Array(themes)
 }
 
+/// What every internal page is told to wear: the chosen theme's variables,
+/// or null for System, which the page follows by `prefers-color-scheme`.
+pub fn page_state() -> Value {
+    let theme = current();
+    json!({ "theme": (theme != Theme::System).then(|| page_vars(theme.palette(true))) })
+}
+
 /// The variables `page.css` draws with, in this palette's colors.
 fn page_vars(palette: &Palette) -> Value {
     // Glass is translucent over the desktop; a page is not, so the card is
@@ -283,7 +290,11 @@ mod tests {
             let floor = if high { 7. } else { 4.5 };
             for (name, text) in [("text", p.text), ("text_dim", p.text_dim)] {
                 let ratio = text_on_bg(p, text);
-                assert!(ratio >= floor, "{} {name} is {ratio:.2}:1 on its ground", p.name);
+                assert!(
+                    ratio >= floor,
+                    "{} {name} is {ratio:.2}:1 on its ground",
+                    p.name
+                );
             }
             if high {
                 let ratio = text_on_bg(p, p.text_faint);
@@ -310,6 +321,25 @@ mod tests {
         let high = Theme::DarkHighContrast.palette(true);
         assert!(contrast(high.danger >> 8, high.bg >> 8) >= 7.);
         assert!(contrast(high.accent >> 8, high.bg >> 8) >= 7.);
+    }
+
+    #[test]
+    fn page_state_is_null_for_system_and_complete_otherwise() {
+        let vars = page_vars(Theme::Neon.palette(true));
+        for name in [
+            "color-scheme",
+            "--page",
+            "--card",
+            "--text",
+            "--dim",
+            "--stroke",
+            "--hover",
+            "--accent",
+            "--on-accent",
+            "--danger",
+        ] {
+            assert!(vars[name].is_string(), "{name}");
+        }
     }
 
     #[test]

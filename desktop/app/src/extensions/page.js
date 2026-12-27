@@ -14,6 +14,21 @@ const orbit = (() => {
     return element;
   };
 
+  // The chosen theme, worn by every page: its variables over page.css's,
+  // or none for System, which follows the system's own look.
+  const THEME_VARS = ['color-scheme', '--page', '--card', '--text', '--dim', '--stroke', '--hover', '--accent', '--on-accent', '--danger'];
+  const wear = (vars) => {
+    const root = document.documentElement;
+    for (const name of THEME_VARS) {
+      if (vars && typeof vars[name] === 'string') root.style.setProperty(name, vars[name]);
+      else root.style.removeProperty(name);
+    }
+  };
+  channel.addEventListener('message', ({ data }) => {
+    if (data.to === 'theme') wear(data.theme);
+  });
+  channel.postMessage({ page, action: 'theme-load' });
+
   return {
     node,
     send: (action, details) => channel.postMessage({ ...details, page, action }),

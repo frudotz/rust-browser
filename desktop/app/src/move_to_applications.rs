@@ -9,13 +9,13 @@
 //! places offers, once a launch, to copy itself to /Applications and start
 //! again from there. Dev and ad-hoc builds run from wherever they are built.
 
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt as _, process::Command};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
-#[cfg(target_os = "macos")]
-use std::{ffi::CString, os::unix::ffi::OsStrExt as _, process::Command};
 
 use gpui::{App, WindowHandle};
 

@@ -284,11 +284,7 @@ impl Render for InstallPrompt {
 
         // The buttons are the browser's own: quiet until pointed at, and the
         // one that adds filled in the color of the text.
-        let (tone, on_tone) = if is_dark() {
-            (rgb(0xffffff), rgb(0x111111))
-        } else {
-            (rgb(0x111111), rgb(0xffffff))
-        };
+        let (tone, on_tone) = (rgba(colors().accent), rgba(colors().on_accent));
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)

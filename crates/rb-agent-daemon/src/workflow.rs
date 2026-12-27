@@ -227,6 +227,50 @@ impl Trace<'_> {
     }
 }
 
+/// Upper bound on retained failed-cleanup handles (oldest are dropped, loudly, beyond this).
+const MAX_FAILED_CLEANUPS: usize = 1024;
+
+/// Process-wide registry of owned Ephemeral directories whose deletion failed.
+static FAILED_CLEANUPS: Mutex<Vec<ProfileHandle>> = Mutex::new(Vec::new());
+
+fn record_failed_cleanup(handle: &ProfileHandle) {
+    let mut reg = FAILED_CLEANUPS.lock();
+    if reg.iter().any(|h| h.data_dir() == handle.data_dir()) {
+        return;
+    }
+    eprintln!(
+        "ERROR rb-agent-daemon: ephemeral profile cleanup failed ({:?}); retained for retry",
+        WorkflowReason::CleanupFailed
+    );
+    if reg.len() >= MAX_FAILED_CLEANUPS {
+        eprintln!("ERROR rb-agent-daemon: failed-cleanup registry full; dropping oldest entry");
+        reg.remove(0);
+    }
+    reg.push(handle.clone());
+}
+
+/// Directories of owned Ephemeral sessions whose cleanup failed and is still pending retry.
+pub fn pending_failed_cleanups() -> Vec<PathBuf> {
+    FAILED_CLEANUPS
+        .lock()
+        .iter()
+        .map(|h| h.data_dir().to_path_buf())
+        .collect()
+}
+
+/// Retry every recorded failed cleanup; returns how many remain pending.
+pub fn retry_failed_cleanups(profiles: &ProfileManager) -> usize {
+    let mut reg = FAILED_CLEANUPS.lock();
+    reg.retain(|h| {
+        let gone = profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h);
+        if !gone {
+            eprintln!("ERROR rb-agent-daemon: retry of failed ephemeral cleanup still failing");
+        }
+        !gone
+    });
+    reg.len()
+}
+
 /// RAII Ephemeral session: destroys the profile directory and shuts the proxy down on
 /// [`WorkflowSession::close`], on error paths, and on `Drop`.
 ///
@@ -269,6 +313,10 @@ impl<'a> WorkflowSession<'a> {
         // Never discard deletion errors: success requires the directory to be verifiably gone.
         let deleted = self.profiles.destroy_ephemeral(&self.handle).is_ok();
         self.destroyed = deleted && ProfileManager::is_verifiably_gone(&self.handle);
+        if !self.destroyed {
+            // Keep the handle reachable so a later sweep can retry instead of leaking silently.
+            record_failed_cleanup(&self.handle);
+        }
         self.destroyed
     }
 
@@ -701,88 +749,110 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             Some((sid, handle)) => self.adopt_session(sid.clone(), handle.clone()),
             None => self.begin_session(req.kind),
         })?;
-        let proxy = self.start_proxy(&mut session, &mut trace)?;
+        let body = (|| -> Result<_, WorkflowError> {
+            let proxy = self.start_proxy(&mut session, &mut trace)?;
 
-        let semantic = trace.step(WorkflowStep::ParseSemantic, || {
-            let doc = run_sandboxed_parse(
-                bin,
-                &ParseRequest {
-                    url: url_sanitized.clone(),
-                    html: req.html.clone(),
-                    previous_hash: req.previous_hash.clone(),
-                },
-            )
-            .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
-            let (markdown, markdown_truncated) =
-                truncate_utf8(&doc.markdown, MAX_WORKFLOW_MARKDOWN_BYTES);
-            let refs_total = doc.refs.len();
-            let refs = doc
-                .refs
-                .into_iter()
-                .take(MAX_WORKFLOW_REFS)
-                .map(|r| InteractiveRef {
-                    id: cap_field(&r.id),
-                    role: cap_field(&r.role),
-                    label: cap_field(&r.label),
-                    href: r.href.as_deref().map(cap_field),
+            let semantic = trace.step(WorkflowStep::ParseSemantic, || {
+                let doc = run_sandboxed_parse(
+                    bin,
+                    &ParseRequest {
+                        url: url_sanitized.clone(),
+                        html: req.html.clone(),
+                        previous_hash: req.previous_hash.clone(),
+                    },
+                )
+                .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
+                let (markdown, markdown_truncated) =
+                    truncate_utf8(&doc.markdown, MAX_WORKFLOW_MARKDOWN_BYTES);
+                let refs_total = doc.refs.len();
+                let refs = doc
+                    .refs
+                    .into_iter()
+                    .take(MAX_WORKFLOW_REFS)
+                    .map(|r| InteractiveRef {
+                        id: cap_field(&r.id),
+                        role: cap_field(&r.role),
+                        label: cap_field(&r.label),
+                        href: r.href.as_deref().map(cap_field),
+                    })
+                    .collect();
+                Ok(SemanticSummary {
+                    title: cap_field(&doc.title),
+                    content_sha256: doc.content_sha256,
+                    unchanged: doc.unchanged,
+                    markdown,
+                    markdown_truncated,
+                    refs,
+                    refs_total,
+                    stats: doc.stats,
                 })
-                .collect();
-            Ok(SemanticSummary {
-                title: cap_field(&doc.title),
-                content_sha256: doc.content_sha256,
-                unchanged: doc.unchanged,
-                markdown,
-                markdown_truncated,
-                refs,
-                refs_total,
-                stats: doc.stats,
-            })
-        })?;
+            })?;
 
-        let reader = trace.step(WorkflowStep::ReaderSanitize, || {
-            let doc = run_sandboxed_reader_sanitize(
-                bin,
-                &ReaderSanitizeRequest {
-                    url: url_sanitized.clone(),
-                    html: req.html.clone(),
-                },
-            )
-            .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
-            if doc
-                .policy_proof
-                .os_sandbox
-                .as_deref()
-                .unwrap_or("")
-                .is_empty()
-            {
-                return Err(WorkflowError::new(
-                    WorkflowReason::SandboxUnavailable,
-                    "worker did not verify active OS kernel sandbox enforcement",
-                ));
+            let reader = trace.step(WorkflowStep::ReaderSanitize, || {
+                let doc = run_sandboxed_reader_sanitize(
+                    bin,
+                    &ReaderSanitizeRequest {
+                        url: url_sanitized.clone(),
+                        html: req.html.clone(),
+                    },
+                )
+                .map_err(|e| WorkflowError::new(WorkflowReason::ExecutionError, e.to_string()))?;
+                if doc
+                    .policy_proof
+                    .os_sandbox
+                    .as_deref()
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(WorkflowError::new(
+                        WorkflowReason::SandboxUnavailable,
+                        "worker did not verify active OS kernel sandbox enforcement",
+                    ));
+                }
+                let omit = doc.sanitized_html.len() > MAX_WORKFLOW_SANITIZED_HTML_BYTES;
+                let links_total = doc.links.len();
+                Ok(ReaderSummary {
+                    source_url: doc.source_url,
+                    title: cap_field(&doc.title),
+                    content_sha256: doc.content_sha256,
+                    sanitized_html: if omit { None } else { Some(doc.sanitized_html) },
+                    sanitized_html_omitted: omit,
+                    plain_text_preview: doc.plain_text_preview,
+                    links: doc.links.into_iter().take(MAX_WORKFLOW_LINKS).collect(),
+                    links_total,
+                    policy_proof: doc.policy_proof,
+                })
+            })?;
+
+            let os_sandbox = reader.policy_proof.os_sandbox.clone().unwrap_or_default();
+            let workflow_sha256 = sha256_hex(
+                format!(
+                    "rb-workflow-v1\n{}\n{}\n{}",
+                    reader.source_url, semantic.content_sha256, reader.content_sha256
+                )
+                .as_bytes(),
+            );
+            Ok((proxy, semantic, reader, os_sandbox, workflow_sha256))
+        })();
+        let (proxy, semantic, reader, os_sandbox, workflow_sha256) = match body {
+            Ok(v) => v,
+            Err(mut e) => {
+                // Early-error path: never discard a cleanup failure; combine it with the original.
+                let owned = session.is_owned();
+                if owned && !session.close() {
+                    trace.steps.push(self.audit.record(
+                        trace.run,
+                        WorkflowStep::SessionClose,
+                        false,
+                        WorkflowReason::CleanupFailed,
+                    ));
+                    e.message.push_str(
+                        "; additionally: ephemeral profile cleanup failed (retained for retry)",
+                    );
+                }
+                return Err(e);
             }
-            let omit = doc.sanitized_html.len() > MAX_WORKFLOW_SANITIZED_HTML_BYTES;
-            let links_total = doc.links.len();
-            Ok(ReaderSummary {
-                source_url: doc.source_url,
-                title: cap_field(&doc.title),
-                content_sha256: doc.content_sha256,
-                sanitized_html: if omit { None } else { Some(doc.sanitized_html) },
-                sanitized_html_omitted: omit,
-                plain_text_preview: doc.plain_text_preview,
-                links: doc.links.into_iter().take(MAX_WORKFLOW_LINKS).collect(),
-                links_total,
-                policy_proof: doc.policy_proof,
-            })
-        })?;
-
-        let os_sandbox = reader.policy_proof.os_sandbox.clone().unwrap_or_default();
-        let workflow_sha256 = sha256_hex(
-            format!(
-                "rb-workflow-v1\n{}\n{}\n{}",
-                reader.source_url, semantic.content_sha256, reader.content_sha256
-            )
-            .as_bytes(),
-        );
+        };
 
         let session_id = session.session_id().to_string();
         let session_owned = session.is_owned();

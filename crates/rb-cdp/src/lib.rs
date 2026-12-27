@@ -91,6 +91,89 @@ pub enum CdpError {
 /// Default overall deadline for a single blocking CDP call (all pipe reads included).
 pub const DEFAULT_CDP_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Write all of `buf` to `tx` without ever blocking past `deadline` (non-blocking fd + `POLLOUT`
+/// partial-write loop). Errors with `CdpError::Timeout` when the deadline elapses.
+#[cfg(unix)]
+fn write_all_deadline(
+    tx: &mut File,
+    mut buf: &[u8],
+    deadline: std::time::Instant,
+    total: std::time::Duration,
+) -> Result<(), CdpError> {
+    let fd = tx.as_raw_fd();
+    // SAFETY: `fd` is a valid descriptor owned by `tx`.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl < 0 {
+            return Err(CdpError::Io(std::io::Error::last_os_error()));
+        }
+        if fl & libc::O_NONBLOCK == 0 && libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(CdpError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    while !buf.is_empty() {
+        match tx.write(buf) {
+            Ok(0) => {
+                return Err(CdpError::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(CdpError::Timeout(total));
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: `pfd` is a valid pollfd for one descriptor owned by `tx`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(CdpError::Io(e));
+                    }
+                } else if rc == 0 {
+                    return Err(CdpError::Timeout(total));
+                }
+            }
+            Err(e) => return Err(CdpError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_all_deadline(
+    tx: &mut File,
+    buf: &[u8],
+    _deadline: std::time::Instant,
+    _total: std::time::Duration,
+) -> Result<(), CdpError> {
+    tx.write_all(buf)?;
+    Ok(())
+}
+
+/// Deadline-bound write; on timeout kills and reaps `child` so the caller can run cleanup.
+fn send_bounded(
+    tx: &mut File,
+    child: &mut Child,
+    buf: &[u8],
+    deadline: std::time::Instant,
+    total: std::time::Duration,
+) -> Result<(), CdpError> {
+    let r =
+        write_all_deadline(tx, buf, deadline, total).and_then(|_| tx.flush().map_err(Into::into));
+    if matches!(r, Err(CdpError::Timeout(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    r
+}
+
 /// Read one NUL-terminated CDP message from `rx`, never blocking past `deadline`.
 /// Returns `Ok(None)` on EOF. Errors with `CdpError::Timeout` when the deadline elapses.
 #[cfg(unix)]
@@ -253,6 +336,8 @@ pub struct CdpPipeClient {
     cdp_blocked_requests: AtomicUsize,
     /// Overall deadline applied to each blocking CDP call.
     call_timeout: std::time::Duration,
+    /// Deadline of the in-flight `call()`, shared by its writes, reads and event-handler writes.
+    op_deadline: Option<std::time::Instant>,
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -511,6 +596,7 @@ impl CdpPipeClient {
             redirect_order: VecDeque::new(),
             cdp_blocked_requests: AtomicUsize::new(0),
             call_timeout: DEFAULT_CDP_CALL_TIMEOUT,
+            op_deadline: None,
         })
     }
 
@@ -559,7 +645,11 @@ impl CdpPipeClient {
         }
         let mut wire = serde_json::to_vec(&msg).map_err(|e| CdpError::Protocol(e.to_string()))?;
         wire.push(0u8);
-        let write_res = self.tx.write_all(&wire).and_then(|_| self.tx.flush());
+        let total = self.call_timeout;
+        let deadline = self
+            .op_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + total);
+        let write_res = send_bounded(&mut self.tx, &mut self.child, &wire, deadline, total);
         wire.zeroize();
         write_res?;
         Ok(id)
@@ -927,10 +1017,23 @@ impl CdpPipeClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, CdpError> {
-        let id = self.send_no_wait(method, params, session_id)?;
-
         let total = self.call_timeout;
         let deadline = std::time::Instant::now() + total;
+        let prev = self.op_deadline.replace(deadline);
+        let r = self.call_inner(method, params, session_id, deadline, total);
+        self.op_deadline = prev;
+        r
+    }
+
+    fn call_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        deadline: std::time::Instant,
+        total: std::time::Duration,
+    ) -> Result<Value, CdpError> {
+        let id = self.send_no_wait(method, params, session_id)?;
         loop {
             let mut buf = match read_cdp_message(&mut self.rx, deadline, total) {
                 Ok(Some(b)) => b,
@@ -1404,6 +1507,30 @@ mod tests {
         let res = read_cdp_message(&mut rx, start + total, total);
         assert!(matches!(res, Err(CdpError::Timeout(_))), "{res:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_pipe_write_times_out_and_kills_child() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Read side held open but never drained (stalled child).
+        let _r_keep = unsafe { File::from_raw_fd(fds[0]) };
+        let mut tx = unsafe { File::from_raw_fd(fds[1]) };
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let total = std::time::Duration::from_millis(200);
+        let start = std::time::Instant::now();
+        // Far larger than any pipe buffer: must fill it and then time out.
+        let big = vec![b'x'; 8 * 1024 * 1024];
+        let res = send_bounded(&mut tx, &mut child, &big, start + total, total);
+        assert!(matches!(res, Err(CdpError::Timeout(_))), "{res:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Child was killed and reaped: try_wait reports an already-collected status or error.
+        assert!(child.try_wait().map(|s| s.is_some()).unwrap_or(true));
     }
 
     #[cfg(unix)]

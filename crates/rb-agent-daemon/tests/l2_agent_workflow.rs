@@ -835,3 +835,41 @@ fn l2_session_close_rpc_reports_ephemeral_destroyed_false_on_failure() {
     assert_eq!(r.result.unwrap()["ephemeral_destroyed"], json!(true));
     assert!(d.ephemeral_dirs().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_cleanup_is_retained_and_retried_after_permissions_restored() {
+    use rb_agent_daemon::workflow::{pending_failed_cleanups, retry_failed_cleanups};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("profiles");
+    let profiles = ProfileManager::new(&root).unwrap();
+    let net = NetworkPolicy::default();
+    let auth = ExternalAuthPolicy::default();
+    let gov = ResourceGovernor::new(GovernorConfig::default());
+    let audit = WorkflowAuditLog::new();
+    let orch = AgentWorkflowOrchestrator::new(&profiles, &net, &auth, &gov, None, &audit);
+    let s = orch.begin_session(ProfileKind::Ephemeral).unwrap();
+    let dir = s.handle().data_dir().to_path_buf();
+    // Content inside the session dir + read-only dir => remove_dir_all fails.
+    std::fs::write(dir.join("f"), b"x").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::remove_file(dir.join("f")).is_ok() {
+        // Running as root: permissions are not enforced; cannot simulate.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    assert!(!s.close(), "close must report failed cleanup");
+    assert!(dir.exists());
+    assert!(
+        pending_failed_cleanups().contains(&dir),
+        "failed dir retained"
+    );
+    // Retry while still failing keeps it pending.
+    retry_failed_cleanups(&profiles);
+    assert!(pending_failed_cleanups().contains(&dir));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    retry_failed_cleanups(&profiles);
+    assert!(!dir.exists());
+    assert!(!pending_failed_cleanups().contains(&dir));
+}

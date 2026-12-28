@@ -119,6 +119,9 @@ pub struct Settings {
     pub memory_saver: MemorySaver,
     /// Whether a video being watched floats when its tab is left.
     pub float_videos: bool,
+    /// Whether the top bar layout shows a bookmarks bar: the space's
+    /// favorites as a row of links under the toolbar.
+    pub bookmarks_bar: bool,
     /// Whether agents outside Orbit may use it: Orbit then listens on its
     /// agent socket (see `crate::agent`). Off until the person turns it on,
     /// under Settings › Experimental (see [`EXPERIMENTAL`]).
@@ -162,6 +165,7 @@ impl Default for Settings {
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
             memory_saver: MemorySaver::default(),
             float_videos: true,
+            bookmarks_bar: false,
             agents: false,
             link_routes: Vec::new(),
             onboarded: false,
@@ -283,6 +287,7 @@ impl Settings {
             settings.memory_saver = level;
         }
         settings.float_videos = boolean("float_videos", settings.float_videos);
+        settings.bookmarks_bar = boolean("bookmarks_bar", settings.bookmarks_bar);
         settings.agents = boolean("agents", settings.agents);
         if let Some(routes) = routes_from(&value["link_routes"]) {
             settings.link_routes = routes;
@@ -294,7 +299,10 @@ impl Settings {
         if let Some(theme) = value["theme"].as_str().and_then(crate::theme::Theme::find) {
             settings.theme = theme.id().to_string();
         }
-        if let Some(layout) = value["layout"].as_str().and_then(crate::layout::Layout::find) {
+        if let Some(layout) = value["layout"]
+            .as_str()
+            .and_then(crate::layout::Layout::find)
+        {
             settings.layout = layout.id().to_string();
         }
         if let Some(startup) = value["startup"].as_str().and_then(Startup::parse) {
@@ -340,6 +348,7 @@ impl Settings {
             "tab_sleep_minutes": self.tab_sleep_minutes,
             "memory_saver": self.memory_saver.as_str(),
             "float_videos": self.float_videos,
+            "bookmarks_bar": self.bookmarks_bar,
             "agents": self.agents,
             "link_routes": routes_json(&self.link_routes),
             "onboarded": self.onboarded,
@@ -410,6 +419,7 @@ impl Settings {
                     .ok_or_else(invalid)?;
             }
             "float_videos" => next.float_videos = flag()?,
+            "bookmarks_bar" => next.bookmarks_bar = flag()?,
             "agents" => next.agents = flag()?,
             "usage_counts" => next.usage_counts = Some(flag()?),
             "app_icon" => {
@@ -587,6 +597,7 @@ mod tests {
             tab_sleep_minutes: Some(60),
             memory_saver: MemorySaver::Aggressive,
             float_videos: false,
+            bookmarks_bar: true,
             agents: true,
             link_routes: vec![LinkRoute {
                 site: "github.com/acme".into(),
@@ -656,7 +667,9 @@ mod tests {
     #[test]
     fn the_theme_is_chosen_stored_and_defaults_to_system() {
         assert_eq!(Settings::default().theme(), crate::theme::Theme::System);
-        let neon = Settings::default().with_change("theme", &json!("neon")).unwrap();
+        let neon = Settings::default()
+            .with_change("theme", &json!("neon"))
+            .unwrap();
         assert_eq!(neon.theme(), crate::theme::Theme::Neon);
         assert_eq!(Settings::from_json(&neon.to_json()), neon);
         // A theme from the future falls back to the default.
@@ -749,7 +762,9 @@ mod tests {
             .unwrap();
         assert_eq!(set.memory_saver, MemorySaver::Aggressive);
         assert_eq!(set.to_json()["memory_saver"], "aggressive");
-        assert!(Settings::default().with_change("memory_saver", &json!(3)).is_err());
+        assert!(Settings::default()
+            .with_change("memory_saver", &json!(3))
+            .is_err());
     }
 
     #[test]
@@ -806,6 +821,7 @@ mod tests {
         assert!(refused("nonsense", json!(1)));
         assert!(refused("suggestions", json!("yes")));
         assert!(refused("float_videos", json!(1)));
+        assert!(refused("bookmarks_bar", json!("on")));
         assert!(refused("agents", json!("on")));
         assert!(refused("app_icon", json!("rainbow")));
         assert!(refused("app_icon", json!(3)));

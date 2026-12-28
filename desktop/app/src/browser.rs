@@ -48,13 +48,11 @@ mod external;
 mod folders;
 mod fullscreen;
 mod idle;
-mod sleep_policy;
 mod import;
 mod links;
 mod little;
 mod meeting;
 mod move_offer;
-mod print_panel;
 mod notice;
 mod notifications;
 mod onboarding;
@@ -64,6 +62,7 @@ mod page_ui;
 mod pages;
 mod passwords;
 mod pip;
+mod print_panel;
 pub mod profiles;
 mod rename;
 mod session;
@@ -71,6 +70,7 @@ mod settings_window;
 mod share;
 mod shared;
 mod site_info;
+mod sleep_policy;
 mod space_dialog;
 mod split;
 mod tabdrag;
@@ -717,6 +717,10 @@ pub struct BrowserWindow {
     space_tip_wait: Option<Task<()>>,
     /// The tab whose right-click menu is open, and where it was clicked.
     tab_menu: Option<(u64, gpui::Point<Pixels>)>,
+    /// The top bar's downloads popover is open, and when an outside click
+    /// last closed it, so the click on its own button doesn't reopen it.
+    downloads_popover: bool,
+    downloads_popover_closed: Option<Instant>,
     /// The tab row under the pointer.
     hovered_tab: Option<u64>,
     space_switch: Option<SpaceSwitch>,
@@ -858,6 +862,8 @@ impl BrowserWindow {
             spaces: Vec::new(),
             current: 0,
             tab_menu: None,
+            downloads_popover: false,
+            downloads_popover_closed: None,
             hovered_tab: None,
             active: None,
             recent: Vec::new(),
@@ -1823,7 +1829,11 @@ impl BrowserWindow {
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // Closing the preview tab drops the panel, which deletes its PDFs.
-        if self.print_panel.as_ref().is_some_and(|panel| panel.is_preview(id)) {
+        if self
+            .print_panel
+            .as_ref()
+            .is_some_and(|panel| panel.is_preview(id))
+        {
             self.print_panel = None;
         }
         let (tab, space, favorite, index) = if let Some((space, index)) = self.find_favorite(id) {
@@ -5032,6 +5042,7 @@ impl BrowserWindow {
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
         // And one under a tab's right-click menu where it hangs over the page.
         spots.extend(self.topbar_menu_spot());
+        spots.extend(self.downloads_popover_spot(cx));
         let page = match (self.render_crash_card(cx), self.active_webview()) {
             // The agent may be working out of sight behind a crashed tab.
             (Some(card), _) => self.render_agent_behind(card, page_radius),

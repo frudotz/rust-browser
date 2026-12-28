@@ -115,11 +115,7 @@ impl TabUse {
 fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
     tabs.iter()
         .filter(|tab| {
-            !tab.pinned
-                && !tab.in_use
-                && !tab.in_call
-                && !tab.live_connection
-                && !tab.web_audio
+            !tab.pinned && !tab.in_use && !tab.in_call && !tab.live_connection && !tab.web_audio
         })
         .filter(|tab| tab.unused_for(limit, now))
         .map(|tab| tab.id)
@@ -579,14 +575,26 @@ mod tests {
             pressure: rb_tab_governor::MemoryPressure::Normal,
         };
         let tabs = [
-            TabUse { playing_audio: true, ..tab(1, 2) },
-            TabUse { downloading: true, ..tab(2, 2) },
-            TabUse { pinned: true, ..tab(3, 2) },
+            TabUse {
+                playing_audio: true,
+                ..tab(1, 2)
+            },
+            TabUse {
+                downloading: true,
+                ..tab(2, 2)
+            },
+            TabUse {
+                pinned: true,
+                ..tab(3, 2)
+            },
             tab(4, 2),
         ];
         assert_eq!(to_sleep(&tabs, HOUR, NOW, moderate), [4]);
         assert_eq!(to_sleep(&tabs, HOUR, NOW, LEGACY), [1, 2, 3, 4]);
-        let critical = Policy { pressure: rb_tab_governor::MemoryPressure::Critical, ..moderate };
+        let critical = Policy {
+            pressure: rb_tab_governor::MemoryPressure::Critical,
+            ..moderate
+        };
         let tabs: Vec<TabUse> = (0..8).map(|id| tab(id, id)).collect();
         assert!(over_the_cap(&tabs, moderate).is_empty());
         assert_eq!(over_the_cap(&tabs, critical), [5, 6, 7]);

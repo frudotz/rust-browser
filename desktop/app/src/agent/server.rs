@@ -6,11 +6,7 @@
 //! [`Replies`]. A line that isn't a request is answered here, since there is
 //! nothing to decide about it.
 
-use std::{
-    io,
-    path::Path,
-    sync::mpsc,
-};
+use std::{io, path::Path, sync::mpsc};
 
 use futures::channel::mpsc::UnboundedSender;
 use orbit_agent::protocol::Request;

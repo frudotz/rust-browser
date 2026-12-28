@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rust Browser
+GenericName=Web Browser
+Exec=rust-browser
+Icon=rust-browser
+Terminal=false
+Categories=Network;WebBrowser;

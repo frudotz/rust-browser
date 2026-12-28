@@ -30,7 +30,7 @@ The builds are **unsigned**, so the OS warns once:
 
 **Known limitations.**
 
-- No Linux build yet.
+- Linux support is experimental. See [Linux packages](#linux-packages) for sandbox requirements.
 - Pointer lock is emulated and unverified in games.
 - No auto-update yet: install new previews by hand.
 - The goal of using about 50% of Chrome's RAM is unverified.
@@ -55,6 +55,45 @@ reproduce, and the newest files from the logs folder above.
 - [docs/release.md](docs/release.md): release builds, signing, notarizing, the
   Keychain switch, updates, bumping CEF, passkeys.
 - [docs/codecs.md](docs/codecs.md): building CEF with H.264, AAC and HEVC.
+
+## Linux packages
+
+For an amd64 Ubuntu desktop with Vulkan drivers, verify the release checksums,
+then choose one of the following.
+
+- Install the Debian package with `sudo apt install ./rust-browser_*_amd64.deb`.
+  Launch **Rust Browser** from the applications menu or run `rust-browser`.
+  The package installs the browser in `/opt/rust-browser`, a desktop entry
+  and the Ocean icon. It installs CEF's `chrome-sandbox` as root:root with
+  mode 4755 for systems that require the setuid fallback.
+- Extract `rust-browser-*-linux-amd64.tar.gz` and run `./rust-browser/orbit-browser`
+  as a normal user. Keep the helper, libraries and locales together. This
+  archive depends on host desktop libraries and leaves the sandbox helper
+  unprivileged. It requires working unprivileged user namespaces.
+
+**Keep the CEF sandbox enabled.** AppArmor can restrict user namespaces on
+Ubuntu 24.04 and later. Ask your administrator for a per-application policy
+or use the Debian installation on a filesystem that allows setuid execution.
+Never make a helper in a user-writable installation setuid or bypass the
+sandbox with command-line flags.
+
+### Building Linux packages
+
+From `desktop/` on a clean Ubuntu amd64 build host with the CI Rust toolchain,
+run the following commands with `CEF_PATH` unset. The first installs system
+dependencies using sudo. Use your intended version as the final argument.
+
+```sh
+bash scripts/install-linux-deps.sh
+bash scripts/vendor-gpui.sh
+bash scripts/package-linux.sh v0.1.0-preview.1
+```
+
+The script builds the release browser and subprocess helper with stock CEF,
+checks their library paths, and writes both packages to `dist/`. Debian
+versions use `~preview` so the stable version sorts later. Linux PR checks
+build and inspect both packages without uploading them. The desktop release
+workflow includes both files in the draft prerelease and its checksums.
 
 ## Run it
 

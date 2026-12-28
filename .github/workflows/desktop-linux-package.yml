@@ -1,0 +1,41 @@
+name: Package Linux desktop
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      upload:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+      - run: bash scripts/install-linux-deps.sh
+      - run: bash scripts/vendor-gpui.sh
+      - name: Build and verify portable archive and Debian package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/package-linux.sh "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.upload
+        with:
+          name: release-linux-amd64
+          path: |
+            desktop/dist/*.tar.gz
+            desktop/dist/*.deb
+          if-no-files-found: error
+          compression-level: 0

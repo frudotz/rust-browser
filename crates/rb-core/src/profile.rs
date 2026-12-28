@@ -161,7 +161,9 @@ mod unix_rm {
         dev_crosses: fn(u64, u64) -> bool,
         #[cfg(not(target_os = "linux"))]
         root_fsid: (i32, i32),
-        /// Mount id of the root descriptor (Linux fallback when openat2 is unavailable).
+        /// Mount id of the *manager root* descriptor (Linux fallback for descriptors that were
+        /// not opened with openat2). Every descendant, the profile directory included, is
+        /// compared against it, so the root -> profile crossing is covered as well.
         #[cfg(target_os = "linux")]
         root_mnt: Option<u64>,
     }
@@ -309,13 +311,27 @@ mod unix_rm {
             }
         }
 
+        /// Test hook: a guard whose recorded root mount id is forced.
+        #[cfg(all(test, target_os = "linux"))]
+        pub(super) fn with_root_mnt_for_test(root_mnt: Option<u64>) -> Self {
+            Self {
+                dev_crosses: default_dev_crosses,
+                root_mnt,
+            }
+        }
+
         /// `Err(MountBoundary)` when `child` (already opened, `child_dev` from its fstat) is on
         /// another device or is itself a mount point.
+        ///
+        /// `via_openat2` is the per-call result of the open that produced `child`: only a
+        /// descriptor the kernel opened with `RESOLVE_NO_XDEV` is exempt from the mount-id
+        /// comparison. Nothing is inferred from global state.
         pub(super) fn check(
             &self,
             child: libc::c_int,
             child_dev: u64,
             root_dev: u64,
+            via_openat2: bool,
         ) -> Result<(), ProfileError> {
             if (self.dev_crosses)(child_dev, root_dev) {
                 tracing_log("device boundary");
@@ -325,8 +341,9 @@ mod unix_rm {
             }
             #[cfg(target_os = "linux")]
             {
-                // With openat2 the kernel already refused any mount crossing atomically.
-                if OPENAT2_STATE.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+                // This very descriptor was opened by openat2 + RESOLVE_NO_XDEV: the kernel already
+                // refused any mount crossing atomically.
+                if via_openat2 {
                     return Ok(());
                 }
                 // Fallback: compare the mount id of the already-open child descriptor with the
@@ -335,6 +352,7 @@ mod unix_rm {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = via_openat2;
                 if fsid_of(child)? != self.root_fsid {
                     tracing_log("filesystem id");
                     return Err(ProfileError::MountBoundary(
@@ -370,19 +388,48 @@ mod unix_rm {
         ProfileError::Io(std::io::Error::last_os_error().to_string())
     }
 
+    /// A directory descriptor together with how *this* open was performed.
+    pub(super) struct OpenedDir {
+        pub(super) fd: OwnedFd,
+        /// `true` only when this descriptor came from `openat2` with `RESOLVE_NO_XDEV`; every
+        /// other descriptor must pass the [`MountGuard`] mount-id comparison.
+        pub(super) via_openat2: bool,
+    }
+
     /// `openat(parent, name, O_DIRECTORY|O_NOFOLLOW)`; `Ok(None)` when absent, boundary violation
     /// when the entry is a symlink or not a directory.
     pub(super) fn open_dir_at(
         parent: libc::c_int,
         name: &CStr,
-    ) -> Result<Option<OwnedFd>, ProfileError> {
+    ) -> Result<Option<OpenedDir>, ProfileError> {
+        open_dir_at_with(parent, name, true)
+    }
+
+    /// As [`open_dir_at`]; `try_openat2 == false` forces the plain-`openat` fallback (tests).
+    pub(super) fn open_dir_at_with(
+        parent: libc::c_int,
+        name: &CStr,
+        try_openat2: bool,
+    ) -> Result<Option<OpenedDir>, ProfileError> {
         #[cfg(target_os = "linux")]
-        match openat2_dir(parent, name)? {
-            Some(-1) => return Ok(None),
-            Some(fd) => return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
-            None => {}
+        if try_openat2 {
+            match openat2_dir(parent, name)? {
+                Some(-1) => return Ok(None),
+                Some(fd) => {
+                    return Ok(Some(OpenedDir {
+                        fd: unsafe { OwnedFd::from_raw_fd(fd) },
+                        via_openat2: true,
+                    }));
+                }
+                None => {}
+            }
         }
-        openat_plain(parent, name)
+        #[cfg(not(target_os = "linux"))]
+        let _ = try_openat2;
+        Ok(openat_plain(parent, name)?.map(|fd| OpenedDir {
+            fd,
+            via_openat2: false,
+        }))
     }
 
     /// Opens the (absolute) private root: ordinary resolution of the path itself, but the final
@@ -446,9 +493,20 @@ mod unix_rm {
             return Err(e);
         }
         let mut out = Vec::new();
+        let mut read_err = None;
         loop {
+            // A null return is EOF only if errno stayed 0; otherwise it is a read error and the
+            // listing is incomplete (so the directory must NOT be treated as emptied).
+            clear_errno();
             let ent = unsafe { libc::readdir(dirp) };
             if ent.is_null() {
+                if let Some(code) = std::io::Error::last_os_error().raw_os_error()
+                    && code != 0
+                {
+                    read_err = Some(ProfileError::Io(
+                        std::io::Error::from_raw_os_error(code).to_string(),
+                    ));
+                }
                 break;
             }
             let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
@@ -457,8 +515,35 @@ mod unix_rm {
                 out.push(name.to_owned());
             }
         }
-        unsafe { libc::closedir(dirp) };
+        let close_rc = unsafe { libc::closedir(dirp) };
+        if let Some(e) = read_err {
+            return Err(e);
+        }
+        if close_rc != 0 {
+            return Err(io_err());
+        }
         Ok(out)
+    }
+
+    fn clear_errno() {
+        // SAFETY: the errno location is a valid thread-local `c_int`.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+        unsafe {
+            *libc::__errno() = 0;
+        }
     }
 
     /// Remove everything inside the verified directory `dir` using only `*at` calls relative to it.
@@ -478,14 +563,17 @@ mod unix_rm {
                 continue;
             };
             if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-                let Some(child) = open_dir_at(dir, &name)? else {
+                let Some(opened) = open_dir_at(dir, &name)? else {
                     continue;
                 };
+                let via_openat2 = opened.via_openat2;
+                let child = opened.fd;
                 let cst = fstat(std::os::fd::AsRawFd::as_raw_fd(&child))?;
                 guard.check(
                     std::os::fd::AsRawFd::as_raw_fd(&child),
                     cst.st_dev as u64,
                     root_dev,
+                    via_openat2,
                 )?;
                 if (cst.st_dev as u64) != root_dev
                     || (cst.st_dev as u64) != (st.st_dev as u64)
@@ -615,12 +703,25 @@ impl ProfileHandle {
     }
 }
 
+#[cfg(unix)]
+enum RootState {
+    /// The private root path still names the original directory (descriptor opened just now).
+    Intact(std::os::fd::OwnedFd),
+    /// The original root was removed; nothing of it (or its profiles) survives.
+    Removed,
+}
+
 pub struct ProfileManager {
     root: PathBuf,
     #[cfg(any(unix, windows))]
     root_dev: u64,
     #[cfg(any(unix, windows))]
     root_ino: u64,
+    /// Descriptor pinning the *original* private root. It lets the destroy path tell "the root was
+    /// deleted" (`st_nlink == 0`) from "the root was renamed away / replaced", where the
+    /// original profile may still exist.
+    #[cfg(unix)]
+    root_pin: std::os::fd::OwnedFd,
 }
 
 impl ProfileManager {
@@ -642,10 +743,19 @@ impl ProfileManager {
         }
         fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700))
             .map_err(|e| ProfileError::Io(e.to_string()))?;
+        let canonical_c = CString::new(canonical.as_os_str().as_bytes())
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let root_pin =
+            unix_rm::open_root_dir(&canonical_c)?.ok_or(ProfileError::PathBoundaryViolation)?;
+        let pst = unix_rm::fstat(std::os::fd::AsRawFd::as_raw_fd(&root_pin))?;
+        if (pst.st_dev as u64) != meta.dev() || (pst.st_ino as u64) != meta.ino() {
+            return Err(ProfileError::PathBoundaryViolation);
+        }
         Ok(Self {
             root: canonical,
             root_dev: meta.dev(),
             root_ino: meta.ino(),
+            root_pin,
         })
     }
 
@@ -1035,6 +1145,43 @@ impl ProfileManager {
         self.destroy_ephemeral_with(handle, None)
     }
 
+    /// Re-validates the private root *by path, now*, against the identity pinned at creation.
+    ///
+    /// * path resolves to the original directory (owner, `(dev, ino)`) -> [`RootState::Intact`];
+    /// * path is absent and the pinned original has been removed (`st_nlink == 0`)
+    ///   -> [`RootState::Removed`] (nothing of it can survive);
+    /// * path is absent but the original still exists (renamed away), or it now resolves to a
+    ///   different directory -> `Err(PathBoundaryViolation)`: neither deletion nor absence of a
+    ///   profile can be claimed.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    fn check_root(&self) -> Result<RootState, ProfileError> {
+        use std::os::fd::AsRawFd;
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| ProfileError::PathBoundaryViolation)?;
+        let euid = unsafe { libc::geteuid() };
+        match unix_rm::open_root_dir(&root_c)? {
+            Some(fd) => {
+                let st = unix_rm::fstat(fd.as_raw_fd())?;
+                if st.st_uid != euid
+                    || (st.st_dev as u64) != self.root_dev
+                    || (st.st_ino as u64) != self.root_ino
+                {
+                    return Err(ProfileError::PathBoundaryViolation);
+                }
+                Ok(RootState::Intact(fd))
+            }
+            None => {
+                let pinned = unix_rm::fstat(self.root_pin.as_raw_fd())?;
+                if pinned.st_nlink == 0 {
+                    Ok(RootState::Removed)
+                } else {
+                    Err(ProfileError::PathBoundaryViolation)
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[allow(clippy::unnecessary_cast)]
     fn destroy_ephemeral_with(
@@ -1052,65 +1199,108 @@ impl ProfileManager {
         {
             return Err(ProfileError::PathBoundaryViolation);
         }
-        let root_c = CString::new(self.root.as_os_str().as_bytes())
-            .map_err(|_| ProfileError::PathBoundaryViolation)?;
         let folder_c =
             CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
         let euid = unsafe { libc::geteuid() };
 
-        let Some(root_fd) = unix_rm::open_root_dir(&root_c)? else {
-            // Private root verifiably absent => nothing left to destroy.
-            return Ok(());
+        let root_fd = match self.check_root()? {
+            RootState::Intact(fd) => fd,
+            // The original private root is verifiably gone => nothing left to destroy.
+            RootState::Removed => return Ok(()),
         };
         let rst = unix_rm::fstat(root_fd.as_raw_fd())?;
-        if rst.st_uid != euid
-            || (rst.st_dev as u64) != self.root_dev
-            || (rst.st_ino as u64) != self.root_ino
-        {
-            return Err(ProfileError::PathBoundaryViolation);
-        }
-        let Some(dir_fd) = unix_rm::open_dir_at(root_fd.as_raw_fd(), &folder_c)? else {
-            return Ok(());
-        };
-        let dst = unix_rm::fstat(dir_fd.as_raw_fd())?;
-        if (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR
-            || dst.st_uid != euid
-            || (dst.st_dev as u64) != handle.dev
-            || (dst.st_ino as u64) != handle.ino
-        {
-            return Err(ProfileError::PathBoundaryViolation);
-        }
+        // The guard is anchored at the *manager root*: the root -> profile crossing and every
+        // descended directory are compared against it (openat2 per call, else mount ids).
         let guard = match dev_check {
-            Some(f) => unix_rm::MountGuard::with_dev_check(dir_fd.as_raw_fd(), f)?,
-            None => unix_rm::MountGuard::new(dir_fd.as_raw_fd())?,
+            Some(f) => unix_rm::MountGuard::with_dev_check(root_fd.as_raw_fd(), f)?,
+            None => unix_rm::MountGuard::new(root_fd.as_raw_fd())?,
         };
-        unix_rm::remove_contents(dir_fd.as_raw_fd(), dst.st_dev as u64, &guard, 0)?;
-        drop(dir_fd);
-
-        // Final unlink by name: re-check identity, and `AT_REMOVEDIR` only ever removes an empty
-        // directory (never follows or removes a symlink).
-        match unix_rm::fstatat_nofollow(root_fd.as_raw_fd(), &folder_c)? {
-            None => Ok(()),
-            Some(st)
-                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-                    && (st.st_dev as u64) == handle.dev
-                    && (st.st_ino as u64) == handle.ino =>
+        if let Some(opened) = unix_rm::open_dir_at(root_fd.as_raw_fd(), &folder_c)? {
+            let dir_fd = opened.fd;
+            let dst = unix_rm::fstat(dir_fd.as_raw_fd())?;
+            if (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || dst.st_uid != euid
+                || (dst.st_dev as u64) != handle.dev
+                || (dst.st_ino as u64) != handle.ino
             {
-                let rc = unsafe {
-                    libc::unlinkat(root_fd.as_raw_fd(), folder_c.as_ptr(), libc::AT_REMOVEDIR)
-                };
-                if rc == 0 {
-                    return Ok(());
-                }
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ENOENT) {
-                    Ok(())
-                } else {
-                    Err(ProfileError::Io(e.to_string()))
-                }
+                return Err(ProfileError::PathBoundaryViolation);
             }
-            Some(_) => Err(ProfileError::PathBoundaryViolation),
+            guard.check(
+                dir_fd.as_raw_fd(),
+                dst.st_dev as u64,
+                rst.st_dev as u64,
+                opened.via_openat2,
+            )?;
+            unix_rm::remove_contents(dir_fd.as_raw_fd(), rst.st_dev as u64, &guard, 0)?;
+            drop(dir_fd);
+
+            // Final unlink by name: re-check identity, and `AT_REMOVEDIR` only ever removes an
+            // empty directory (never follows or removes a symlink).
+            match unix_rm::fstatat_nofollow(root_fd.as_raw_fd(), &folder_c)? {
+                None => {}
+                Some(st)
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                        && (st.st_dev as u64) == handle.dev
+                        && (st.st_ino as u64) == handle.ino =>
+                {
+                    let rc = unsafe {
+                        libc::unlinkat(root_fd.as_raw_fd(), folder_c.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    if rc != 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.raw_os_error() != Some(libc::ENOENT) {
+                            return Err(ProfileError::Io(e.to_string()));
+                        }
+                    }
+                }
+                Some(_) => return Err(ProfileError::PathBoundaryViolation),
+            }
         }
+        drop(root_fd);
+        // Verification time: the path must still be the same private root we operated on. If it
+        // was renamed away or replaced meanwhile, the deletion above happened in a directory that
+        // is no longer where the caller (and its registry) expects it, so it cannot be reported
+        // as success; the caller keeps its retry tracking.
+        self.check_root().map(|_| ())
+    }
+
+    /// Destroys `handle` and verifies, in the same pass, that it is gone: success requires both a
+    /// successful [`Self::destroy_ephemeral`] and a fresh identity-checked confirmation that the
+    /// profile folder is absent from the *original* private root ([`Self::confirm_gone`]).
+    pub fn destroy_and_verify(&self, handle: &ProfileHandle) -> bool {
+        self.destroy_ephemeral(handle).is_ok() && self.confirm_gone(handle)
+    }
+
+    /// `true` only if the profile folder is verifiably absent from the original private root:
+    /// the root path is re-resolved *now* and compared by `(dev, ino)` with the pinned identity.
+    /// A renamed/replaced root (original profile possibly alive) or any error is `false`.
+    #[cfg(unix)]
+    pub fn confirm_gone(&self, handle: &ProfileHandle) -> bool {
+        use std::os::fd::AsRawFd;
+        if !self.owns(handle) {
+            return false;
+        }
+        let Some(name) = handle.data_dir.file_name() else {
+            return false;
+        };
+        let Ok(folder_c) = CString::new(name.as_bytes()) else {
+            return false;
+        };
+        match self.check_root() {
+            Ok(RootState::Removed) => true,
+            Ok(RootState::Intact(fd)) => {
+                matches!(
+                    unix_rm::fstatat_nofollow(fd.as_raw_fd(), &folder_c),
+                    Ok(None)
+                )
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn confirm_gone(&self, handle: &ProfileHandle) -> bool {
+        Self::is_verifiably_gone(handle)
     }
 
     #[cfg(not(unix))]
@@ -1140,6 +1330,9 @@ impl ProfileManager {
 
     /// `true` only if the handle's directory is verifiably absent (`NotFound`); any other
     /// metadata error (e.g. permission denied) is NOT treated as absent.
+    ///
+    /// Path-only: it cannot tell a deleted private root from one renamed away, so deletion
+    /// verification must use [`ProfileManager::confirm_gone`] / [`ProfileManager::destroy_and_verify`].
     pub fn is_verifiably_gone(handle: &ProfileHandle) -> bool {
         matches!(
             fs::symlink_metadata(&handle.data_dir),
@@ -1353,23 +1546,133 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
+    /// Opens `c` below a real root both normally (openat2 where available) and through the forced
+    /// plain-`openat` fallback, and runs the guard on each result with its per-call flag.
+    #[cfg(unix)]
     #[test]
-    fn real_directory_fds_share_a_mount_id() {
+    fn real_directory_fds_pass_guard_on_openat2_and_forced_fallback_paths() {
         use std::os::fd::AsRawFd;
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("c")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("c/d")).unwrap();
         let root_c = CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
         let root = unix_rm::open_root_dir(&root_c).unwrap().unwrap();
-        let name = CString::new("c").unwrap();
-        let child = unix_rm::open_dir_at(root.as_raw_fd(), &name)
-            .unwrap()
-            .unwrap();
         let guard = unix_rm::MountGuard::new(root.as_raw_fd()).unwrap();
-        let st = unix_rm::fstat(child.as_raw_fd()).unwrap();
-        guard
-            .check(child.as_raw_fd(), st.st_dev as u64, st.st_dev as u64)
-            .unwrap();
+        let rdev = unix_rm::fstat(root.as_raw_fd()).unwrap().st_dev as u64;
+        let name = CString::new("c").unwrap();
+        let sub = CString::new("d").unwrap();
+
+        for try_openat2 in [true, false] {
+            // root -> profile-like dir, then one descended level.
+            let c = unix_rm::open_dir_at_with(root.as_raw_fd(), &name, try_openat2)
+                .unwrap()
+                .unwrap();
+            if !try_openat2 {
+                assert!(!c.via_openat2, "forced fallback must report a plain open");
+            }
+            let cst = unix_rm::fstat(c.fd.as_raw_fd()).unwrap();
+            guard
+                .check(c.fd.as_raw_fd(), cst.st_dev as u64, rdev, c.via_openat2)
+                .unwrap();
+            let d = unix_rm::open_dir_at_with(c.fd.as_raw_fd(), &sub, try_openat2)
+                .unwrap()
+                .unwrap();
+            let dst = unix_rm::fstat(d.fd.as_raw_fd()).unwrap();
+            guard
+                .check(d.fd.as_raw_fd(), dst.st_dev as u64, rdev, d.via_openat2)
+                .unwrap();
+            // The fallback check is also valid for a descriptor that *was* opened via openat2:
+            // forcing `false` makes the guard verify it instead of trusting the kernel.
+            guard
+                .check(d.fd.as_raw_fd(), dst.st_dev as u64, rdev, false)
+                .unwrap();
+        }
+    }
+
+    /// Fallback verification must refuse a descriptor whose mount differs from the manager root
+    /// (the root -> profile crossing included) or whose mount id cannot be proven; a descriptor
+    /// opened via openat2 is trusted only because *its own* open said so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_guard_refuses_mismatch_and_unprovable_root_but_not_per_call_openat2() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let root_c = CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
+        let fd = unix_rm::open_root_dir(&root_c).unwrap().unwrap();
+        let st = unix_rm::fstat(fd.as_raw_fd()).unwrap();
+        let dev = st.st_dev as u64;
+        // Root mount id forced to something the real fd cannot have.
+        let wrong = unix_rm::MountGuard::with_root_mnt_for_test(Some(u64::MAX));
+        assert!(matches!(
+            wrong.check(fd.as_raw_fd(), dev, dev, false),
+            Err(ProfileError::MountBoundary(_))
+        ));
+        // Unknown root mount id fails closed on the fallback path.
+        let unknown = unix_rm::MountGuard::with_root_mnt_for_test(None);
+        assert!(matches!(
+            unknown.check(fd.as_raw_fd(), dev, dev, false),
+            Err(ProfileError::MountBoundary(_))
+        ));
+        // Only a descriptor flagged as opened by openat2 skips the comparison.
+        assert!(wrong.check(fd.as_raw_fd(), dev, dev, true).is_ok());
+        // Unreadable child mount id (invalid fd) fails closed.
+        assert!(matches!(
+            wrong.check(-1, dev, dev, false),
+            Err(ProfileError::MountBoundary(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_refuses_when_private_root_is_renamed_away_and_keeps_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mgr = ProfileManager::new(&root).unwrap();
+        let h = ephemeral(&mgr, "mv1");
+        let moved = tmp.path().join("moved-root");
+        std::fs::rename(&root, &moved).unwrap();
+        // Path-only absence is misleading: the original profile survives in the moved root.
+        assert!(ProfileManager::is_verifiably_gone(&h));
+        assert!(!mgr.confirm_gone(&h));
+        assert_eq!(
+            mgr.destroy_ephemeral(&h),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(!mgr.destroy_and_verify(&h));
+        assert!(moved.join("ephemeral-mv1/a/b/f").exists());
+        // Replacing the path with a different directory is refused too.
+        std::fs::create_dir(&root).unwrap();
+        assert!(!mgr.confirm_gone(&h));
+        assert_eq!(
+            mgr.destroy_ephemeral(&h),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(moved.join("ephemeral-mv1/a/b/f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_and_verify_succeeds_normally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mgr = ProfileManager::new(&root).unwrap();
+        let h = ephemeral(&mgr, "ok2");
+        assert!(!mgr.confirm_gone(&h));
+        assert!(mgr.destroy_and_verify(&h));
+        assert!(mgr.confirm_gone(&h));
+    }
+
+    /// Original root deleted outright: nothing can survive, so absence is genuine. Detected via
+    /// `st_nlink == 0` on the pinned descriptor (Linux); other unixes fail closed instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destroy_and_verify_treats_deleted_root_as_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mgr = ProfileManager::new(&root).unwrap();
+        let h = ephemeral(&mgr, "ok3");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(mgr.destroy_and_verify(&h));
+        assert!(mgr.confirm_gone(&h));
     }
 
     #[cfg(unix)]

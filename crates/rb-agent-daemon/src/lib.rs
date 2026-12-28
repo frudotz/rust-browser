@@ -430,8 +430,7 @@ impl DaemonState {
                     if let Some(handle) = removed {
                         let mut closed = true;
                         if handle.kind() == ProfileKind::Ephemeral {
-                            destroyed_ephemeral = self.profiles.destroy_ephemeral(&handle).is_ok()
-                                && ProfileManager::is_verifiably_gone(&handle);
+                            destroyed_ephemeral = self.profiles.destroy_and_verify(&handle);
                             if !destroyed_ephemeral {
                                 // Fail closed: keep tracking so cleanup can be retried.
                                 closed = false;

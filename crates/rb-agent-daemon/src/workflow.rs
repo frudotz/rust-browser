@@ -251,7 +251,7 @@ macro_rules! log_err {
 
 fn write_stderr_nopanic(args: std::fmt::Arguments<'_>) {
     #[cfg(all(test, unix))]
-    if tests::PANIC_ON_LOG.swap(false, Ordering::SeqCst) {
+    if tests::should_panic_on_log() {
         panic!("simulated logging panic");
     }
     use std::io::Write;
@@ -290,9 +290,7 @@ pub fn pending_failed_cleanups() -> Vec<PathBuf> {
 
 /// Retry every recorded failed cleanup owned by `profiles`; returns how many remain pending.
 pub fn retry_failed_cleanups(profiles: &ProfileManager) -> usize {
-    retry_failed_cleanups_with(&|h| profiles.owns(h), &|h| {
-        profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h)
-    })
+    retry_failed_cleanups_with(&|h| profiles.owns(h), &|h| profiles.destroy_and_verify(h))
 }
 
 /// Core of the retry pass. The registry lock is held only to drain the entries this pass owns and
@@ -389,7 +387,7 @@ impl Drop for DrainGuard {
 /// gone, else `CleanupFailed`). Returns how many cleanups remain pending.
 pub fn sweep_failed_cleanups(profiles: &ProfileManager, audit: &WorkflowAuditLog) -> usize {
     sweep_with(audit, &|h| profiles.owns(h), &|h| {
-        profiles.destroy_ephemeral(h).is_ok() && ProfileManager::is_verifiably_gone(h)
+        profiles.destroy_and_verify(h)
     })
 }
 
@@ -461,6 +459,9 @@ pub struct WorkflowSession<'a> {
     session_id: String,
     owned: bool,
     destroyed: bool,
+    /// A failed deletion was handed to the failed-cleanup registry: ownership of the retry has
+    /// transferred to it, so this session must never retry (and race a concurrent sweep).
+    registered: bool,
     proxy: Option<LocalEnforcementProxy>,
 }
 
@@ -489,11 +490,17 @@ impl<'a> WorkflowSession<'a> {
         if self.destroyed {
             return true;
         }
+        if self.registered {
+            // Already handed to the registry by a failed explicit close: a sweep may be retrying
+            // it right now, so `Drop` must not delete the same directory concurrently.
+            return false;
+        }
         // Never discard deletion errors: success requires the directory to be verifiably gone.
-        let deleted = self.profiles.destroy_ephemeral(&self.handle).is_ok();
-        self.destroyed = deleted && ProfileManager::is_verifiably_gone(&self.handle);
+        self.destroyed = self.profiles.destroy_and_verify(&self.handle);
         if !self.destroyed {
             // Keep the handle reachable so a later sweep can retry instead of leaking silently.
+            // Mark first: ownership transfers even if bookkeeping below panics.
+            self.registered = true;
             record_failed_cleanup(&self.handle);
         }
         self.destroyed
@@ -535,6 +542,28 @@ impl ProxyStatsSnapshot {
             blocked_adblock: l(&s.blocked_adblock),
             blocked_malformed: l(&s.blocked_malformed),
             rejected_capacity: l(&s.rejected_capacity),
+        }
+    }
+}
+
+/// Maps a `Page.navigate` result to success/failure. A present `errorText` (for example
+/// `net::ERR_NAME_NOT_RESOLVED`) means the navigation did not happen; the text is truncated and
+/// restricted to printable ASCII before it enters an error message.
+fn navigation_result(nav: &serde_json::Value) -> Result<(), WorkflowError> {
+    match nav.get("errorText") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(v) => {
+            let text: String = v
+                .as_str()
+                .unwrap_or("<non-string errorText>")
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(120)
+                .collect();
+            Err(WorkflowError::new(
+                WorkflowReason::ExecutionError,
+                format!("navigation failed: {text}"),
+            ))
         }
     }
 }
@@ -776,6 +805,7 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             session_id,
             owned: true,
             destroyed: false,
+            registered: false,
             proxy: None,
         })
     }
@@ -796,6 +826,7 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             session_id,
             owned: false,
             destroyed: false,
+            registered: false,
             proxy: None,
         })
     }
@@ -1106,7 +1137,13 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
             trace.step(WorkflowStep::LiveBrowse, || {
                 let mut cdp = CdpPipeClient::launch(handle, cfg)?;
                 let sid = cdp.attach_initial_page()?;
-                cdp.safe_navigate(&sid, &url)?;
+                let nav = cdp.safe_navigate(&sid, &url)?;
+                // `Page.navigate` succeeds at the protocol level even when the load itself
+                // failed; the failure is only reported in `errorText`.
+                if let Err(e) = navigation_result(&nav) {
+                    cdp.close();
+                    return Err(e);
+                }
                 let complete = cdp.wait_document_complete(&sid, 150);
                 cdp.pump_events(&sid, 5);
                 let probe = cdp.probe_live_tab_state(&sid, true, false);
@@ -1149,6 +1186,19 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
 mod tests {
     pub(super) static PANIC_ON_LOG: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// Number of log calls to let through before `PANIC_ON_LOG` fires.
+    static LOG_SKIP: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn should_panic_on_log() -> bool {
+        if !PANIC_ON_LOG.load(Ordering::SeqCst) {
+            return false;
+        }
+        if LOG_SKIP.load(Ordering::SeqCst) > 0 {
+            LOG_SKIP.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        PANIC_ON_LOG.swap(false, Ordering::SeqCst)
+    }
 
     use super::*;
 
@@ -1317,6 +1367,111 @@ mod tests {
         assert_eq!(worker.join().unwrap(), 1);
         assert_eq!(pending_total(), 1);
         reset_globals();
+    }
+
+    #[test]
+    fn logging_panic_while_restoring_over_cap_still_releases_in_flight_and_lock() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        let drained = profiles
+            .open_or_create(ProfileKind::Ephemeral, "rs-drained")
+            .unwrap();
+        record_failed_cleanup(&drained);
+        let fillers: Vec<_> = (0..MAX_FAILED_CLEANUPS)
+            .map(|i| {
+                profiles
+                    .open_or_create(ProfileKind::Ephemeral, &format!("rs-{i}"))
+                    .unwrap()
+            })
+            .collect();
+        let only_drained = drained.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry_failed_cleanups_with(&|h| h.data_dir() == only_drained.data_dir(), &|_| {
+                // While the retry is in flight the registry fills up to its cap...
+                for f in &fillers {
+                    record_failed_cleanup(f);
+                }
+                // ...so restoring the failure evicts one entry. Let the "still failing" log
+                // through, then panic inside the eviction log of `DrainGuard::drop`.
+                LOG_SKIP.store(1, Ordering::SeqCst);
+                PANIC_ON_LOG.store(true, Ordering::SeqCst);
+                false
+            })
+        }));
+        PANIC_ON_LOG.store(false, Ordering::SeqCst);
+        LOG_SKIP.store(0, Ordering::SeqCst);
+        assert!(r.is_err(), "the simulated logging panic must propagate");
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+        // Registry lock was released by the unwind and the eviction was already accounted.
+        assert_eq!(pending_failed_cleanups().len(), MAX_FAILED_CLEANUPS);
+        assert_eq!(UNAUDITED_EVICTIONS.load(Ordering::Relaxed), 1);
+        reset_globals();
+    }
+
+    #[test]
+    fn failed_close_transfers_ownership_so_drop_never_retries() {
+        use std::os::unix::fs::PermissionsExt;
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        if unsafe { libc::geteuid() } == 0 {
+            return; // permission-based failure injection does not work as root
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        let profiles = ProfileManager::new(&root).unwrap();
+        let handle = profiles
+            .open_or_create(ProfileKind::Ephemeral, "own-0")
+            .unwrap();
+        let mut session = WorkflowSession {
+            profiles: &profiles,
+            handle: handle.clone(),
+            session_id: "own-0".into(),
+            owned: true,
+            destroyed: false,
+            registered: false,
+            proxy: None,
+        };
+        // Root not writable: the final rmdir of the profile folder fails (EACCES).
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!session.destroy_inner(), "deletion must fail");
+        assert!(session.registered);
+        assert_eq!(pending_failed_cleanups().len(), 1);
+        // The failure is now writable again, as if the sweep's retry could succeed...
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // ...but the session itself (explicit retry or `Drop`) must not touch the directory:
+        // ownership of the retry belongs to the registry.
+        assert!(!session.destroy_inner());
+        drop(session);
+        assert!(
+            handle.data_dir().exists(),
+            "Drop must not retry a registered failure"
+        );
+        assert_eq!(pending_failed_cleanups().len(), 1);
+        // The registry owner (a sweep) completes the deletion.
+        assert_eq!(retry_failed_cleanups(&profiles), 0);
+        assert!(!handle.data_dir().exists());
+        reset_globals();
+    }
+
+    #[test]
+    fn navigate_error_text_is_reported_as_failure() {
+        use serde_json::json;
+        assert!(navigation_result(&json!({"frameId": "f", "loaderId": "l"})).is_ok());
+        assert!(navigation_result(&json!({"frameId": "f", "errorText": null})).is_ok());
+        let e =
+            navigation_result(&json!({"frameId": "f", "errorText": "net::ERR_NAME_NOT_RESOLVED"}))
+                .unwrap_err();
+        assert_eq!(e.reason, WorkflowReason::ExecutionError);
+        assert!(e.message.contains("net::ERR_NAME_NOT_RESOLVED"));
+        // Non-printable / oversized text is sanitised and bounded.
+        let long = format!("net::ERR\n\u{1b}[31m{}", "x".repeat(500));
+        let e = navigation_result(&json!({ "errorText": long })).unwrap_err();
+        assert!(
+            e.message.len() < 200 && !e.message.contains('\n') && !e.message.contains('\u{1b}')
+        );
+        assert!(navigation_result(&json!({"errorText": 5})).is_err());
     }
 
     #[test]

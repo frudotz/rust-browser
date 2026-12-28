@@ -21,10 +21,19 @@ cargo build --locked --release -p orbit-browser --bin orbit-browser --bin orbit-
 # download-cef flattens Release and Resources into one directory and leaves
 # the original archive alongside it. Avoid SDK headers and Cargo build files.
 shopt -s nullglob
-libs=(target/release/build/cef-dll-sys-*/out/*/libcef.so)
-if (( ${#libs[@]} != 1 )); then
-  echo "Expected one stock CEF distribution. Clean stale builds and unset CEF_PATH." >&2
+# Pick distributions that carry both libcef.so and chrome-sandbox; if the build
+# produced several (stale hash dirs), take the most recently written one.
+libs=()
+for so in target/release/build/cef-dll-sys-*/out/*/libcef.so target/release/build/cef-dll-sys-*/out/libcef.so; do
+  [[ -f ${so%/*}/chrome-sandbox ]] && libs+=("$so")
+done
+if (( ${#libs[@]} == 0 )); then
+  echo "No stock CEF distribution (libcef.so + chrome-sandbox) found under target/release/build." >&2
+  find target/release/build -name libcef.so >&2 || true
   exit 1
+fi
+if (( ${#libs[@]} > 1 )); then
+  mapfile -t libs < <(ls -t "${libs[@]}")
 fi
 cef=${libs[0]%/*}
 work=$(mktemp -d)

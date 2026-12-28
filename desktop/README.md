@@ -47,6 +47,8 @@ The browser core elsewhere in this repository is MIT OR Apache-2.0.
 name `Orbit Browser` (`%LOCALAPPDATA%\Orbit Browser\profile`,
 `~/Library/Application Support/Orbit Browser`) so existing profiles keep working.
 
+**User guide.** Layouts, themes, settings, tab sleeping, shortcuts: [../docs/user-guide.md](../docs/user-guide.md).
+
 **Reporting bugs.** Open a GitHub issue with the version, OS, steps to
 reproduce, and the newest files from the logs folder above.
 

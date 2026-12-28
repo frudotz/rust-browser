@@ -24,9 +24,9 @@ shopt -s nullglob
 # Pick distributions that carry both libcef.so and chrome-sandbox; if the build
 # produced several (stale hash dirs), take the most recently written one.
 libs=()
-for so in target/release/build/cef-dll-sys-*/out/*/libcef.so target/release/build/cef-dll-sys-*/out/libcef.so; do
+while IFS= read -r so; do
   [[ -f ${so%/*}/chrome-sandbox ]] && libs+=("$so")
-done
+done < <(find target/release/build -path '*cef-dll-sys*/out/*' -name libcef.so -type f)
 if (( ${#libs[@]} == 0 )); then
   echo "No stock CEF distribution (libcef.so + chrome-sandbox) found under target/release/build." >&2
   find target/release/build -name libcef.so >&2 || true

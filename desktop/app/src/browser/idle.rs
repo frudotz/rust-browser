@@ -9,8 +9,11 @@
 //!
 //! Sleeping loses what a page holds in memory, so a page is asked first. Sound
 //! it plays and text typed into its forms keep it awake, as far as its own
-//! document can tell: `<audio>` and `<video>`, not Web Audio, and not iframes
-//! from other sites. No answer by the next look counts as nothing to lose.
+//! document can tell: `<audio>` and `<video>`, and not iframes from other
+//! sites. Open `WebSocket` / `WebTransport` connections and running Web Audio
+//! contexts are tracked across frames with a per-tab authenticated shim and
+//! keep the tab awake directly. No answer by the next look counts as nothing
+//! to lose.
 //!
 //! What may sleep, and how soon, is the memory saver's call (see
 //! `sleep_policy`, which asks the resource governor): it also keeps awake tabs
@@ -69,6 +72,10 @@ struct TabUse {
     crashed: bool,
     /// Sound is playing from the page.
     playing_audio: bool,
+    /// An `AudioContext` in the `running` state.
+    web_audio: bool,
+    /// An open `WebSocket` or `WebTransport` session.
+    live_connection: bool,
     /// A download from the page's site is running.
     downloading: bool,
     last_used: u64,
@@ -87,6 +94,8 @@ impl TabUse {
             in_use: self.in_use,
             pinned: self.pinned,
             playing_audio: self.playing_audio,
+            web_audio: self.web_audio,
+            live_connection: self.live_connection,
             capture: self.in_call,
             downloading: self.downloading,
             // Typed text comes from the page's answer, asked before sleeping.
@@ -105,7 +114,9 @@ impl TabUse {
 /// going to sleep, and each look asks again, as it may be done by now.
 fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
     tabs.iter()
-        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call)
+        .filter(|tab| {
+            !tab.pinned && !tab.in_use && !tab.in_call && !tab.live_connection && !tab.web_audio
+        })
         .filter(|tab| tab.unused_for(limit, now))
         .map(|tab| tab.id)
         .collect()
@@ -162,33 +173,42 @@ impl BrowserWindow {
             .filter_map(origin_of)
             .collect();
         self.all_tabs()
-            .map(|tab| TabUse {
-                id: tab.id,
-                pinned: tab.pinned,
-                // A floating video is being watched, wherever its page is.
-                // So is a tab an agent works in out of sight.
-                in_use: self.shows_tab(tab.id)
-                    || self.agent_works_in(tab.id)
-                    || self.dragging_tab == Some(tab.id)
-                    || self.keeps_floating(tab.id, cx),
-                loaded: tab.webview.is_some(),
-                in_call: tab
+            .map(|tab| {
+                let activity = tab
                     .webview
                     .as_ref()
-                    .is_some_and(|webview| webview.read(cx).media_access().any()),
-                notifies: tab.webview.as_ref().is_some_and(|webview| {
-                    origin_of(&webview.read(cx).url()).is_some_and(|origin| {
-                        let answer = self.notifications_answer(&origin);
-                        Permission::of(Some(&origin), answer) == Permission::Granted
-                    })
-                }),
-                crashed: tab.crashed.is_some(),
-                playing_audio: self.page_ui.audio.is_playing(tab.id),
-                downloading: tab.webview.as_ref().is_some_and(|webview| {
-                    origin_of(&webview.read(cx).url())
-                        .is_some_and(|origin| downloading.contains(&origin))
-                }),
-                last_used: tab.last_used,
+                    .map(|webview| webview.read(cx).page_activity())
+                    .unwrap_or_default();
+                TabUse {
+                    id: tab.id,
+                    pinned: tab.pinned,
+                    // A floating video is being watched, wherever its page is.
+                    // So is a tab an agent works in out of sight.
+                    in_use: self.shows_tab(tab.id)
+                        || self.agent_works_in(tab.id)
+                        || self.dragging_tab == Some(tab.id)
+                        || self.keeps_floating(tab.id, cx),
+                    loaded: tab.webview.is_some(),
+                    in_call: tab
+                        .webview
+                        .as_ref()
+                        .is_some_and(|webview| webview.read(cx).media_access().any()),
+                    notifies: tab.webview.as_ref().is_some_and(|webview| {
+                        origin_of(&webview.read(cx).url()).is_some_and(|origin| {
+                            let answer = self.notifications_answer(&origin);
+                            Permission::of(Some(&origin), answer) == Permission::Granted
+                        })
+                    }),
+                    crashed: tab.crashed.is_some(),
+                    playing_audio: self.page_ui.audio.is_playing(tab.id),
+                    web_audio: activity.web_audio,
+                    live_connection: activity.live_connection,
+                    downloading: tab.webview.as_ref().is_some_and(|webview| {
+                        origin_of(&webview.read(cx).url())
+                            .is_some_and(|origin| downloading.contains(&origin))
+                    }),
+                    last_used: tab.last_used,
+                }
             })
             .collect()
     }
@@ -329,8 +349,14 @@ impl BrowserWindow {
     /// Unloads a background tab, leaving it as it looked. Showing it again
     /// loads it where it was.
     fn sleep_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        // Asked before the agent began on it, the answer is out of date.
-        if self.shows_tab(id) || self.agent_works_in(id) {
+        // Asked before the agent began on it or a live connection / Web Audio
+        // pipeline started: the answer is out of date.
+        if self.shows_tab(id)
+            || self.agent_works_in(id)
+            || self
+                .page_of(id)
+                .is_some_and(|webview| webview.read(cx).page_activity().any())
+        {
             return;
         }
         // Its page goes, and any video floating from it with it.
@@ -377,6 +403,8 @@ mod tests {
             notifies: false,
             crashed: false,
             playing_audio: false,
+            web_audio: false,
+            live_connection: false,
             downloading: false,
             last_used: NOW - hours * 3600,
         }
@@ -570,6 +598,27 @@ mod tests {
         let tabs: Vec<TabUse> = (0..8).map(|id| tab(id, id)).collect();
         assert!(over_the_cap(&tabs, moderate).is_empty());
         assert_eq!(over_the_cap(&tabs, critical), [5, 6, 7]);
+    }
+
+    #[test]
+    fn live_connections_and_running_web_audio_protect_tabs_from_sleep_cap_and_archive() {
+        let aggressive_critical = Policy {
+            level: crate::settings::MemorySaver::Aggressive,
+            pressure: rb_tab_governor::MemoryPressure::Critical,
+        };
+        let mut tabs: Vec<TabUse> = (0..13).map(|id| tab(id, 24)).collect();
+        tabs[10].live_connection = true;
+        tabs[11].web_audio = true;
+
+        assert_eq!(
+            to_sleep(&tabs[10..13], HOUR, NOW, aggressive_critical),
+            [12]
+        );
+        assert_eq!(to_sleep(&tabs[10..13], HOUR, NOW, LEGACY), [12]);
+        assert_eq!(over_the_cap(&tabs, LEGACY), [12]);
+        assert!(!over_the_cap(&tabs, aggressive_critical).contains(&10));
+        assert!(!over_the_cap(&tabs, aggressive_critical).contains(&11));
+        assert_eq!(to_archive(&tabs[10..13], 12 * HOUR, NOW), [12]);
     }
 
     #[test]

@@ -206,6 +206,8 @@ pub(crate) struct Shared {
     webkit_float_asked: Cell<Option<std::time::Instant>>,
     /// Windowed mode: a click moved the keyboard into the page.
     page_got_focus: Cell<bool>,
+    /// Per-tab authenticated WebSocket/WebTransport and Web Audio activity.
+    activity: RefCell<crate::page_activity::ActivityTracker>,
     /// This page's own number, never given to another: see [`Self::page_id`].
     page_id: u64,
 }
@@ -271,6 +273,7 @@ impl Shared {
             message_source: RefCell::new(None),
             pending_shortcuts: RefCell::new(Vec::new()),
             page_got_focus: Cell::new(false),
+            activity: RefCell::new(crate::page_activity::ActivityTracker::new()),
         })
     }
 
@@ -1111,6 +1114,32 @@ impl Shared {
         self.dirty.set(true);
         super::pump::schedule(0.);
     }
+
+    pub(crate) fn page_activity(&self) -> crate::PageActivity {
+        self.activity.borrow().state()
+    }
+
+    pub(crate) fn activity_shim(&self) -> String {
+        self.activity.borrow().shim()
+    }
+
+    pub(crate) fn reset_page_activity(&self) {
+        if self.activity.borrow_mut().reset() {
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn handle_activity_marker(&self, line: &str) -> bool {
+        match self.activity.borrow_mut().handle_console_line(line) {
+            crate::page_activity::MarkerOutcome::Consumed { changed } => {
+                if changed {
+                    self.mark_dirty();
+                }
+                true
+            }
+            crate::page_activity::MarkerOutcome::NotMarker => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1320,5 +1349,44 @@ mod tests {
     fn cpu_frame(width: u32, height: u32) -> Arc<RenderImage> {
         let buffer = image::ImageBuffer::from_pixel(width, height, image::Rgba([0u8, 0, 0, 255]));
         Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+    }
+
+    #[test]
+    fn shared_tracks_and_resets_authenticated_page_activity() {
+        let shared = Shared::new("https://app.example".into());
+        assert_eq!(shared.page_activity(), crate::PageActivity::default());
+        assert!(!shared.handle_activity_marker("ordinary console output"));
+
+        // Unauthenticated marker is swallowed without mutating state or marking dirty.
+        let spoof = format!(
+            "{}ffffffffffffffffffffffffffffffff:f1:1:1",
+            crate::page_activity::MARKER_PREFIX
+        );
+        assert!(shared.handle_activity_marker(&spoof));
+        assert!(!shared.page_activity().any());
+        assert!(!shared.take_dirty());
+
+        // Extract the tab's real nonce from its generated shim and send a valid marker.
+        let shim = shared.activity_shim();
+        let nonce = shim
+            .split(crate::page_activity::MARKER_PREFIX)
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .expect("nonce embedded in shim");
+        let valid = format!("{}f1:1:1", format!("{}{nonce}:", crate::page_activity::MARKER_PREFIX));
+        assert!(shared.handle_activity_marker(&valid));
+        assert_eq!(
+            shared.page_activity(),
+            crate::PageActivity {
+                live_connection: true,
+                web_audio: true,
+            }
+        );
+        assert!(shared.take_dirty());
+
+        // Main-frame navigation or renderer crash resets activity and marks dirty.
+        shared.reset_page_activity();
+        assert_eq!(shared.page_activity(), crate::PageActivity::default());
+        assert!(shared.take_dirty());
     }
 }

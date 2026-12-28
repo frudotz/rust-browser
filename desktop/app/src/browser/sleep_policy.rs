@@ -20,6 +20,10 @@ pub(super) struct Signals {
     pub pinned: bool,
     /// Sound is playing from the page.
     pub playing_audio: bool,
+    /// An `AudioContext` in the `running` state (Web Audio).
+    pub web_audio: bool,
+    /// An open `WebSocket` or `WebTransport` session.
+    pub live_connection: bool,
     /// Camera, microphone or screen capture (which also covers WebRTC calls).
     pub capture: bool,
     /// A download from the tab's site is running.
@@ -55,10 +59,10 @@ impl Policy {
         let governed = self.level != MemorySaver::Off;
         Protections {
             capture: tab.capture,
-            web_rtc: tab.capture,
+            web_rtc: tab.capture || tab.live_connection,
             user_exempt: tab.notifies,
             unknown_signal: tab.crashed,
-            media_playing: governed && tab.playing_audio,
+            media_playing: (governed && tab.playing_audio) || tab.web_audio,
             pending_download: governed && tab.downloading,
             unsaved_input: governed && tab.unsaved_input,
             pinned: governed && tab.pinned,
@@ -201,6 +205,34 @@ mod tests {
                 Keep,
             ),
             (
+                "web audio",
+                policy(Moderate, Normal),
+                with(|s| s.web_audio = true),
+                999,
+                Keep,
+            ),
+            (
+                "web audio under critical pressure",
+                policy(Aggressive, Critical),
+                with(|s| s.web_audio = true),
+                999,
+                Keep,
+            ),
+            (
+                "live websocket/webtransport",
+                policy(Moderate, Normal),
+                with(|s| s.live_connection = true),
+                999,
+                Keep,
+            ),
+            (
+                "live connection under critical pressure",
+                policy(Aggressive, Critical),
+                with(|s| s.live_connection = true),
+                999,
+                Keep,
+            ),
+            (
                 "capture/webrtc",
                 policy(Aggressive, Critical),
                 with(|s| s.capture = true),
@@ -295,6 +327,20 @@ mod tests {
                 "off: call still protected",
                 policy(Off, Normal),
                 with(|s| s.capture = true),
+                999,
+                Keep,
+            ),
+            (
+                "off: web audio still protected",
+                policy(Off, Normal),
+                with(|s| s.web_audio = true),
+                999,
+                Keep,
+            ),
+            (
+                "off: live connection still protected",
+                policy(Off, Normal),
+                with(|s| s.live_connection = true),
                 999,
                 Keep,
             ),

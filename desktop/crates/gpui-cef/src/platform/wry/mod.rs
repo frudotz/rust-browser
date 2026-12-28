@@ -214,6 +214,11 @@ impl Webview {
         crate::MediaAccess::default()
     }
 
+    /// Not supported on this backend: always nothing.
+    pub fn page_activity(&self) -> crate::PageActivity {
+        crate::PageActivity::default()
+    }
+
     /// Not supported on this backend.
     pub fn set_audio_muted(&self, _muted: bool) {}
 

@@ -10,6 +10,8 @@ gpui.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde_json = "1"
+# 128-bit per-tab nonces authenticating injected console channels.
+getrandom = "0.3"
 # Permissive (not GPL) crate reused for its adblock-rust matcher. It also pulls
 # rb-core, httparse and friends; only `rb_net_proxy::filter` is used. The
 # dependency points one way only: desktop (GPL) -> core, never the reverse.
@@ -41,8 +43,6 @@ url = "2"
 cef.workspace = true
 # Kept temporarily so Cargo.lock stays unchanged for --locked until WP-1 drops wry.
 wry = "0.56"
-# 128-bit per-tab nonce authenticating the pointer-lock console channel.
-getrandom = "0.3"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",

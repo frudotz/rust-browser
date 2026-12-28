@@ -524,6 +524,9 @@ wrap_display_handler! {
             let Some(message) = message.map(|message| message.to_string()) else {
                 return 0;
             };
+            if self.state.shared.handle_activity_marker(&message) {
+                return 1;
+            }
             let source = source.map(|source| source.to_string()).unwrap_or_default();
             let required = self.state.shared.message_source();
             let page = self.state.shared.url();
@@ -623,14 +626,25 @@ wrap_load_handler! {
             frame: Option<&mut cef::Frame>,
             _transition_type: TransitionType,
         ) {
-            let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else {
+            let Some(frame) = frame else {
                 return;
             };
+            let url = cef::CefStringUtf16::from(&frame.url()).to_string();
+            let is_main = frame.is_main() != 0;
+            if is_main {
+                self.state.shared.reset_page_activity();
+            }
+            if crate::page_activity::should_inject(&url) {
+                let code = cef::CefString::from(self.state.shared.activity_shim().as_str());
+                frame.execute_java_script(Some(&code), None, 0);
+            }
+            if !is_main {
+                return;
+            }
             self.state.page.cancel_sign_ins();
             // A new page's first document is in. A web page says when it has
             // painted, and is waited for that long at most; any other has no
             // script of ours to say so, and is shown as good as at once.
-            let url = cef::CefStringUtf16::from(&frame.url()).to_string();
             let web = url.starts_with("http://") || url.starts_with("https://");
             self.state.shared.lift_veil(if web {
                 super::VEIL_FOR_PAINT

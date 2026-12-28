@@ -627,6 +627,10 @@ impl Webview {
         crate::MediaAccess::default()
     }
 
+    pub fn page_activity(&self) -> crate::PageActivity {
+        self.shared.page_activity()
+    }
+
     pub fn float_video(&self) -> bool {
         false
     }

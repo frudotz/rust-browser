@@ -82,6 +82,21 @@ jobs:
           print("OK: MASTER_BRIEF hash, tracked links, vault/cache exclusion, and secret scan passed")
           EOF
 
+  cargo-deny:
+    name: cargo-deny (licenses, bans, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Checks the root workspace (crates/) against deny.toml. desktop/ is
+      # GPL-3.0 and a separate workspace, so it is not covered here.
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check licenses bans sources
+          arguments: --all-features
+
   test-matrix:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

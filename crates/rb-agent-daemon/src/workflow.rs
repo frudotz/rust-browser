@@ -241,17 +241,34 @@ static FAILED_CLEANUPS: Mutex<Vec<ProfileHandle>> = Mutex::new(Vec::new());
 /// (flushed by the next [`sweep_failed_cleanups`], which runs on every create/close and tick).
 static UNAUDITED_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
+/// Non-panicking stderr logging: `eprintln!` panics when stderr is closed or broken, which must
+/// never abort cleanup bookkeeping (registry restore, in-flight accounting).
+macro_rules! log_err {
+    ($($arg:tt)*) => {
+        write_stderr_nopanic(format_args!($($arg)*))
+    };
+}
+
+fn write_stderr_nopanic(args: std::fmt::Arguments<'_>) {
+    #[cfg(all(test, unix))]
+    if tests::PANIC_ON_LOG.swap(false, Ordering::SeqCst) {
+        panic!("simulated logging panic");
+    }
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{args}");
+}
+
 fn record_failed_cleanup(handle: &ProfileHandle) {
     let mut reg = FAILED_CLEANUPS.lock();
     if reg.iter().any(|h| h.data_dir() == handle.data_dir()) {
         return;
     }
-    eprintln!(
+    log_err!(
         "ERROR rb-agent-daemon: ephemeral profile cleanup failed ({:?}); retained for retry",
         WorkflowReason::CleanupFailed
     );
     while reg.len() >= MAX_FAILED_CLEANUPS {
-        eprintln!(
+        log_err!(
             "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
              dropping oldest entry ({:?})",
             WorkflowReason::CleanupDropped
@@ -307,7 +324,7 @@ fn retry_failed_cleanups_with(
             // Verified gone: only now is the entry released.
             guard.items[i] = None;
         } else {
-            eprintln!("ERROR rb-agent-daemon: retry of failed ephemeral cleanup still failing");
+            log_err!("ERROR rb-agent-daemon: retry of failed ephemeral cleanup still failing");
         }
     }
     drop(guard);
@@ -330,9 +347,22 @@ struct DrainGuard {
     in_flight: usize,
 }
 
+/// Releases the in-flight count on drop, so it runs even if anything after it panics.
+struct InFlightRelease(usize);
+
+impl Drop for InFlightRelease {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
 impl Drop for DrainGuard {
     fn drop(&mut self) {
+        // Declared after `reg`, so it is released first and still under the registry lock: a
+        // concurrent `pending_total` can never observe the restored items and the in-flight count
+        // together, nor a leaked count if logging below panics.
         let mut reg = FAILED_CLEANUPS.lock();
+        let _release = InFlightRelease(self.in_flight);
         // Entries registered meanwhile are newer: keep them, put the older failures first.
         for h in std::mem::take(&mut self.items).into_iter().flatten().rev() {
             if reg.iter().any(|x| x.data_dir() == h.data_dir()) {
@@ -341,15 +371,14 @@ impl Drop for DrainGuard {
             reg.insert(0, h);
         }
         while reg.len() > MAX_FAILED_CLEANUPS {
-            eprintln!(
+            reg.remove(0);
+            UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            log_err!(
                 "ERROR rb-agent-daemon: failed-cleanup registry full ({MAX_FAILED_CLEANUPS}); \
                  dropping oldest entry ({:?})",
                 WorkflowReason::CleanupDropped
             );
-            reg.remove(0);
-            UNAUDITED_EVICTIONS.fetch_add(1, Ordering::Relaxed);
         }
-        IN_FLIGHT.fetch_sub(self.in_flight, Ordering::SeqCst);
     }
 }
 
@@ -397,9 +426,7 @@ fn sweep_with(
         );
     }
     if carry > 0 {
-        eprintln!(
-            "ERROR rb-agent-daemon: {carry} cleanup-drop audit events deferred to next sweep"
-        );
+        log_err!("ERROR rb-agent-daemon: {carry} cleanup-drop audit events deferred to next sweep");
         // One summary entry; the deferred remainder is audited by following sweeps.
         audit.record(
             run,
@@ -1120,6 +1147,9 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    pub(super) static PANIC_ON_LOG: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     use super::*;
 
     /// The cleanup registry/counter are process-global: serialise the tests that touch them.
@@ -1229,6 +1259,32 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(pending_failed_cleanups().len(), 2);
         assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+        reset_globals();
+    }
+
+    #[test]
+    fn logging_panic_during_drain_still_releases_in_flight() {
+        let _s = TEST_SERIAL.lock();
+        reset_globals();
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileManager::new(tmp.path().join("p")).unwrap();
+        for i in 0..2 {
+            let h = profiles
+                .open_or_create(ProfileKind::Ephemeral, &format!("lp-{i}"))
+                .unwrap();
+            record_failed_cleanup(&h);
+        }
+        // The first log call after this point panics once (as `eprintln!` would on a broken
+        // stderr): the failing-retry message inside the drain loop.
+        PANIC_ON_LOG.store(true, Ordering::SeqCst);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry_failed_cleanups_with(&|_| true, &|_| false)
+        }));
+        PANIC_ON_LOG.store(false, Ordering::SeqCst);
+        assert!(r.is_err(), "the simulated logging panic must propagate");
+        // The unwind guard restored both handles and released the in-flight count.
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+        assert_eq!(pending_failed_cleanups().len(), 2);
         reset_globals();
     }
 

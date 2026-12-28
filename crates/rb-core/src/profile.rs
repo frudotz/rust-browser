@@ -161,24 +161,59 @@ mod unix_rm {
         dev_crosses: fn(u64, u64) -> bool,
         #[cfg(not(target_os = "linux"))]
         root_fsid: (i32, i32),
+        /// Mount id of the root descriptor (Linux fallback when openat2 is unavailable).
+        #[cfg(target_os = "linux")]
+        root_mnt: Option<u64>,
     }
 
     fn default_dev_crosses(child: u64, root: u64) -> bool {
         child != root
     }
 
-    /// Fresh mountinfo mount-point set; fails closed when unreadable.
-    #[cfg(target_os = "linux")]
-    fn read_mounts() -> Result<std::collections::HashSet<Vec<u8>>, ProfileError> {
-        let data = std::fs::read("/proc/self/mountinfo")
-            .map_err(|e| ProfileError::MountBoundary(format!("cannot read mountinfo: {e}")))?;
-        let mut mounts = std::collections::HashSet::new();
-        for line in data.split(|b| *b == b'\n') {
-            if let Some(f) = line.split(|b| *b == b' ').nth(4) {
-                mounts.insert(unescape_mountinfo(f));
+    /// Extracts the `mnt_id:` value from the contents of `/proc/<pid>/fdinfo/<fd>`.
+    ///
+    /// The mount id of an *open file description* is fixed for the lifetime of the descriptor, so
+    /// comparing ids of two already-open directory descriptors identifies a mount crossing (bind
+    /// mounts included) without re-resolving any path.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn parse_fdinfo_mnt_id(fdinfo: &[u8]) -> Option<u64> {
+        for line in fdinfo.split(|b| *b == b'\n') {
+            if let Some(rest) = line.strip_prefix(b"mnt_id:") {
+                let text = std::str::from_utf8(rest).ok()?.trim();
+                return text.parse::<u64>().ok();
             }
         }
-        Ok(mounts)
+        None
+    }
+
+    /// Mount id of the already-open descriptor `fd`; fails closed when it cannot be determined.
+    #[cfg(target_os = "linux")]
+    fn mnt_id_of(fd: libc::c_int) -> Result<u64, ProfileError> {
+        let data = std::fs::read(format!("/proc/self/fdinfo/{fd}"))
+            .map_err(|e| ProfileError::MountBoundary(format!("cannot read fd mount id: {e}")))?;
+        parse_fdinfo_mnt_id(&data)
+            .ok_or_else(|| ProfileError::MountBoundary("fd mount id unavailable".into()))
+    }
+
+    /// Pure decision for the no-openat2 fallback: the child must provably share the root's mount.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn same_mount_or_refuse(
+        root_mnt: Option<u64>,
+        child_mnt: Result<u64, ProfileError>,
+    ) -> Result<(), ProfileError> {
+        let child_mnt = child_mnt?;
+        match root_mnt {
+            Some(root) if root == child_mnt => Ok(()),
+            Some(_) => {
+                tracing_log("mount point");
+                Err(ProfileError::MountBoundary(
+                    "directory is on another mount (mount id differs from root)".into(),
+                ))
+            }
+            None => Err(ProfileError::MountBoundary(
+                "root mount id unavailable".into(),
+            )),
+        }
     }
 
     /// 0 = unknown, 1 = openat2 works (kernel-atomic RESOLVE_NO_XDEV), 2 = unavailable.
@@ -247,30 +282,6 @@ mod unix_rm {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(field.len());
-        let mut i = 0;
-        while i < field.len() {
-            if field[i] == b'\\'
-                && i + 3 < field.len()
-                && field[i + 1..i + 4]
-                    .iter()
-                    .all(|c| (b'0'..=b'7').contains(c))
-            {
-                let v = (field[i + 1] - b'0') as u32 * 64
-                    + (field[i + 2] - b'0') as u32 * 8
-                    + (field[i + 3] - b'0') as u32;
-                out.push(v as u8);
-                i += 4;
-            } else {
-                out.push(field[i]);
-                i += 1;
-            }
-        }
-        out
-    }
-
     impl MountGuard {
         pub(super) fn new(root_fd: libc::c_int) -> Result<Self, ProfileError> {
             Self::with_dev_check(root_fd, default_dev_crosses)
@@ -282,8 +293,11 @@ mod unix_rm {
         ) -> Result<Self, ProfileError> {
             #[cfg(target_os = "linux")]
             {
-                let _ = root_fd;
-                Ok(Self { dev_crosses })
+                // Read from the already-open descriptor; `None` makes the fallback fail closed.
+                Ok(Self {
+                    dev_crosses,
+                    root_mnt: mnt_id_of(root_fd).ok(),
+                })
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -315,19 +329,9 @@ mod unix_rm {
                 if OPENAT2_STATE.load(std::sync::atomic::Ordering::Relaxed) == 1 {
                     return Ok(());
                 }
-                // Fallback: fresh mountinfo for every directory (fails closed if unreadable).
-                let mounts = read_mounts()?;
-                let link = std::fs::read_link(format!("/proc/self/fd/{child}")).map_err(|e| {
-                    ProfileError::MountBoundary(format!("cannot resolve directory path: {e}"))
-                })?;
-                use std::os::unix::ffi::OsStrExt;
-                if mounts.contains(link.as_os_str().as_bytes()) {
-                    tracing_log("mount point");
-                    return Err(ProfileError::MountBoundary(format!(
-                        "{} is a mount point",
-                        link.display()
-                    )));
-                }
+                // Fallback: compare the mount id of the already-open child descriptor with the
+                // root's. No path is re-resolved, so a concurrent rename/mount cannot race it.
+                same_mount_or_refuse(self.root_mnt, mnt_id_of(child))?;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -343,7 +347,12 @@ mod unix_rm {
     }
 
     fn tracing_log(what: &str) {
-        eprintln!("rb-core: refusing recursive delete across {what}");
+        // Non-panicking: `eprintln!` panics on a broken stderr, which must not abort a delete.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "rb-core: refusing recursive delete across {what}"
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -373,6 +382,19 @@ mod unix_rm {
             Some(fd) => return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
             None => {}
         }
+        openat_plain(parent, name)
+    }
+
+    /// Opens the (absolute) private root: ordinary resolution of the path itself, but the final
+    /// component must be a real directory (`O_NOFOLLOW|O_DIRECTORY`). `Ok(None)` when absent.
+    /// The caller verifies `(dev, ino, uid)` of the result; children are then opened *relative to
+    /// this descriptor* with [`open_dir_at`] (`RESOLVE_NO_XDEV` applies only there, never to the
+    /// absolute path, whose ancestors may legitimately sit on other mounts).
+    pub(super) fn open_root_dir(path: &CStr) -> Result<Option<OwnedFd>, ProfileError> {
+        openat_plain(libc::AT_FDCWD, path)
+    }
+
+    fn openat_plain(parent: libc::c_int, name: &CStr) -> Result<Option<OwnedFd>, ProfileError> {
         let fd = unsafe {
             libc::openat(
                 parent,
@@ -1036,7 +1058,7 @@ impl ProfileManager {
             CString::new(folder.as_bytes()).map_err(|_| ProfileError::PathBoundaryViolation)?;
         let euid = unsafe { libc::geteuid() };
 
-        let Some(root_fd) = unix_rm::open_dir_at(libc::AT_FDCWD, &root_c)? else {
+        let Some(root_fd) = unix_rm::open_root_dir(&root_c)? else {
             // Private root verifiably absent => nothing left to destroy.
             return Ok(());
         };
@@ -1300,5 +1322,75 @@ mod tests {
         // With the real check the same profile is removable.
         mgr.destroy_ephemeral(&h).unwrap();
         assert!(!h.data_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fdinfo_mount_id_parsing_is_strict() {
+        let ok = b"pos:\t0\nflags:\t02000000\nmnt_id:\t47\nino:\t5\n";
+        assert_eq!(unix_rm::parse_fdinfo_mnt_id(ok), Some(47));
+        assert_eq!(unix_rm::parse_fdinfo_mnt_id(b"pos:\t0\n"), None);
+        assert_eq!(unix_rm::parse_fdinfo_mnt_id(b"mnt_id:\tabc\n"), None);
+        assert_eq!(unix_rm::parse_fdinfo_mnt_id(b""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_fallback_fails_closed_without_provable_same_mount() {
+        use unix_rm::same_mount_or_refuse as check;
+        assert!(check(Some(7), Ok(7)).is_ok());
+        assert!(matches!(
+            check(Some(7), Ok(8)),
+            Err(ProfileError::MountBoundary(_))
+        ));
+        assert!(matches!(
+            check(None, Ok(7)),
+            Err(ProfileError::MountBoundary(_))
+        ));
+        assert!(matches!(
+            check(Some(7), Err(ProfileError::MountBoundary("x".into()))),
+            Err(ProfileError::MountBoundary(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_directory_fds_share_a_mount_id() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("c")).unwrap();
+        let root_c = CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
+        let root = unix_rm::open_root_dir(&root_c).unwrap().unwrap();
+        let name = CString::new("c").unwrap();
+        let child = unix_rm::open_dir_at(root.as_raw_fd(), &name)
+            .unwrap()
+            .unwrap();
+        let guard = unix_rm::MountGuard::new(root.as_raw_fd()).unwrap();
+        let st = unix_rm::fstat(child.as_raw_fd()).unwrap();
+        guard
+            .check(child.as_raw_fd(), st.st_dev as u64, st.st_dev as u64)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_open_allows_symlinked_ancestors_but_refuses_symlinked_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("root")).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink(real.join("root"), tmp.path().join("rootlink")).unwrap();
+        let open = |p: std::path::PathBuf| {
+            unix_rm::open_root_dir(&CString::new(p.as_os_str().as_bytes()).unwrap())
+        };
+        // Ancestor symlink: root itself is a real directory, opened normally.
+        assert!(open(tmp.path().join("alias/root")).unwrap().is_some());
+        // Final-component symlink is refused (O_NOFOLLOW).
+        assert!(matches!(
+            open(tmp.path().join("rootlink")),
+            Err(ProfileError::PathBoundaryViolation)
+        ));
+        // Absent root is verifiably nothing to destroy.
+        assert!(open(tmp.path().join("missing")).unwrap().is_none());
     }
 }

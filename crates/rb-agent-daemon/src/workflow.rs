@@ -548,10 +548,12 @@ impl ProxyStatsSnapshot {
 
 /// Maps a `Page.navigate` result to success/failure. A present `errorText` (for example
 /// `net::ERR_NAME_NOT_RESOLVED`) means the navigation did not happen; the text is truncated and
-/// restricted to printable ASCII before it enters an error message.
+/// restricted to printable ASCII before it enters an error message. A missing/`null` result (or
+/// one without a non-empty string `frameId`) is NOT success: an absent `errorText` only implies
+/// success when Chromium actually acknowledged a navigation by returning the navigated frame.
 fn navigation_result(nav: &serde_json::Value) -> Result<(), WorkflowError> {
     match nav.get("errorText") {
-        None | Some(serde_json::Value::Null) => Ok(()),
+        None | Some(serde_json::Value::Null) => {}
         Some(v) => {
             let text: String = v
                 .as_str()
@@ -560,11 +562,31 @@ fn navigation_result(nav: &serde_json::Value) -> Result<(), WorkflowError> {
                 .filter(|c| c.is_ascii_graphic() || *c == ' ')
                 .take(120)
                 .collect();
-            Err(WorkflowError::new(
+            return Err(WorkflowError::new(
                 WorkflowReason::ExecutionError,
                 format!("navigation failed: {text}"),
-            ))
+            ));
         }
+    }
+    match nav.get("frameId").and_then(serde_json::Value::as_str) {
+        Some(id) if !id.is_empty() => Ok(()),
+        _ => Err(WorkflowError::new(
+            WorkflowReason::ExecutionError,
+            "navigation failed: Page.navigate result carried no frameId",
+        )),
+    }
+}
+
+/// A CDP client poisoned by a timeout/I/O failure has had its child killed; the readiness and
+/// event-pump helpers swallow per-call errors, so the failure must be surfaced explicitly.
+fn ensure_cdp_alive(dead: bool) -> Result<(), WorkflowError> {
+    if dead {
+        Err(WorkflowError::new(
+            WorkflowReason::ExecutionError,
+            "CDP connection died after navigation (timeout or I/O failure; Chromium killed)",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -1147,6 +1169,12 @@ impl<'a> AgentWorkflowOrchestrator<'a> {
                 let complete = cdp.wait_document_complete(&sid, 150);
                 cdp.pump_events(&sid, 5);
                 let probe = cdp.probe_live_tab_state(&sid, true, false);
+                // Those helpers swallow per-call errors; a post-navigation timeout has already
+                // killed Chromium and must not be recorded as a successful live browse.
+                if let Err(e) = ensure_cdp_alive(cdp.is_dead()) {
+                    cdp.close();
+                    return Err(e);
+                }
                 let blocked = cdp.cdp_blocked_requests();
                 let oopifs = cdp.attached_oopif_count();
                 let stats = ProxyStatsSnapshot::from_stats(cdp.proxy_stats());
@@ -1472,6 +1500,33 @@ mod tests {
             e.message.len() < 200 && !e.message.contains('\n') && !e.message.contains('\u{1b}')
         );
         assert!(navigation_result(&json!({"errorText": 5})).is_err());
+    }
+
+    #[test]
+    fn navigate_result_without_frame_id_is_not_success() {
+        use serde_json::json;
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"loaderId": "l"}),
+            json!({"frameId": null}),
+            json!({"frameId": ""}),
+            json!({"frameId": 7}),
+            json!({"errorText": null}),
+            json!("ok"),
+        ] {
+            let e = navigation_result(&bad).unwrap_err();
+            assert_eq!(e.reason, WorkflowReason::ExecutionError, "{bad}");
+            assert!(e.message.contains("frameId"), "{bad}: {}", e.message);
+        }
+    }
+
+    #[test]
+    fn dead_cdp_client_after_navigation_is_an_error() {
+        assert!(ensure_cdp_alive(false).is_ok());
+        let e = ensure_cdp_alive(true).unwrap_err();
+        assert_eq!(e.reason, WorkflowReason::ExecutionError);
+        assert!(e.message.contains("CDP connection died"));
     }
 
     #[test]

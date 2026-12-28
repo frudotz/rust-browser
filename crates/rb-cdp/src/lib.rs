@@ -634,6 +634,14 @@ impl CdpPipeClient {
         self.proxy.stats()
     }
 
+    /// `true` once any CDP call timed out, hit an I/O/framing failure or otherwise poisoned the
+    /// client (the child is already killed and reaped). Helpers that deliberately swallow
+    /// per-call errors (`wait_document_complete`, `pump_events`, `probe_live_tab_state`) never
+    /// surface that, so callers that must not report success after a failure check this.
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     pub fn cdp_blocked_requests(&self) -> usize {
         self.cdp_blocked_requests.load(Ordering::Relaxed)
     }
@@ -1724,6 +1732,27 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_millis(100));
         let r3 = client.send_no_wait("X.y", json!({}), None);
         assert!(matches!(r3, Err(CdpError::Dead)), "{r3:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swallowing_helpers_still_expose_a_dead_client() {
+        let Fake {
+            mut client,
+            c2p_w: _c2p_w,
+            p2c_w_dup: _dup,
+            p2c_r: _r,
+            pid,
+            _tmp,
+        } = fake_client(std::time::Duration::from_millis(150));
+        assert!(!client.is_dead());
+        // No response ever arrives: the call times out, kills the child, and the swallowing
+        // helpers return normally (`false` / unit) while the client is poisoned.
+        assert!(!client.wait_document_complete("s", 1));
+        assert!(client.is_dead());
+        assert!(process_gone(pid), "child must be killed and reaped");
+        client.pump_events("s", 2);
+        assert!(client.is_dead());
     }
 
     #[cfg(unix)]

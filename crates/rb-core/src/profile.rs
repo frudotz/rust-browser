@@ -141,6 +141,33 @@ pub(crate) mod win_dir {
         let ino = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
         Ok(Some((handle, dev, ino)))
     }
+
+    /// `Ok(true)` if a real (non-reparse) directory directly under `root` carries the file
+    /// identity `(dev, ino)`, i.e. the original directory survives under another name. Any
+    /// enumeration/open error other than an entry vanishing is propagated (fail closed).
+    pub(super) fn identity_present_under(
+        root: &Path,
+        dev: u64,
+        ino: u64,
+    ) -> Result<bool, ProfileError> {
+        let entries = std::fs::read_dir(root).map_err(|e| ProfileError::Io(e.to_string()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| ProfileError::Io(e.to_string()))?;
+            let Ok(ft) = entry.file_type() else {
+                return Err(ProfileError::PathBoundaryViolation);
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if let Some((_h, d, i)) = open_pinned_dir(&entry.path())?
+                && d == dev
+                && i == ino
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(unix)]
@@ -605,6 +632,24 @@ mod unix_rm {
     }
 }
 
+/// Descriptor pinning the *opened profile directory* recorded at creation. Holding it lets the
+/// destroy/confirm paths tell "the directory was deleted" from "the directory was renamed away
+/// (inside or outside the root) and its contents survive", which a by-name lookup cannot.
+/// Equality deliberately ignores the descriptor; identity is compared via `(dev, ino)`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default)]
+struct DirPin(Option<std::sync::Arc<std::os::fd::OwnedFd>>);
+
+#[cfg(unix)]
+impl PartialEq for DirPin {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(unix)]
+impl Eq for DirPin {}
+
 /// Opaque, non-forgeable profile handle (cannot be deserialized from untrusted input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProfileHandle {
@@ -615,6 +660,15 @@ pub struct ProfileHandle {
     dev: u64,
     #[serde(skip)]
     ino: u64,
+    /// `(dev, ino)` of the private root this handle was created under; a manager whose root has
+    /// a different identity (e.g. after root replacement) must not claim the handle.
+    #[serde(skip)]
+    root_dev: u64,
+    #[serde(skip)]
+    root_ino: u64,
+    #[cfg(unix)]
+    #[serde(skip)]
+    pin: DirPin,
 }
 
 impl ProfileHandle {
@@ -634,6 +688,14 @@ impl ProfileHandle {
     pub fn verify_directory_identity(&self) -> Result<(), ProfileError> {
         let _fd = self.open_verified_dir_fd()?;
         Ok(())
+    }
+
+    /// Opens the verified directory descriptor and keeps it as this handle's identity pin.
+    #[cfg(unix)]
+    fn with_pin(mut self) -> Result<Self, ProfileError> {
+        let fd = self.open_verified_dir_fd()?;
+        self.pin = DirPin(Some(std::sync::Arc::new(fd)));
+        Ok(self)
     }
 
     /// Open and pin the profile directory descriptor on Unix (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
@@ -889,8 +951,11 @@ impl ProfileManager {
             data_dir: expected_path,
             dev,
             ino,
-        };
-        handle.verify_directory_identity()?;
+            root_dev: self.root_dev,
+            root_ino: self.root_ino,
+            pin: DirPin::default(),
+        }
+        .with_pin()?;
         Ok(handle)
     }
 
@@ -929,6 +994,8 @@ impl ProfileManager {
             data_dir: canon,
             dev,
             ino,
+            root_dev: self.root_dev,
+            root_ino: self.root_ino,
         };
         handle.verify_directory_identity()?;
         Ok(handle)
@@ -959,6 +1026,8 @@ impl ProfileManager {
             data_dir: canon,
             dev: 0,
             ino: 0,
+            root_dev: 0,
+            root_ino: 0,
         })
     }
 
@@ -1040,8 +1109,11 @@ impl ProfileManager {
             data_dir: canonical_root.join(&folder),
             dev: dir_st.st_dev as u64,
             ino: dir_st.st_ino as u64,
-        };
-        handle.verify_directory_identity()?;
+            root_dev: root_st.st_dev as u64,
+            root_ino: root_st.st_ino as u64,
+            pin: DirPin::default(),
+        }
+        .with_pin()?;
         Ok(Some(handle))
     }
 
@@ -1055,7 +1127,7 @@ impl ProfileManager {
     ) -> Result<Option<ProfileHandle>, ProfileError> {
         Self::validate_id(id)?;
         let root_path = root.as_ref();
-        let Some((_root_h, _rdev, _rino)) = win_dir::open_pinned_dir(root_path)? else {
+        let Some((_root_h, rdev, rino)) = win_dir::open_pinned_dir(root_path)? else {
             return Ok(None);
         };
         let canonical_root =
@@ -1075,6 +1147,8 @@ impl ProfileManager {
             data_dir: canon,
             dev,
             ino,
+            root_dev: rdev,
+            root_ino: rino,
         };
         handle.verify_directory_identity()?;
         Ok(Some(handle))
@@ -1122,6 +1196,8 @@ impl ProfileManager {
             data_dir: canon,
             dev: 0,
             ino: 0,
+            root_dev: 0,
+            root_ino: 0,
         }))
     }
 
@@ -1194,7 +1270,7 @@ impl ProfileManager {
             return Err(ProfileError::PathBoundaryViolation);
         }
         let folder = Self::folder_name(handle.kind, &handle.id);
-        if handle.data_dir.parent() != Some(self.root.as_path())
+        if !self.owns(handle)
             || handle.data_dir.file_name().and_then(|n| n.to_str()) != Some(folder.as_str())
         {
             return Err(ProfileError::PathBoundaryViolation);
@@ -1215,7 +1291,17 @@ impl ProfileManager {
             Some(f) => unix_rm::MountGuard::with_dev_check(root_fd.as_raw_fd(), f)?,
             None => unix_rm::MountGuard::new(root_fd.as_raw_fd())?,
         };
-        if let Some(opened) = unix_rm::open_dir_at(root_fd.as_raw_fd(), &folder_c)? {
+        let Some(opened) = unix_rm::open_dir_at(root_fd.as_raw_fd(), &folder_c)? else {
+            // The name is absent. That only means "nothing to destroy" if the *pinned original*
+            // directory is provably removed; if it was renamed away (inside or outside the root)
+            // its contents survive and this must fail so the caller keeps its retry tracking.
+            if Self::pin_proves_removed(handle) {
+                drop(root_fd);
+                return self.check_root().map(|_| ());
+            }
+            return Err(ProfileError::PathBoundaryViolation);
+        };
+        {
             let dir_fd = opened.fd;
             let dst = unix_rm::fstat(dir_fd.as_raw_fd())?;
             if (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR
@@ -1237,7 +1323,13 @@ impl ProfileManager {
             // Final unlink by name: re-check identity, and `AT_REMOVEDIR` only ever removes an
             // empty directory (never follows or removes a symlink).
             match unix_rm::fstatat_nofollow(root_fd.as_raw_fd(), &folder_c)? {
-                None => {}
+                None => {
+                    // Contents were removed but the directory vanished by name before our
+                    // `rmdir`: only accept it if the pinned original is provably removed.
+                    if !Self::pin_proves_removed(handle) {
+                        return Err(ProfileError::PathBoundaryViolation);
+                    }
+                }
                 Some(st)
                     if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
                         && (st.st_dev as u64) == handle.dev
@@ -1262,6 +1354,50 @@ impl ProfileManager {
         // is no longer where the caller (and its registry) expects it, so it cannot be reported
         // as success; the caller keeps its retry tracking.
         self.check_root().map(|_| ())
+    }
+
+    /// `true` only if the directory pinned when `handle` was created provably no longer exists
+    /// (i.e. it was deleted, not renamed): a missing pin, an identity mismatch, or any inability
+    /// to prove removal is `false` (fail closed).
+    ///
+    /// * Linux: a removed directory has `st_nlink == 0` on the pinned descriptor.
+    /// * macOS: `st_nlink` is unreliable, but `F_GETPATH` follows renames, so the pinned
+    ///   descriptor must still resolve to the recorded path (or the path be gone).
+    /// * Other unixes: cannot be proven, so `false`.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    fn pin_proves_removed(handle: &ProfileHandle) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(pin) = handle.pin.0.as_ref() else {
+            return false;
+        };
+        let Ok(st) = unix_rm::fstat(pin.as_raw_fd()) else {
+            return false;
+        };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || (st.st_dev as u64) != handle.dev
+            || (st.st_ino as u64) != handle.ino
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            st.st_nlink == 0
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = [0 as libc::c_char; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(pin.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            }
+            let cur = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+            cur.to_bytes() == handle.data_dir.as_os_str().as_bytes()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = st;
+            false
+        }
     }
 
     /// Destroys `handle` and verifies, in the same pass, that it is gone: success requires both a
@@ -1292,29 +1428,77 @@ impl ProfileManager {
                 matches!(
                     unix_rm::fstatat_nofollow(fd.as_raw_fd(), &folder_c),
                     Ok(None)
-                )
+                ) && Self::pin_proves_removed(handle)
             }
             Err(_) => false,
         }
     }
 
-    #[cfg(not(unix))]
+    /// Windows: absence by path alone cannot distinguish deletion from a rename. Success requires
+    /// the manager root to still be the original directory (volume serial + file index), the
+    /// profile path to be absent, and no directory directly under the root to carry the
+    /// profile's recorded `(volume serial, file index)` identity. Any error is `false`.
+    #[cfg(windows)]
     pub fn confirm_gone(&self, handle: &ProfileHandle) -> bool {
-        Self::is_verifiably_gone(handle)
+        self.windows_absence_proven(handle).unwrap_or(false)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn confirm_gone(&self, handle: &ProfileHandle) -> bool {
+        self.owns(handle) && Self::is_verifiably_gone(handle)
+    }
+
+    /// Re-validates the private root against the identity recorded at manager creation.
+    #[cfg(windows)]
+    fn windows_check_root(&self) -> Result<(), ProfileError> {
+        match win_dir::open_pinned_dir(&self.root)? {
+            Some((_h, dev, ino)) if dev == self.root_dev && ino == self.root_ino => Ok(()),
+            _ => Err(ProfileError::PathBoundaryViolation),
+        }
+    }
+
+    /// `Ok(true)` only if the profile directory is provably deleted (not renamed): see
+    /// [`Self::confirm_gone`].
+    #[cfg(windows)]
+    fn windows_absence_proven(&self, handle: &ProfileHandle) -> Result<bool, ProfileError> {
+        if !self.owns(handle) {
+            return Ok(false);
+        }
+        self.windows_check_root()?;
+        match fs::symlink_metadata(&handle.data_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(false),
+        }
+        Ok(!win_dir::identity_present_under(
+            &self.root, handle.dev, handle.ino,
+        )?)
     }
 
     #[cfg(not(unix))]
     pub fn destroy_ephemeral(&self, handle: &ProfileHandle) -> Result<(), ProfileError> {
-        if handle.kind != ProfileKind::Ephemeral {
+        if handle.kind != ProfileKind::Ephemeral || !self.owns(handle) {
             return Err(ProfileError::PathBoundaryViolation);
         }
         match fs::symlink_metadata(&handle.data_dir) {
-            // Verifiably absent: nothing left to destroy.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Absent by path: only "nothing left to destroy" if it was not merely renamed away.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(windows)]
+                {
+                    return if self.windows_absence_proven(handle)? {
+                        Ok(())
+                    } else {
+                        Err(ProfileError::PathBoundaryViolation)
+                    };
+                }
+                #[cfg(not(windows))]
+                return Ok(());
+            }
             // Inaccessible (permission, I/O): cannot claim the directory is gone.
             Err(e) => return Err(ProfileError::Io(e.to_string())),
             Ok(_) => {}
         }
+        #[cfg(windows)]
+        self.windows_check_root()?;
         handle.verify_directory_identity()?;
         match fs::remove_dir_all(&handle.data_dir) {
             Ok(()) => Ok(()),
@@ -1323,9 +1507,21 @@ impl ProfileManager {
         }
     }
 
-    /// `true` if `handle`'s directory lives directly under this manager's root.
+    /// `true` if `handle`'s directory lives directly under this manager's root *and* the handle
+    /// was created under the same root identity (`(dev, ino)`): after a root replacement a new
+    /// manager at the same path must not claim another manager's handles.
     pub fn owns(&self, handle: &ProfileHandle) -> bool {
-        handle.data_dir.parent() == Some(self.root.as_path())
+        if handle.data_dir.parent() != Some(self.root.as_path()) {
+            return false;
+        }
+        #[cfg(any(unix, windows))]
+        {
+            handle.root_dev == self.root_dev && handle.root_ino == self.root_ino
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            true
+        }
     }
 
     /// `true` only if the handle's directory is verifiably absent (`NotFound`); any other
@@ -1647,6 +1843,79 @@ mod tests {
             Err(ProfileError::PathBoundaryViolation)
         );
         assert!(moved.join("ephemeral-mv1/a/b/f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renaming_the_profile_dir_is_not_deletion_and_keeps_retry_tracking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let mgr = ProfileManager::new(&root).unwrap();
+
+        // Renamed to another name *inside* the root.
+        let h = ephemeral(&mgr, "rn1");
+        let moved = root.join("hidden-copy");
+        std::fs::rename(h.data_dir(), &moved).unwrap();
+        assert!(ProfileManager::is_verifiably_gone(&h));
+        assert!(!mgr.confirm_gone(&h));
+        assert_eq!(
+            mgr.destroy_ephemeral(&h),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(!mgr.destroy_and_verify(&h));
+        assert!(moved.join("a/b/f").exists());
+
+        // Renamed *outside* the root.
+        let h2 = ephemeral(&mgr, "rn2");
+        let outside = tmp.path().join("outside-copy");
+        std::fs::rename(h2.data_dir(), &outside).unwrap();
+        assert!(!mgr.confirm_gone(&h2));
+        assert_eq!(
+            mgr.destroy_ephemeral(&h2),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(!mgr.destroy_and_verify(&h2));
+        assert!(outside.join("a/b/f").exists());
+
+        // A clone of the handle shares the pin and is refused identically.
+        assert!(!mgr.confirm_gone(&h2.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn externally_deleted_profile_dir_is_provably_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProfileManager::new(tmp.path().join("root")).unwrap();
+        let h = ephemeral(&mgr, "del1");
+        std::fs::remove_dir_all(h.data_dir()).unwrap();
+        assert!(mgr.confirm_gone(&h));
+        assert!(mgr.destroy_and_verify(&h));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owns_refuses_handles_from_a_replaced_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let a = ProfileManager::new(&root).unwrap();
+        let ha = ephemeral(&a, "own1");
+        assert!(a.owns(&ha));
+        // Replace the root: a brand-new manager at the same path has a different identity.
+        let moved = tmp.path().join("old-root");
+        std::fs::rename(&root, &moved).unwrap();
+        let b = ProfileManager::new(&root).unwrap();
+        assert_eq!(ha.data_dir().parent(), Some(b.root.as_path()));
+        assert!(!b.owns(&ha));
+        assert!(!b.confirm_gone(&ha));
+        assert_eq!(
+            b.destroy_ephemeral(&ha),
+            Err(ProfileError::PathBoundaryViolation)
+        );
+        assert!(!b.destroy_and_verify(&ha));
+        assert!(moved.join("ephemeral-own1/a/b/f").exists());
+        let hb = ephemeral(&b, "own2");
+        assert!(b.owns(&hb));
+        assert!(!a.owns(&hb));
     }
 
     #[cfg(unix)]

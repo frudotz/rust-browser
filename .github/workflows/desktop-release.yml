@@ -1,5 +1,5 @@
 name: Desktop release (draft prerelease)
-# Builds the Windows x64 zip and the macOS arm64 app, then attaches them, with
+# Builds Windows x64, macOS arm64 and Linux amd64 packages, then attaches them, with
 # SHA256SUMS, to a DRAFT prerelease. Nothing is published: a human reviews the
 # draft and presses Publish. No signing secrets are used (unsigned / ad-hoc).
 on:
@@ -105,7 +105,8 @@ jobs:
         run: bash scripts/vendor-gpui.sh
       - name: Build release bundle (stock CEF, unsigned)
         run: |
-          export CXXFLAGS="-nostdinc++ -isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"
+          CXXFLAGS="-nostdinc++ -isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"
+          export CXXFLAGS
           # --allow-stock-cef: the preview ships stock CEF (no H.264/AAC); stated in the notes.
           cargo run --locked -p xtask -- release --allow-stock-cef
       - name: Ad-hoc sign
@@ -113,7 +114,8 @@ jobs:
       - name: Zip and disk image
         run: |
           set -euo pipefail
-          app=$(ls -d target/release-bundle/*.app | head -n 1)
+          apps=(target/release-bundle/*.app)
+          app=${apps[0]}
           test -d "$app" || { echo "no .app in target/release-bundle"; exit 1; }
           codesign --verify --deep --strict --verbose=2 "$app"
           mkdir -p dist
@@ -132,8 +134,14 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  linux:
+    uses: ./.github/workflows/desktop-linux-package.yml
+    with:
+      version: ${{ inputs.tag || github.ref_name }}
+      upload: true
+
   draft-release:
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -151,12 +159,16 @@ jobs:
           set -euo pipefail
           cd assets
           ls -l
-          [ "$(ls -1 | wc -l)" -ge 3 ] || { echo "expected Windows zip + macOS zip + dmg"; exit 1; }
-          sha256sum * > SHA256SUMS
+          assets=(*)
+          (( ${#assets[@]} >= 5 ))
+          test -s rust-browser-*-linux-amd64.tar.gz
+          test -s rust-browser_*_amd64.deb
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
       - name: Release notes
         run: |
-          sed -e "s#@REPO@#${GITHUB_REPOSITORY}#" -e "s#@TAG@#${RELEASE_TAG}#" \
+          sed -e 's/No Linux build yet; pointer/Linux is experimental (see the README for sandbox requirements). Pointer/' \
+            -e "s#@REPO@#${GITHUB_REPOSITORY}#" -e "s#@TAG@#${RELEASE_TAG}#" \
             .github/release/preview-notes.md > notes.md
       - name: Create draft prerelease
         env:

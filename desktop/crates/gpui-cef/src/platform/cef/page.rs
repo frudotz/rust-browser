@@ -589,6 +589,7 @@ wrap_request_handler! {
             _error_string: Option<&CefString>,
         ) {
             log::warn!("a page's process ended: {status:?}");
+            self.page.shared.reset_page_activity();
             self.page.shared.set_broken(true);
             self.page.withdraw(|answer| {
                 matches!(answer, Answer::Unresponsive(_) | Answer::Dialog(_))

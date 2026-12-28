@@ -48,10 +48,12 @@ mod blocking;
 mod devtools_router;
 mod options;
 mod page;
+mod page_activity;
 mod panics;
 mod platform;
 
 pub use options::{CookieSpec, Engine, RuntimeOptions, SameSite, WebviewOptions};
+pub use page_activity::PageActivity;
 pub use page::{
     is_at_host, is_browser_url, quarantine_value, unique_download_path, without_bidi_controls,
     ClientCertificate, ContextMenuBuilder, ContextTarget, CrashKind, DialogKind, Disposition,

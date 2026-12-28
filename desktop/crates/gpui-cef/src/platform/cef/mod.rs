@@ -1304,6 +1304,12 @@ impl Webview {
         self.media.access()
     }
 
+    /// Live `WebSocket` / `WebTransport` connections or running Web Audio
+    /// contexts in the page.
+    pub fn page_activity(&self) -> crate::PageActivity {
+        self.shared.page_activity()
+    }
+
     /// Silences the page's sound, or lets it play again.
     pub fn set_audio_muted(&self, muted: bool) {
         if let Some(host) = self.host() {

@@ -124,6 +124,7 @@ pub(crate) struct Shared {
     message_source: Option<String>,
     reserved_shortcuts: RefCell<Vec<Keystroke>>,
     pending_shortcuts: RefCell<Vec<Keystroke>>,
+    activity: RefCell<crate::page_activity::ActivityTracker>,
     messages: RefCell<Vec<String>>,
     events: RefCell<Vec<crate::WebviewEvent>>,
     dirty: Cell<bool>,
@@ -204,6 +205,7 @@ impl Shared {
             message_source,
             reserved_shortcuts: RefCell::new(reserved_shortcuts),
             pending_shortcuts: RefCell::new(Vec::new()),
+            activity: RefCell::new(crate::page_activity::ActivityTracker::new()),
             messages: RefCell::new(Vec::new()),
             events: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
@@ -624,6 +626,7 @@ impl Shared {
     }
 
     pub(crate) fn note_main_frame_load_start(&self, url: String) {
+        self.activity.borrow_mut().reset();
         *self.load_started_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
             self.set_url(url);
@@ -654,6 +657,7 @@ impl Shared {
     }
 
     pub(crate) fn note_render_process_terminated(&self, kind: crate::CrashKind, summary: String) {
+        self.activity.borrow_mut().reset();
         *self.render_process_terminated.borrow_mut() = Some(summary);
         self.is_loading.set(false);
         self.events
@@ -746,9 +750,26 @@ impl Shared {
         std::mem::take(&mut *self.pending_shortcuts.borrow_mut())
     }
 
+    pub(crate) fn page_activity(&self) -> crate::PageActivity {
+        self.activity.borrow().state()
+    }
+
+    pub(crate) fn activity_shim(&self) -> String {
+        self.activity.borrow().shim()
+    }
+
     pub(crate) fn push_message(&self, line: &str, source: &str) -> bool {
         self.console_messages
             .set(self.console_messages.get().saturating_add(1));
+        if let crate::page_activity::MarkerOutcome::Consumed { changed } =
+            self.activity.borrow_mut().handle_console_line(line)
+        {
+            if changed {
+                self.dirty.set(true);
+                pump::schedule(0);
+            }
+            return true;
+        }
         let page_url = self.url();
         let Some(payload) =
             crate::trusted_payload(line, source, &page_url, self.message_source.as_deref())

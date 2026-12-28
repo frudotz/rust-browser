@@ -400,9 +400,15 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+            if let Some(frame) = frame {
                 let url = CefStringUtf16::from(&frame.url()).to_string();
-                self.shared.note_main_frame_load_start(url);
+                if frame.is_main() != 0 {
+                    self.shared.note_main_frame_load_start(url.clone());
+                }
+                if crate::page_activity::should_inject(&url) {
+                    let code = CefString::from(self.shared.activity_shim().as_str());
+                    frame.execute_java_script(Some(&code), None, 0);
+                }
             }
         }
 

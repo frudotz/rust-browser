@@ -175,6 +175,7 @@ pub(crate) struct Shared {
     /// Per-tab secret authenticating pointer-lock console markers.
     lock_nonce: String,
     lock_policy: RefCell<crate::pointer_lock::LockPolicy>,
+    activity: RefCell<crate::page_activity::ActivityTracker>,
     bounds: Cell<Option<PhysicalRect>>,
     corner_radius: Cell<f32>,
     scale_factor: Cell<f32>,
@@ -263,6 +264,7 @@ impl Shared {
             pointer_lock_dirty: Cell::new(false),
             lock_nonce: crate::pointer_lock::generate_nonce(),
             lock_policy: RefCell::new(Default::default()),
+            activity: RefCell::new(crate::page_activity::ActivityTracker::new()),
             bounds: Cell::new(None),
             corner_radius: Cell::new(corner_radius.max(0.)),
             scale_factor: Cell::new(if scale_factor.is_finite() && scale_factor > 0. {
@@ -714,6 +716,14 @@ impl Shared {
         crate::pointer_lock::shim_source(super::input::POINTER_LOCK_SHIM, &self.lock_nonce)
     }
 
+    pub(crate) fn page_activity(&self) -> crate::PageActivity {
+        self.activity.borrow().state()
+    }
+
+    pub(crate) fn activity_shim(&self) -> String {
+        self.activity.borrow().shim()
+    }
+
     fn apply_focus(&self) {
         let child = self.child_hwnd.get();
         if child == 0 {
@@ -933,6 +943,7 @@ impl Shared {
             self.child_hwnd.get()
         );
         self.release_pointer_lock();
+        self.activity.borrow_mut().reset();
         *self.load_started_url.borrow_mut() = Some(url.clone());
         if !url.is_empty() {
             self.set_url(url);
@@ -972,6 +983,7 @@ impl Shared {
     }
 
     pub(crate) fn note_render_process_terminated(&self, kind: crate::CrashKind, summary: String) {
+        self.activity.borrow_mut().reset();
         *self.render_process_terminated.borrow_mut() = Some(summary);
         self.is_loading.set(false);
         self.events
@@ -1086,6 +1098,15 @@ impl Shared {
                 return true;
             }
             Err(crate::pointer_lock::MarkerError::NotMarker) => {}
+        }
+        if let crate::page_activity::MarkerOutcome::Consumed { changed } =
+            self.activity.borrow_mut().handle_console_line(line)
+        {
+            if changed {
+                self.dirty.set(true);
+                pump::schedule(0);
+            }
+            return true;
         }
         let page_url = self.url();
         let Some(payload) =
@@ -1557,11 +1578,15 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             if let Some(frame) = frame {
+                let url = CefStringUtf16::from(&frame.url()).to_string();
+                if frame.is_main() != 0 {
+                    self.shared.note_main_frame_load_start(url.clone());
+                }
                 let code = CefString::from(self.shared.pointer_lock_shim().as_str());
                 frame.execute_java_script(Some(&code), None, 0);
-                if frame.is_main() != 0 {
-                    let url = CefStringUtf16::from(&frame.url()).to_string();
-                    self.shared.note_main_frame_load_start(url);
+                if crate::page_activity::should_inject(&url) {
+                    let activity = CefString::from(self.shared.activity_shim().as_str());
+                    frame.execute_java_script(Some(&activity), None, 0);
                 }
             }
         }

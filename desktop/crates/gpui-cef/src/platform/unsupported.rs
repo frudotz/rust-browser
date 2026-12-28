@@ -147,6 +147,11 @@ impl Webview {
         crate::MediaAccess::default()
     }
 
+    /// Not supported on this backend: always nothing.
+    pub fn page_activity(&self) -> crate::PageActivity {
+        crate::PageActivity::default()
+    }
+
     pub fn float_video(&self) -> bool {
         false
     }

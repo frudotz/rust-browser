@@ -5,13 +5,32 @@
 //! injected page-world closure (never attached to `window` or reachable from
 //! page scripts). Console markers without a constant-time matching nonce are
 //! rejected and swallowed before reaching application message handlers.
+//!
+//! The nonce is rotated on every main-frame navigation and renderer
+//! termination, so delayed reports from a previous document are rejected.
+//! Frames re-report ("heartbeat") every few seconds while active and a frame's
+//! active state expires after [`FRAME_TTL`] unless refreshed, so a frame that
+//! vanishes without a `pagehide` cannot pin its tab awake forever.
+//!
+//! # Known limitation (accepted, not security-impacting)
+//!
+//! The shim captures `console.debug` when it is injected. A page that shadows
+//! `console.debug` before injection could observe the nonce and forge
+//! "active" reports. This is accepted: a page can already keep itself awake
+//! legitimately by opening a `WebSocket`, and forged reports only affect that
+//! tab's own sleep eligibility.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub(crate) const MARKER_PREFIX: &str = "__gpui_cef_activity__:";
 pub(crate) const MAX_FRAMES: usize = 32;
 const MAX_FRAME_ID: usize = 16;
 const MAX_MARKER_LEN: usize = 128;
+/// How long a frame's active state survives without a refresh. The shim
+/// heartbeat is 5s, so this tolerates several missed beats.
+pub(crate) const FRAME_TTL: Duration = Duration::from_secs(20);
+const WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Live in-page connections or Web Audio pipelines that would break if a
 /// background tab were put to sleep or discarded.
@@ -128,10 +147,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+struct FrameEntry {
+    activity: PageActivity,
+    seen: Instant,
+}
+
 /// Host-side per-tab aggregator of authenticated frame activity markers.
 pub(crate) struct ActivityTracker {
     nonce: String,
-    frames: HashMap<String, PageActivity>,
+    frames: HashMap<String, FrameEntry>,
+    last_warn: Option<Instant>,
+    suppressed_warns: u32,
 }
 
 impl Default for ActivityTracker {
@@ -149,6 +175,8 @@ impl ActivityTracker {
         Self {
             nonce,
             frames: HashMap::new(),
+            last_warn: None,
+            suppressed_warns: 0,
         }
     }
 
@@ -157,41 +185,83 @@ impl ActivityTracker {
     }
 
     pub(crate) fn state(&self) -> PageActivity {
+        self.state_at(Instant::now())
+    }
+
+    /// Aggregate of frames whose last report is within [`FRAME_TTL`].
+    pub(crate) fn state_at(&self, now: Instant) -> PageActivity {
+        let live = || {
+            self.frames
+                .values()
+                .filter(|f| now.saturating_duration_since(f.seen) < FRAME_TTL)
+        };
         PageActivity {
-            live_connection: self.frames.values().any(|f| f.live_connection),
-            web_audio: self.frames.values().any(|f| f.web_audio),
+            live_connection: live().any(|f| f.activity.live_connection),
+            web_audio: live().any(|f| f.activity.web_audio),
         }
     }
 
-    /// Clears all frame state on main-frame navigation or renderer termination.
+    /// Clears all frame state and rotates the nonce on main-frame navigation
+    /// or renderer termination; reports carrying the old nonce are rejected.
     pub(crate) fn reset(&mut self) -> bool {
         let was_active = self.state().any();
         self.frames.clear();
+        self.nonce = generate_nonce();
         was_active
     }
 
     /// Inspects a console line and updates frame state if authenticated.
     pub(crate) fn handle_console_line(&mut self, line: &str) -> MarkerOutcome {
+        self.handle_console_line_at(line, Instant::now())
+    }
+
+    pub(crate) fn handle_console_line_at(&mut self, line: &str, now: Instant) -> MarkerOutcome {
         match parse_marker(line, &self.nonce) {
             Ok(report) => {
-                let before = self.state();
+                let before = self.state_at(now);
+                // Drop expired frames so they free capacity.
+                self.frames
+                    .retain(|_, f| now.saturating_duration_since(f.seen) < FRAME_TTL);
                 if !report.activity.any() {
                     self.frames.remove(&report.frame);
                 } else if self.frames.len() < MAX_FRAMES
                     || self.frames.contains_key(&report.frame)
                 {
-                    self.frames.insert(report.frame, report.activity);
+                    self.frames.insert(
+                        report.frame,
+                        FrameEntry {
+                            activity: report.activity,
+                            seen: now,
+                        },
+                    );
                 }
-                let changed = self.state() != before;
+                // A report rejected at the frame limit is not remembered; the
+                // shim's periodic heartbeat re-reports it once capacity returns.
+                let changed = self.state_at(now) != before;
                 MarkerOutcome::Consumed { changed }
             }
             Err(MarkerError::Rejected) => {
-                log::warn!(
-                    "gpui-cef: rejected malformed or unauthenticated page-activity marker"
-                );
+                self.warn_rejected(now);
                 MarkerOutcome::Consumed { changed: false }
             }
             Err(MarkerError::NotMarker) => MarkerOutcome::NotMarker,
+        }
+    }
+
+    fn warn_rejected(&mut self, now: Instant) {
+        match self.last_warn {
+            Some(t) if now.saturating_duration_since(t) < WARN_INTERVAL => {
+                self.suppressed_warns = self.suppressed_warns.saturating_add(1);
+            }
+            _ => {
+                log::warn!(
+                    "gpui-cef: rejected malformed or unauthenticated page-activity marker \
+                     ({} similar suppressed)",
+                    self.suppressed_warns
+                );
+                self.last_warn = Some(now);
+                self.suppressed_warns = 0;
+            }
         }
     }
 }
@@ -227,7 +297,7 @@ var P='__gpui_cef_activity__:__NONCE__:',
 defProp(window,'__gpuiCefPA',{value:1});
 var chars='0123456789abcdefghijklmnopqrstuvwxyz',fid='',i=0;
 for(;i<10;i++)fid+=chars[flr(rnd()*36)];
-var wsSet=new S(),wtOpen=new S(),wtDone=new S(),acSet=new S(),
+var wsSet=new S(),wtOpen=new S(),wtPend=new S(),acSet=new S(),
  said='0:0',tmr=0;
 var NWS=window.WebSocket,
  wsState=NWS&&getDesc(NWS.prototype,'readyState')&&getDesc(NWS.prototype,'readyState').get;
@@ -237,7 +307,7 @@ var NWT=window.WebTransport,
 var NAC=window.AudioContext||window.webkitAudioContext,
  BAC=window.BaseAudioContext||NAC,
  acState=BAC&&getDesc(BAC.prototype,'state')&&getDesc(BAC.prototype,'state').get;
-function check(gone){
+function check(gone,beat){
  var conn=0,aud=0;
  if(gone!==true){
   if(wsState){
@@ -261,12 +331,12 @@ function check(gone){
   }
  }
  var cur=conn+':'+aud;
- if(cur!==said){
+ if(cur!==said||(beat===true&&cur!=='0:0')){
   said=cur;
   try{L(P+fid+':'+cur);}catch(e){}
  }
  clrT(tmr);
- tmr=(gone!==true&&(conn||aud))?setT(check,5000):0;
+ tmr=(gone!==true&&(conn||aud))?setT(function(){check(false,true);},5000):0;
 }
 var onEv=function(){check(false);};
 function trackWS(ws){
@@ -310,13 +380,14 @@ if(NWS&&wsState){
  }
 }
 function trackWT(wt){
- if(!wtReady||!wtClosed||!wt||apply(sHas,wtDone,[wt]))return;
+ if(!wtReady||!wtClosed||!wt||apply(sHas,wtPend,[wt])||apply(sHas,wtOpen,[wt]))return;
  var r=apply(wtReady,wt,[]),c=apply(wtClosed,wt,[]);
+ apply(sAdd,wtPend,[wt]);
  apply(pThen,r,[
-  function(){if(!apply(sHas,wtDone,[wt])){apply(sAdd,wtOpen,[wt]);check(false);}},
+  function(){if(apply(sHas,wtPend,[wt])){apply(sAdd,wtOpen,[wt]);check(false);}},
   function(){apply(sDel,wtOpen,[wt]);check(false);}
  ]);
- var fin=function(){apply(sAdd,wtDone,[wt]);apply(sDel,wtOpen,[wt]);check(false);};
+ var fin=function(){apply(sDel,wtPend,[wt]);apply(sDel,wtOpen,[wt]);check(false);};
  apply(pThen,c,[fin,fin]);
 }
 if(NWT&&wtReady&&wtClosed){
@@ -542,6 +613,15 @@ global.window = global;
 window.addEventListener = winEvents.addEventListener.bind(winEvents);
 window.dispatchEvent = winEvents.dispatchEvent.bind(winEvents);
 console.debug = (...args) => lines.push(args.join(' '));
+const timers = [];
+global.setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+global.clearTimeout = () => {{}};
+let live = 0;
+{{
+  const add = Set.prototype.add, del = Set.prototype.delete, has = Set.prototype.has;
+  Set.prototype.add = function (v) {{ if (!has.call(this, v)) live++; return add.call(this, v); }};
+  Set.prototype.delete = function (v) {{ if (has.call(this, v)) live--; return del.call(this, v); }};
+}}
 
 class FakeSocket extends EventTarget {{
   #state = 0;
@@ -668,6 +748,19 @@ assert.equal(lines.length, 10);
   await failedWt.closed.catch(() => {{}});
   assert.equal(lines.length, 10);
 
+  // Completed transports are dropped from every internal set (bounded state).
+  const baseline = live;
+  for (let i = 0; i < 200; i++) {{
+    const t = new window.WebTransport();
+    t.openResolve();
+    await t.ready;
+    t.closeResolve();
+    await t.closed;
+    await Promise.resolve();
+  }}
+  assert.equal(live, baseline, 'WebTransport bookkeeping must not grow');
+  lines.length = 10; // drop the open/close pairs above from the output
+
   const wt = new window.WebTransport();
   wt.openResolve();
   await wt.ready;
@@ -682,6 +775,17 @@ assert.equal(lines.length, 10);
   wt.closeReject(new Error('network reset'));
   await wt.closed.catch(() => {{}});
   assert.equal(lines.length, 14);
+
+  // Heartbeat: the periodic re-check repeats the active report unchanged.
+  const hb = new SubWS('wss://hb.example');
+  hb._open();
+  assert.equal(lines.length, 15);
+  timers[timers.length - 1]();
+  assert.equal(lines.length, 16);
+  assert.equal(lines[15], lines[14]);
+  lines.pop(); // heartbeat duplicate is not a state change
+  hb._close();
+  assert.equal(lines.length, 16);
 
   process.stdout.write(lines.join('\n'));
   process.exit(0);
@@ -733,7 +837,104 @@ assert.equal(lines.length, 10);
                 audio, idle, audio, idle, // AudioContext resume, suspend, resume, close
                 audio, idle, // earlyAc enrolled via AudioNode.connect -> resume, close
                 conn, idle, conn, idle, // WebTransport ready, pagehide, pageshow, closed
+                conn, idle, // heartbeat socket open, close
             ]
         );
+    }
+
+    fn line(nonce: &str, frame: &str, c: u8, a: u8) -> String {
+        format!("{MARKER_PREFIX}{nonce}:{frame}:{c}:{a}")
+    }
+
+    fn nonce_of(tracker: &ActivityTracker) -> String {
+        let shim = tracker.shim();
+        let start = shim.find(MARKER_PREFIX).unwrap() + MARKER_PREFIX.len();
+        shim[start..start + 32].to_string()
+    }
+
+    #[test]
+    fn reset_rotates_nonce_and_rejects_stale_reports() {
+        let mut tracker = ActivityTracker::with_nonce(N.into());
+        tracker.handle_console_line(&line(N, "fa", 1, 0));
+        assert!(tracker.state().any());
+        assert!(tracker.reset());
+        let fresh = nonce_of(&tracker);
+        assert_ne!(fresh, N);
+        // Delayed report from the previous document is consumed but ignored.
+        assert_eq!(
+            tracker.handle_console_line(&line(N, "fa", 1, 1)),
+            MarkerOutcome::Consumed { changed: false }
+        );
+        assert!(!tracker.state().any());
+        assert_eq!(
+            tracker.handle_console_line(&line(&fresh, "fa", 1, 0)),
+            MarkerOutcome::Consumed { changed: true }
+        );
+        // Each reset rotates again.
+        tracker.reset();
+        assert_ne!(nonce_of(&tracker), fresh);
+    }
+
+    #[test]
+    fn frame_state_expires_after_ttl_unless_refreshed() {
+        let mut tracker = ActivityTracker::with_nonce(N.into());
+        let t0 = Instant::now();
+        tracker.handle_console_line_at(&line(N, "fa", 1, 0), t0);
+        tracker.handle_console_line_at(&line(N, "fb", 0, 1), t0);
+        let almost = t0 + FRAME_TTL - Duration::from_secs(1);
+        assert!(tracker.state_at(almost).any());
+        // fa heartbeats, fb does not.
+        tracker.handle_console_line_at(&line(N, "fa", 1, 0), almost);
+        let later = t0 + FRAME_TTL + Duration::from_secs(1);
+        assert_eq!(
+            tracker.state_at(later),
+            PageActivity {
+                live_connection: true,
+                web_audio: false,
+            }
+        );
+        // Without another refresh fa expires too.
+        assert!(!tracker.state_at(almost + FRAME_TTL + Duration::from_secs(1)).any());
+        // pagehide-style inactive report removes the frame immediately.
+        assert_eq!(
+            tracker.handle_console_line_at(&line(N, "fa", 0, 0), later),
+            MarkerOutcome::Consumed { changed: true }
+        );
+        assert!(!tracker.state_at(later).any());
+    }
+
+    #[test]
+    fn rejected_frames_succeed_once_capacity_returns() {
+        let mut tracker = ActivityTracker::with_nonce(N.into());
+        let t0 = Instant::now();
+        for idx in 0..MAX_FRAMES {
+            tracker.handle_console_line_at(&line(N, &format!("f{idx}"), 1, 0), t0);
+        }
+        // At the limit: a new frame's audio report is not tracked.
+        tracker.handle_console_line_at(&line(N, "late", 0, 1), t0);
+        assert!(!tracker.state_at(t0).web_audio);
+        assert_eq!(tracker.frames.len(), MAX_FRAMES);
+        // Expired frames free capacity; the late frame's re-report is accepted.
+        let later = t0 + FRAME_TTL + Duration::from_secs(1);
+        assert_eq!(
+            tracker.handle_console_line_at(&line(N, "late", 0, 1), later),
+            MarkerOutcome::Consumed { changed: true }
+        );
+        assert_eq!(tracker.frames.len(), 1);
+        assert!(tracker.state_at(later).web_audio);
+    }
+
+    #[test]
+    fn rejected_marker_warnings_are_rate_limited() {
+        let mut tracker = ActivityTracker::with_nonce(N.into());
+        let t0 = Instant::now();
+        tracker.warn_rejected(t0);
+        assert_eq!(tracker.suppressed_warns, 0);
+        for i in 1..=5 {
+            tracker.warn_rejected(t0 + Duration::from_millis(i));
+        }
+        assert_eq!(tracker.suppressed_warns, 5);
+        tracker.warn_rejected(t0 + WARN_INTERVAL + Duration::from_secs(1));
+        assert_eq!(tracker.suppressed_warns, 0);
     }
 }
